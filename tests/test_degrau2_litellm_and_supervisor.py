@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -202,11 +203,34 @@ def _runner_command(db_path, command, session_id, *args):
     ]
 
 
+def _kill_process_tree(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        # No Windows, .venv\Scripts\python.exe lança um python.exe filho;
+        # encerrar a árvore evita processo órfão segurando locks do SQLite WAL.
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        process.kill()
+
+
 def _runs(db_path):
-    with closing(sqlite3.connect(db_path)) as connection:
-        return connection.execute(
-            "SELECT session_id, invocation_id, status FROM task_runs ORDER BY session_id"
-        ).fetchall()
+    for attempt in range(5):
+        with closing(sqlite3.connect(db_path)) as connection:
+            try:
+                return connection.execute(
+                    "SELECT session_id, invocation_id, status FROM task_runs ORDER BY session_id"
+                ).fetchall()
+            except sqlite3.OperationalError as err:
+                # No Windows, logo após TerminateProcess o NTFS pode levar alguns ms
+                # para liberar a seção mapeada do -shm (SQLITE_IOERR_TRUNCATE).
+                if getattr(err, "sqlite_errorname", None) != "SQLITE_IOERR_TRUNCATE" or attempt == 4:
+                    raise
+                time.sleep(0.2)
 
 
 def test_model_factory_defaults_to_local_proxy(monkeypatch):
@@ -297,8 +321,7 @@ def test_supervisor_recovers_workflow_through_local_proxy(tmp_path, local_proxy)
                 assert json.loads(active_pass.stdout) == {"recovered": 0, "failed": 0}
                 assert len(local_proxy.requests) == call_count
         finally:
-            if interrupted.poll() is None:
-                interrupted.kill()
+            _kill_process_tree(interrupted)
             try:
                 stdout, stderr = interrupted.communicate(timeout=10)
             finally:

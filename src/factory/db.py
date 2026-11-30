@@ -4,8 +4,10 @@ from dataclasses import astuple, dataclass
 from pathlib import Path
 
 import aiosqlite
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncEngine
 
-SQLITE_TIMEOUT = 10.0
+SQLITE_TIMEOUT = 30.0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS task_runs (
@@ -23,11 +25,11 @@ CREATE TABLE IF NOT EXISTS sent_notifications (
 );
 """
 
-_SELECT_TASK_RUN = """
+_SELECT_TASK_RUNS = """
 SELECT user_id, session_id, invocation_id, call_id, call_name, status
 FROM task_runs
-WHERE user_id = ? AND session_id = ?
 """
+_SELECT_TASK_RUN = _SELECT_TASK_RUNS + " WHERE user_id = ? AND session_id = ?"
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +40,18 @@ class TaskRun:
     call_id: str
     call_name: str
     status: str
+
+
+def configure_session_engine(engine: AsyncEngine) -> None:
+    @event.listens_for(engine.sync_engine, "connect")
+    def configure_sqlite_connection(connection, _record):
+        cursor = connection.cursor()
+        try:
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cursor.close()
 
 
 async def initialize_db(db_path: Path) -> None:
@@ -55,6 +69,12 @@ async def get_task_run(db_path: Path, user_id: str, session_id: str) -> TaskRun 
         async with db.execute(_SELECT_TASK_RUN, (user_id, session_id)) as cursor:
             row = await cursor.fetchone()
     return TaskRun(*row) if row is not None else None
+
+
+async def get_pending_task_runs(db_path: Path) -> list[TaskRun]:
+    async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
+        async with db.execute(_SELECT_TASK_RUNS + " WHERE status = 'paused'") as cursor:
+            return [TaskRun(*row) for row in await cursor.fetchall()]
 
 
 async def save_task_run(db_path: Path, task_run: TaskRun) -> TaskRun:

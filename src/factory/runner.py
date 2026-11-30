@@ -2,14 +2,22 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
+import sys
+from contextlib import redirect_stdout
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import Literal
 
 import aiosqlite
+from filelock import FileLock, Timeout
+from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.runners import Runner
 from google.adk.sessions import Session
 from google.genai import types
+from openai import APIError
 from sqlalchemy.exc import SQLAlchemyError
 
 from .db import TaskRun, get_task_run, initialize_db, save_task_run
@@ -17,9 +25,14 @@ from .workflow import (
     APP_NAME,
     APPROVAL_MESSAGE,
     COMPLETED_OUTPUT,
+    WITH_AGENTS_STATE_KEY,
+    WORKFLOW_NAME,
     build_app,
     open_session_service,
 )
+
+RUN_ERRORS = (OSError, ValueError, RuntimeError, aiosqlite.Error, SQLAlchemyError, APIError)
+DEFAULT_TASK = "Iniciar tarefa"
 
 
 def _read_workflow_progress(session: Session) -> TaskRun | None:
@@ -40,25 +53,26 @@ def _read_workflow_progress(session: Session) -> TaskRun | None:
         if (
             task_run is not None
             and event.invocation_id == task_run.invocation_id
+            and event.author == WORKFLOW_NAME
             and event.output == COMPLETED_OUTPUT
         ):
             return replace(task_run, status="completed")
     return task_run
 
 
-def _approval_message(session: Session, task_run: TaskRun) -> types.Content | None:
-    # Se o ADK já persistiu a aprovação, retome só com o ID da execução.
-    for event in session.events:
-        if event.invocation_id != task_run.invocation_id:
-            continue
-        for response in event.get_function_responses():
-            if (
-                response.id == task_run.call_id
-                and response.name == task_run.call_name
-                and response.response == {"approved": True}
-            ):
-                return None
+def _has_approval(session: Session, task_run: TaskRun) -> bool:
+    return any(
+        response.id == task_run.call_id
+        and response.name == task_run.call_name
+        and response.response is not None
+        and response.response.get("approved") is True
+        for event in session.events
+        if event.invocation_id == task_run.invocation_id and event.author == "user"
+        for response in event.get_function_responses()
+    )
 
+
+def _approval_message(task_run: TaskRun) -> types.Content:
     return types.Content(
         role="user",
         parts=[
@@ -73,65 +87,114 @@ def _approval_message(session: Session, task_run: TaskRun) -> types.Content | No
     )
 
 
-async def _run_command(args: argparse.Namespace) -> TaskRun:
-    db_path = args.db.resolve()
-    await initialize_db(db_path)
+def _task_lock(db_path: Path, user_id: str, session_id: str) -> FileLock:
+    lock_dir = db_path.parent / ".factory-locks"
+    lock_dir.mkdir(exist_ok=True)
+    scope = json.dumps([os.path.normcase(str(db_path.resolve())), user_id, session_id])
+    name = hashlib.sha256(scope.encode("utf-8")).hexdigest()
+    return FileLock(lock_dir / name, timeout=0)
+
+
+async def run_task(
+    db_path: Path,
+    user_id: str,
+    session_id: str,
+    command: Literal["start", "resume", "recover"],
+    *,
+    with_agents: bool = False,
+    task: str = DEFAULT_TASK,
+) -> TaskRun | None:
+    """Executa um comando sem disputar a sessão com outro processo."""
+    try:
+        with _task_lock(db_path, user_id, session_id):
+            return await _run_task(
+                db_path, user_id, session_id, command, with_agents=with_agents, task=task
+            )
+    except Timeout as error:
+        if command != "recover":
+            raise RuntimeError("A sessão já está em execução em outro processo.") from error
+        return None
+
+
+async def _run_task(
+    db_path: Path,
+    user_id: str,
+    session_id: str,
+    command: Literal["start", "resume", "recover"],
+    *,
+    with_agents: bool,
+    task: str,
+) -> TaskRun | None:
     async with open_session_service(db_path) as sessions:
-        session = await sessions.get_session(
-            app_name=APP_NAME, user_id=args.user_id, session_id=args.session_id
-        )
+        session_key = {"app_name": APP_NAME, "user_id": user_id, "session_id": session_id}
+        session = await sessions.get_session(**session_key)
         if session is None:
-            if args.command == "resume":
+            if command == "recover":
+                return None
+            if command == "resume":
                 raise ValueError("Inicie a sessão com start antes de aprovar a tarefa.")
             session = await sessions.create_session(
-                app_name=APP_NAME, user_id=args.user_id, session_id=args.session_id
+                **session_key, state={WITH_AGENTS_STATE_KEY: with_agents}
             )
 
-        task_run = await get_task_run(db_path, args.user_id, args.session_id)
+        task_run = await get_task_run(db_path, user_id, session_id)
         progress = _read_workflow_progress(session)
         if progress is not None and progress != task_run:
             task_run = await save_task_run(db_path, progress)
 
         if task_run is not None and (
-            args.command == "start" or task_run.status == "completed"
+            command == "start" or task_run.status == "completed"
         ):
             return task_run
 
-        if args.command == "resume":
-            if task_run is None:
-                raise ValueError("Execute start até a sessão aguardar aprovação.")
-            invocation_id = task_run.invocation_id
-            message = _approval_message(session, task_run)
-            expected_status = "completed"
-        else:
+        if command == "start":
             invocation_id = session.events[0].invocation_id if session.events else None
             message = None
             if invocation_id is None:
                 message = types.Content(
-                    role="user", parts=[types.Part.from_text(text="Iniciar tarefa")]
+                    role="user", parts=[types.Part.from_text(text=task)]
                 )
             expected_status = "paused"
+        else:
+            if task_run is None:
+                if command == "recover":
+                    return None
+                raise ValueError("Execute start até a sessão aguardar aprovação.")
+            has_approval = _has_approval(session, task_run)
+            if command == "recover" and not has_approval:
+                return None
+            invocation_id = task_run.invocation_id
+            message = None if has_approval else _approval_message(task_run)
+            expected_status = "completed"
 
         async with Runner(app=build_app(db_path), session_service=sessions) as runner:
             async for _ in runner.run_async(
-                user_id=args.user_id,
-                session_id=args.session_id,
+                user_id=user_id,
+                session_id=session_id,
                 invocation_id=invocation_id,
                 new_message=message,
+                run_config=RunConfig(streaming_mode=StreamingMode.NONE),
             ):
                 pass
 
-        session = await sessions.get_session(
-            app_name=APP_NAME, user_id=args.user_id, session_id=args.session_id
-        )
+        session = await sessions.get_session(**session_key)
         progress = _read_workflow_progress(session) if session is not None else None
         if progress is None or progress.status != expected_status:
             raise RuntimeError(f"O workflow deveria terminar com o estado {expected_status}.")
         return await save_task_run(db_path, progress)
 
 
+async def _run_command(args: argparse.Namespace) -> TaskRun | None:
+    db_path = args.db.resolve()
+    await initialize_db(db_path)
+    return await run_task(
+        db_path, args.user_id, args.session_id, args.command,
+        with_agents=args.with_agents, task=args.task,
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Executa o núcleo offline da fábrica.")
+    parser = argparse.ArgumentParser(description="Executa o workflow da fábrica.")
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start", help="Inicia e aguarda aprovação humana.")
     resume = commands.add_parser("resume", help="Retoma uma sessão após aprovação.")
@@ -139,14 +202,20 @@ def main() -> None:
         command.add_argument("--db", type=Path, required=True, help="Arquivo SQLite.")
         command.add_argument("--user-id", required=True)
         command.add_argument("--session-id", required=True)
+    start.add_argument("--with-agents", action="store_true", help="Usa os agentes após aprovação.")
+    start.add_argument("--task", default=DEFAULT_TASK, help="Descrição da tarefa.")
+    resume.set_defaults(with_agents=False, task=DEFAULT_TASK)
     resume.add_argument("--approve", action="store_true", required=True)
 
     args = parser.parse_args()
     try:
-        task_run = asyncio.run(_run_command(args))
-    except (OSError, ValueError, RuntimeError, aiosqlite.Error, SQLAlchemyError) as error:
+        with redirect_stdout(sys.stderr):
+            task_run = asyncio.run(_run_command(args))
+    except RUN_ERRORS as error:
         parser.exit(1, f"{error}\n")
 
+    if task_run is None:
+        parser.exit(1, "O workflow não encontrou uma tarefa para executar.\n")
     result = asdict(task_run)
     if task_run.status == "paused":
         result["message"] = APPROVAL_MESSAGE

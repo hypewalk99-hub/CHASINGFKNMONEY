@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path, PureWindowsPath
 
 from google.adk.models import LlmResponse
@@ -26,7 +27,7 @@ _PATH_KEYS = {
     "path", "file", "filename", "file_path", "filepath", "directory", "dir",
     "folder", "cwd", "working_directory", "source_path", "destination_path",
     "target_path", "output_path", "input_path", "source", "destination", "target",
-    "paths", "files", "directories",
+    "paths", "files", "directories", "project",
 }
 _COMMAND_KEYS = {"command", "cmd", "shell_command", "script", "code"}
 _COMMAND_TOOLS = {"shell", "execute_shell", "run_shell", "run_command", "execute_command",
@@ -37,7 +38,9 @@ _SAFE_TOOLS = {
     "load_skill", "load_memory", "preload_memory", "adk_request_input",
     "adk_request_confirmation", "read_file", "write_file", "copy_file",
     "move_file", "list_files", "list_directory", "read_directory",
+    "copy_project", "git_status", "git_diff", "create_branch", "run_pytest",
 }
+_SANDBOX_TOOLS = {"git_status", "git_diff", "create_branch", "run_pytest"}
 
 
 def _has_injection(value: str) -> bool:
@@ -47,9 +50,10 @@ def _has_injection(value: str) -> bool:
 class LocalGuardrailPlugin(BasePlugin):
     """Bloqueia padrões de injeção, comandos e caminhos fora do workspace."""
 
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, *, allowed_tools: Iterable[str] = ()):
         super().__init__(name="factory_local_guardrails")
         self.workspace = Path(workspace).resolve()
+        self.allowed_tools = frozenset(name.lower() for name in allowed_tools)
 
     def _path_allowed(self, value: str) -> bool:
         if not value or "\x00" in value or "://" in value:
@@ -123,11 +127,15 @@ class LocalGuardrailPlugin(BasePlugin):
             description = str(tool.description or "")
             if (
                 not name
-                or name not in _SAFE_TOOLS
+                or name not in _SAFE_TOOLS | self.allowed_tools
                 or name in _COMMAND_TOOLS
-                or _EXEC_TOOL.search(name)
+                or (_EXEC_TOOL.search(name) and not (
+                    name in self.allowed_tools and (name == "execute_sql" or name.startswith("execute_sql_"))
+                ))
                 or _has_injection(description)
                 or (_FILE_TOOL.search(name) and not self._has_path(tool_args))
+                or (name in _SANDBOX_TOOLS and "project" not in tool_args)
+                or (name == "copy_project" and "source" not in tool_args)
                 or not self._arguments_allowed(tool_args)
             ):
                 return {"error": _BLOCKED_MESSAGE}

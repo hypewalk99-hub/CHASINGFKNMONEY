@@ -27,6 +27,7 @@ from .workflow import (
     APP_NAME,
     APPROVAL_MESSAGE,
     COMPLETED_OUTPUT,
+    REJECTED_OUTPUT,
     WITH_AGENTS_STATE_KEY,
     WITH_ESTUDIOSO_STATE_KEY,
     WORKFLOW_NAME,
@@ -36,6 +37,18 @@ from .workflow import (
 
 RUN_ERRORS = (OSError, ValueError, RuntimeError, aiosqlite.Error, SQLAlchemyError, APIError)
 DEFAULT_TASK = "Iniciar tarefa"
+
+
+class TaskNotFoundError(ValueError):
+    """A sessão solicitada não contém uma pausa registrada."""
+
+
+class TaskAlreadyDecidedError(ValueError):
+    """A pausa já recebeu uma decisão humana."""
+
+
+class TaskBusyError(RuntimeError):
+    """Outro processo está executando esta sessão."""
 
 
 def _read_workflow_progress(session: Session) -> TaskRun | None:
@@ -57,25 +70,30 @@ def _read_workflow_progress(session: Session) -> TaskRun | None:
             task_run is not None
             and event.invocation_id == task_run.invocation_id
             and event.author == WORKFLOW_NAME
-            and event.output == COMPLETED_OUTPUT
+            and event.output in (COMPLETED_OUTPUT, REJECTED_OUTPUT)
         ):
             return replace(task_run, status="completed")
     return task_run
 
 
 def _has_approval(session: Session, task_run: TaskRun) -> bool:
-    return any(
-        response.id == task_run.call_id
-        and response.name == task_run.call_name
-        and response.response is not None
-        and response.response.get("approved") is True
-        for event in session.events
-        if event.invocation_id == task_run.invocation_id and event.author == "user"
-        for response in event.get_function_responses()
-    )
+    return _read_decision(session, task_run) is True
 
 
-def _approval_message(task_run: TaskRun) -> types.Content:
+def _read_decision(session: Session, task_run: TaskRun) -> bool | None:
+    for event in session.events:
+        if event.invocation_id != task_run.invocation_id or event.author != "user":
+            continue
+        for response in event.get_function_responses():
+            if response.id == task_run.call_id and response.name == task_run.call_name:
+                value = (response.response or {}).get("approved")
+                if type(value) is not bool:
+                    raise ValueError("A decisão humana persistida é inválida.")
+                return value
+    return None
+
+
+def _approval_message(task_run: TaskRun, approved: bool = True) -> types.Content:
     return types.Content(
         role="user",
         parts=[
@@ -83,7 +101,7 @@ def _approval_message(task_run: TaskRun) -> types.Content:
                 function_response=types.FunctionResponse(
                     id=task_run.call_id,
                     name=task_run.call_name,
-                    response={"approved": True},
+                    response={"approved": approved},
                 )
             )
         ],
@@ -102,22 +120,25 @@ async def run_task(
     db_path: Path,
     user_id: str,
     session_id: str,
-    command: Literal["start", "resume", "recover"],
+    command: Literal["start", "resume", "recover", "decide"],
     *,
     with_agents: bool = False,
     with_estudioso: bool = False,
     task: str = DEFAULT_TASK,
+    approved: bool | None = None,
 ) -> TaskRun | None:
     """Executa um comando sem disputar a sessão com outro processo."""
+    if command == "decide" and type(approved) is not bool:
+        raise ValueError("A decisão deve ser um booleano explícito.")
     try:
         with _task_lock(db_path, user_id, session_id):
             return await _run_task(
                 db_path, user_id, session_id, command, with_agents=with_agents,
-                with_estudioso=with_estudioso, task=task
+                with_estudioso=with_estudioso, task=task, approved=approved,
             )
     except Timeout as error:
         if command != "recover":
-            raise RuntimeError("A sessão já está em execução em outro processo.") from error
+            raise TaskBusyError("A sessão já está em execução em outro processo.") from error
         return None
 
 
@@ -125,11 +146,12 @@ async def _run_task(
     db_path: Path,
     user_id: str,
     session_id: str,
-    command: Literal["start", "resume", "recover"],
+    command: Literal["start", "resume", "recover", "decide"],
     *,
     with_agents: bool,
     with_estudioso: bool,
     task: str,
+    approved: bool | None,
 ) -> TaskRun | None:
     async with open_session_service(db_path) as sessions:
         session_key = {"app_name": APP_NAME, "user_id": user_id, "session_id": session_id}
@@ -137,6 +159,8 @@ async def _run_task(
         if session is None:
             if command == "recover":
                 return None
+            if command == "decide":
+                raise TaskNotFoundError("A sessão solicitada não foi encontrada.")
             if command == "resume":
                 raise ValueError("Inicie a sessão com start antes de aprovar a tarefa.")
             session = await sessions.create_session(
@@ -150,6 +174,12 @@ async def _run_task(
         progress = _read_workflow_progress(session)
         if progress is not None and progress != task_run:
             task_run = await save_task_run(db_path, progress)
+
+        if command == "decide":
+            if task_run is None or task_run.call_name != "adk_request_input":
+                raise TaskNotFoundError("A sessão não possui solicitação de aprovação.")
+            if task_run.status != "paused" or _read_decision(session, task_run) is not None:
+                raise TaskAlreadyDecidedError("Esta solicitação já recebeu uma decisão.")
 
         if task_run is not None and (
             command == "start" or task_run.status == "completed"
@@ -171,11 +201,13 @@ async def _run_task(
                 if command == "recover":
                     return None
                 raise ValueError("Execute start até a sessão aguardar aprovação.")
-            has_approval = _has_approval(session, task_run)
-            if command == "recover" and not has_approval:
+            decision = _read_decision(session, task_run)
+            if command == "recover" and decision is None:
                 return None
             invocation_id = task_run.invocation_id
-            message = None if has_approval else _approval_message(task_run)
+            message = None if decision is not None else _approval_message(
+                task_run, approved if command == "decide" else True
+            )
             expected_status = "completed"
 
         memory = SQLiteMemoryService(db_path)
@@ -240,7 +272,14 @@ def main() -> None:
     if task_run.status == "paused":
         result["message"] = APPROVAL_MESSAGE
     else:
-        result["approved"] = True
+        async def read_decision() -> bool | None:
+            async with open_session_service(args.db.resolve()) as sessions:
+                session = await sessions.get_session(
+                    app_name=APP_NAME, user_id=args.user_id, session_id=args.session_id
+                )
+                return _read_decision(session, task_run) if session is not None else None
+
+        result["approved"] = asyncio.run(read_decision())
     print(json.dumps(result))
 
 

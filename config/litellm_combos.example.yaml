@@ -1,0 +1,64 @@
+# Candidatos para os quatro combos gratuitos a verificar a partir de 01/12/2026.
+# Confirme os IDs, as cotas e a compatibilidade com ferramentas ou imagem no
+# catálogo da sua conta antes de ativar os modelos.
+model_list:
+  - model_name: holding-triage-free
+    litellm_params:
+      model: gemini/gemini-3.5-flash-lite
+      api_key: os.environ/GEMINI_API_KEY
+  - model_name: holding-fast-free
+    litellm_params:
+      model: groq/openai/gpt-oss-120b
+      api_key: os.environ/GROQ_API_KEY
+  - model_name: holding-code-free
+    litellm_params:
+      model: nvidia_nim/poolside/laguna-xs-2.1
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+  - model_name: holding-media-free
+    litellm_params:
+      model: gemini/gemini-4-hydrogen
+      api_key: os.environ/GEMINI_API_KEY
+  - model_name: holding-nim-fallback
+    litellm_params:
+      model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+  - model_name: holding-ollama-fallback
+    litellm_params:
+      model: ollama_chat/qwen2.5:7b
+      api_base: http://127.0.0.1:11434
+  - model_name: holding-ollama-media-fallback
+    litellm_params:
+      model: ollama_chat/gemma3:4b
+      api_base: http://127.0.0.1:11434
+  - model_name: holding-openrouter-fallback
+    litellm_params:
+      model: openrouter/openrouter/free
+      api_key: os.environ/OPENROUTER_API_KEY
+
+router_settings:
+  cooldown_time: 60
+  allowed_fails_policy:
+    RateLimitErrorAllowedFails: 0  # HTTP 429
+    ServiceUnavailableErrorAllowedFails: 0  # HTTP 503
+  fallbacks:
+    - holding-triage-free:
+        - holding-fast-free
+        - holding-ollama-fallback
+        - holding-openrouter-fallback
+    - holding-fast-free:
+        - holding-nim-fallback
+        - holding-ollama-fallback
+        - holding-openrouter-fallback
+    - holding-code-free:
+        - holding-nim-fallback
+        - holding-fast-free
+        - holding-ollama-fallback
+        - holding-openrouter-fallback
+    - holding-media-free:
+        - holding-ollama-media-fallback
+        - holding-openrouter-fallback
+
+general_settings:
+  master_key: os.environ/LITELLM_API_KEY
+  # A opção background_health_check usa a grafia plural no proxy.
+  background_health_checks: false

@@ -15,7 +15,9 @@ python -m factory.runner resume --db factory.db --user-id local --session-id pri
 
 O primeiro comando emite `paused` e grava a notificação em `notifications.jsonl`, ao lado do banco. O segundo emite `completed` com os mesmos identificadores. Cada par de usuário e sessão identifica uma execução. Rode `pytest -v` para validar a retomada e a deduplicação.
 
-## [/] Degrau 2 — Agentes LiteLLM e supervisão 24/7
+## [x] Degrau 2 — Agentes LiteLLM e supervisão 24/7
+
+Concluído no PR #3, com 9 de 9 testes aprovados no Windows 11.
 
 - [x] Endurecer as conexões SQLite do ADK com WAL, `synchronous=NORMAL` e `busy_timeout=30000`.
 - [x] Configurar os quatro apelidos do LiteLLM na porta `:4000`, com combos de exemplo, fallbacks e cooldown em 429 e 503.
@@ -36,13 +38,44 @@ O supervisor retoma tarefas cuja aprovação já foi gravada e reaproveita as et
 
 Para supervisão contínua, execute o supervisor sem `--once`. O manifesto em `deploy/winsw/chasingfknmoney-factory.xml` usa a `.venv` da raiz e depende do serviço `LiteLlmProxy`. Use o wrapper WinSW v3 ao lado do XML, com o mesmo nome-base.
 
-## Degrau 3 — Aprendizado e avaliação
+## [/] Degrau 3 — Aprendizado e avaliação
 
-- [ ] Adicionar o agente Estudioso para pesquisar e registrar o que a fábrica aprende.
-- [ ] Integrar o `AtrGuardrailPlugin` local em modo fail-closed.
-- [ ] Rodar `Arize Phoenix` localmente com cerca de 1 GiB e usar `adk eval` para medir qualidade.
-- [ ] Implementar `BaseMemoryService` em SQLite FTS5 com `sqlite-vec` e embeddings `all-MiniLM-L6-v2` em CPU.
-- [ ] Aplicar o loop Executor/Analyst/Mutator com `EvoSkill` / `self-improving-agent-skills` e `DSPy GEPA`. Avaliar em um conjunto holdout mantido em branches Git.
+- [x] Adicionar o agente Estudioso, acionado com `--with-agents --with-estudioso`, para consultar memória entre sessões.
+- [x] Aplicar verificações locais fail-closed às chamadas de modelo e ferramentas em todos os agentes.
+  As verificações usam padrões conhecidos e uma lista de ferramentas permitidas. O plugin não fornece isolamento de sistema operacional e não detecta todas as formas de injeção.
+- [x] Oferecer telemetria OpenTelemetry para Phoenix com `PHOENIX_COLLECTOR_ENDPOINT`, opt-in.
+- [x] Persistir memória entre sessões em SQLite WAL e FTS5, com sqlite-vec e embeddings CPU opcionais.
+- [x] Avaliar mudanças de uma skill no loop Executor/Analyst/Mutator em worktree isolado, com holdout e limite de tentativas.
+- [ ] Integrar `AtrGuardrailPlugin`, `adk eval`, `EvoSkill` / `self-improving-agent-skills` e `DSPy GEPA`.
+
+Para incluir o Estudioso, inicie com `--with-agents --with-estudioso` e aprove com o comando `resume`. O Estudioso consulta a memória com a ferramenta nativa do ADK. Os pesos de `all-MiniLM-L6-v2` são opcionais e devem existir localmente; o embedder usa CPU.
+
+Para abrir o ADK Web com o banco da fábrica, execute em PowerShell:
+
+```powershell
+adk web --no-reload --session_service_uri=sqlite:///factory.db agents
+```
+
+`FACTORY_DB_PATH` define o arquivo usado pelo workflow. Se alterá-lo, use o mesmo caminho na URI do serviço de sessão. Para traces locais, instale `.[telemetry]` e defina `PHOENIX_COLLECTOR_ENDPOINT`. A avaliação holdout é uma função independente que recebe o worktree; só uma pontuação maior que a baseline produz uma branch de proposta.
+
+O operador pode chamar `run_evolution(repo_path, skill_path, executor, analyst, mutator, holdout, max_attempts=3)`. O executor recebe o diretório isolado e devolve seus resultados, o analyst devolve `Analysis(summary=..., improve=...)`, o mutator recebe essa análise e o texto original e devolve `Mutation(old=..., new=...)`. O holdout recebe o diretório isolado e devolve uma pontuação numérica. Os callbacks de avaliação e os testes ocultos pertencem ao operador.
+
+```python
+from pathlib import Path
+from factory.evolution import run_evolution
+
+proposta = run_evolution(
+    repo_path=Path.cwd(),
+    skill_path=Path("skills/exemplo/SKILL.md"),
+    executor=executar,
+    analyst=analisar,
+    mutator=mutar,
+    holdout=avaliar_holdout,
+    max_attempts=3,
+)
+print(proposta.branch)
+```
+
 
 ## Degrau 4 — Projetos reais
 

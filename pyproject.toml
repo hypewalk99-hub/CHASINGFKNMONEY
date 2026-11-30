@@ -16,7 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "pytest-asyncio"]
+test = ["pytest", "pytest-asyncio", "sqlite-vec", "opentelemetry-exporter-otlp-proto-http>=1.30,<2"]
+telemetry = ["opentelemetry-exporter-otlp-proto-http>=1.30,<2"]
+vectors = ["sqlite-vec", "sentence-transformers"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/factory"]

@@ -1,13 +1,39 @@
 """Estado auxiliar do workflow e deduplicação no SQLite local."""
 
+import asyncio
+import sqlite3
+from collections.abc import Awaitable, Callable
 from dataclasses import astuple, dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import aiosqlite
 from sqlalchemy import event
+from sqlalchemy.exc import OperationalError as SQLAlchemyOperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 SQLITE_TIMEOUT = 30.0
+SQLITE_IOERR_TRUNCATE = 1546
+T = TypeVar("T")
+
+
+async def retry_wal_open_read(
+    operation: Callable[[], Awaitable[T]], *, attempts: int = 3
+) -> T:
+    """Retenta somente a falha transitória de truncamento ao abrir ou ler o WAL."""
+    if attempts < 1:
+        raise ValueError("O número de tentativas deve ser positivo.")
+    for attempt in range(attempts):
+        try:
+            return await operation()
+        except (sqlite3.OperationalError, SQLAlchemyOperationalError) as error:
+            original = error.orig if isinstance(error, SQLAlchemyOperationalError) else error
+            if getattr(original, "sqlite_errorcode", None) != SQLITE_IOERR_TRUNCATE:
+                raise
+            if attempt == attempts - 1:
+                raise
+            await asyncio.sleep(0.05 * (attempt + 1))
+    raise RuntimeError("Número de tentativas inválido.")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS task_runs (
@@ -56,6 +82,14 @@ def configure_session_engine(engine: AsyncEngine) -> None:
 
 async def initialize_db(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    async def initialize() -> None:
+        await _initialize_db(db_path)
+
+    await retry_wal_open_read(initialize)
+
+
+async def _initialize_db(db_path: Path) -> None:
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
         async with db.execute("PRAGMA journal_mode=WAL") as cursor:
             if await cursor.fetchone() != ("wal",):
@@ -65,6 +99,13 @@ async def initialize_db(db_path: Path) -> None:
 
 
 async def get_task_run(db_path: Path, user_id: str, session_id: str) -> TaskRun | None:
+    async def read() -> TaskRun | None:
+        return await _read_task_run(db_path, user_id, session_id)
+
+    return await retry_wal_open_read(read)
+
+
+async def _read_task_run(db_path: Path, user_id: str, session_id: str) -> TaskRun | None:
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
         async with db.execute(_SELECT_TASK_RUN, (user_id, session_id)) as cursor:
             row = await cursor.fetchone()
@@ -72,6 +113,13 @@ async def get_task_run(db_path: Path, user_id: str, session_id: str) -> TaskRun 
 
 
 async def get_pending_task_runs(db_path: Path) -> list[TaskRun]:
+    async def read() -> list[TaskRun]:
+        return await _read_pending_task_runs(db_path)
+
+    return await retry_wal_open_read(read)
+
+
+async def _read_pending_task_runs(db_path: Path) -> list[TaskRun]:
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
         async with db.execute(_SELECT_TASK_RUNS + " WHERE status = 'paused'") as cursor:
             return [TaskRun(*row) for row in await cursor.fetchall()]

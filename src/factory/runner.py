@@ -20,12 +20,15 @@ from google.genai import types
 from openai import APIError
 from sqlalchemy.exc import SQLAlchemyError
 
-from .db import TaskRun, get_task_run, initialize_db, save_task_run
+from .db import TaskRun, get_task_run, initialize_db, retry_wal_open_read, save_task_run
+from .memory import SQLiteMemoryService
+from .telemetry import configure_phoenix
 from .workflow import (
     APP_NAME,
     APPROVAL_MESSAGE,
     COMPLETED_OUTPUT,
     WITH_AGENTS_STATE_KEY,
+    WITH_ESTUDIOSO_STATE_KEY,
     WORKFLOW_NAME,
     build_app,
     open_session_service,
@@ -102,13 +105,15 @@ async def run_task(
     command: Literal["start", "resume", "recover"],
     *,
     with_agents: bool = False,
+    with_estudioso: bool = False,
     task: str = DEFAULT_TASK,
 ) -> TaskRun | None:
     """Executa um comando sem disputar a sessão com outro processo."""
     try:
         with _task_lock(db_path, user_id, session_id):
             return await _run_task(
-                db_path, user_id, session_id, command, with_agents=with_agents, task=task
+                db_path, user_id, session_id, command, with_agents=with_agents,
+                with_estudioso=with_estudioso, task=task
             )
     except Timeout as error:
         if command != "recover":
@@ -123,18 +128,22 @@ async def _run_task(
     command: Literal["start", "resume", "recover"],
     *,
     with_agents: bool,
+    with_estudioso: bool,
     task: str,
 ) -> TaskRun | None:
     async with open_session_service(db_path) as sessions:
         session_key = {"app_name": APP_NAME, "user_id": user_id, "session_id": session_id}
-        session = await sessions.get_session(**session_key)
+        session = await retry_wal_open_read(lambda: sessions.get_session(**session_key))
         if session is None:
             if command == "recover":
                 return None
             if command == "resume":
                 raise ValueError("Inicie a sessão com start antes de aprovar a tarefa.")
             session = await sessions.create_session(
-                **session_key, state={WITH_AGENTS_STATE_KEY: with_agents}
+                **session_key, state={
+                    WITH_AGENTS_STATE_KEY: with_agents,
+                    WITH_ESTUDIOSO_STATE_KEY: with_estudioso,
+                }
             )
 
         task_run = await get_task_run(db_path, user_id, session_id)
@@ -145,6 +154,8 @@ async def _run_task(
         if task_run is not None and (
             command == "start" or task_run.status == "completed"
         ):
+            if task_run.status == "completed":
+                await SQLiteMemoryService(db_path).add_session_to_memory(session)
             return task_run
 
         if command == "start":
@@ -167,7 +178,10 @@ async def _run_task(
             message = None if has_approval else _approval_message(task_run)
             expected_status = "completed"
 
-        async with Runner(app=build_app(db_path), session_service=sessions) as runner:
+        memory = SQLiteMemoryService(db_path)
+        async with Runner(
+            app=build_app(db_path), session_service=sessions, memory_service=memory
+        ) as runner:
             async for _ in runner.run_async(
                 user_id=user_id,
                 session_id=session_id,
@@ -181,6 +195,8 @@ async def _run_task(
         progress = _read_workflow_progress(session) if session is not None else None
         if progress is None or progress.status != expected_status:
             raise RuntimeError(f"O workflow deveria terminar com o estado {expected_status}.")
+        if expected_status == "completed":
+            await memory.add_session_to_memory(session)
         return await save_task_run(db_path, progress)
 
 
@@ -189,7 +205,7 @@ async def _run_command(args: argparse.Namespace) -> TaskRun | None:
     await initialize_db(db_path)
     return await run_task(
         db_path, args.user_id, args.session_id, args.command,
-        with_agents=args.with_agents, task=args.task,
+        with_agents=args.with_agents, with_estudioso=args.with_estudioso, task=args.task,
     )
 
 
@@ -203,13 +219,17 @@ def main() -> None:
         command.add_argument("--user-id", required=True)
         command.add_argument("--session-id", required=True)
     start.add_argument("--with-agents", action="store_true", help="Usa os agentes após aprovação.")
+    start.add_argument("--with-estudioso", action="store_true", help="Inclui o agente Estudioso.")
     start.add_argument("--task", default=DEFAULT_TASK, help="Descrição da tarefa.")
-    resume.set_defaults(with_agents=False, task=DEFAULT_TASK)
+    resume.set_defaults(with_agents=False, with_estudioso=False, task=DEFAULT_TASK)
     resume.add_argument("--approve", action="store_true", required=True)
 
     args = parser.parse_args()
+    if args.with_estudioso and not args.with_agents:
+        parser.error("--with-estudioso exige --with-agents.")
     try:
         with redirect_stdout(sys.stderr):
+            configure_phoenix()
             task_run = asyncio.run(_run_command(args))
     except RUN_ERRORS as error:
         parser.exit(1, f"{error}\n")

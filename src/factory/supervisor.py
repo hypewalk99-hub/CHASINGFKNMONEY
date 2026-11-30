@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .db import get_pending_task_runs, initialize_db
 from .runner import RUN_ERRORS, run_task
+from .telemetry import configure_phoenix
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ def main() -> None:
     try:
         # O ADK pode encaminhar logs do LiteLLM para stdout durante a execução.
         with redirect_stdout(sys.stderr):
+            configure_phoenix()
             summary = asyncio.run(_supervise(args.db.resolve(), args.interval, args.once))
     except RUN_ERRORS as error:
         parser.exit(1, f"{error}\n")

@@ -38,7 +38,9 @@ O supervisor retoma tarefas cuja aprovação já foi gravada e reaproveita as et
 
 Para supervisão contínua, execute o supervisor sem `--once`. O manifesto em `deploy/winsw/chasingfknmoney-factory.xml` usa a `.venv` da raiz e depende do serviço `LiteLlmProxy`. Use o wrapper WinSW v3 ao lado do XML, com o mesmo nome-base.
 
-## [/] Degrau 3 — Aprendizado e avaliação
+## [x] Degrau 3 — Aprendizado e avaliação
+
+Concluído no PR #4, com 44 testes aprovados e 1 ignorado no Windows 11.
 
 - [x] Adicionar o agente Estudioso, acionado com `--with-agents --with-estudioso`, para consultar memória entre sessões.
 - [x] Aplicar verificações locais fail-closed às chamadas de modelo e ferramentas em todos os agentes.
@@ -77,10 +79,31 @@ print(proposta.branch)
 ```
 
 
-## Degrau 4 — Projetos reais
+## [/] Degrau 4 — Swarm e projetos em sandbox
 
-- [ ] Ativar MCPs sob demanda por `cmd /c npx` ou `StreamableHTTP`.
-- [ ] Integrar `github-mcp-server` e `bytebase/dbhub` em modo somente leitura para o banco.
-- [ ] Integrar `playwright-mcp`, `mcp-searxng` e `crawl4ai-mcp-server`.
-- [ ] Avaliar `pydantic/monty` / `sbx` para execução isolada.
+- [x] Gerar agentes especializados com catálogo de modelos, guardrails e teste offline.
+- [x] Executar subtarefas em um workflow ADK paralelo, com limite de workers e verificação final.
+- [x] Oferecer operações de projeto em `sandbox/`, removendo arquivos `.env` na cópia e validando caminhos.
+- [x] Preparar MCPs sob demanda por `cmd /c npx` ou `StreamableHTTP`; o DBHub exige configuração somente leitura.
+- [x] Recuperar sessões e agendar jobs de evolução com holdout e publicação opcional de PR.
+- [x] Disponibilizar painel local de aprovação, rejeição e notificações.
 - [ ] Conectar `clips-studio` e `dark-studio` em `sandbox/` e usar a aprovação e os testes de cada projeto para encaminhar mudanças à revisão.
+
+O painel escuta apenas em `127.0.0.1` e usa o banco da fábrica:
+
+```powershell
+python -m factory.ceo_panel --db factory.db
+```
+
+O agendador pode executar um ciclo ou permanecer ativo com um worker. Para evoluir skills, `--job` aponta para uma função importável que retorna `EvolutionJob`, com callbacks de pesquisa, análise, mutação e holdout. A publicação de PR é habilitada por `--publish` e só ocorre após a verificação do holdout e da branch.
+
+```powershell
+python -m factory.scheduler --db factory.db --workers 1 --job meu_job:criar --once
+python -m factory.scheduler --db factory.db --workers 1 --job meu_job:criar --publish
+```
+
+O manifesto WinSW em `deploy/winsw/chasingfknmoney-scheduler.xml` executa o agendador com um worker. O serviço pode receber `FACTORY_SCHEDULE_JOB` e `FACTORY_SCHEDULE_PUBLISH=true` no ambiente. Sem job configurado, o ciclo recupera sessões já aprovadas. Jobs da Fase 1 usam o repositório do escritório; jobs da Fase 2 precisam apontar para um repositório dentro de `sandbox/`.
+
+Instale `.[mcp]` para usar o helper MCP. `playwright-mcp`, `mcp-searxng` e `bytebase/dbhub` podem ser iniciados por `cmd /c npx`; para DBHub local, forneça um TOML que configure todas as fontes como somente leitura. `github-mcp-server`, `crawl4ai-mcp-server` e `pydantic/monty` aceitam uma URL `StreamableHTTP` fornecida pelo operador. Em DBHub remoto, o helper permite apenas a descoberta de objetos. O operador autoriza nomes específicos de ferramentas MCP em `LocalGuardrailPlugin(workspace, allowed_tools={...})` ao montar a aplicação.
+
+As operações de arquivo validam caminhos, links e arquivos `.env`. Os testes de um projeto são código Python e executam com as permissões do processo que inicia o pytest; para projetos de origem não confiável, use isolamento do sistema operacional.

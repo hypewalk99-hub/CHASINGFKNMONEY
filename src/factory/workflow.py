@@ -24,6 +24,7 @@ WITH_AGENTS_STATE_KEY = "factory_with_agents"
 WITH_ESTUDIOSO_STATE_KEY = "factory_with_estudioso"
 APPROVAL_MESSAGE = "Aprove a execução da tarefa para continuar."
 COMPLETED_OUTPUT = "completed"
+REJECTED_OUTPUT = "rejected"
 
 
 @node(rerun_on_resume=False)
@@ -45,6 +46,9 @@ def build_app(
         )
         await send_notification(db_path, dedupe_key=dedupe_key, message=APPROVAL_MESSAGE)
         approval = await ctx.run_node(request_approval, raise_on_wait=True)
+        if isinstance(approval, dict) and approval.get("approved") is False:
+            yield Event(output=REJECTED_OUTPUT)
+            return
         if not isinstance(approval, dict) or approval.get("approved") is not True:
             return
 

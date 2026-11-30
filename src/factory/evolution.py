@@ -29,6 +29,18 @@ class Mutation(BaseModel):
 
 
 @dataclass(frozen=True)
+class EvolutionJob:
+    repo_path: Path
+    skill_path: Path
+    executor: Callable[[Path], Any]
+    analyst: Callable[[Any], Analysis]
+    mutator: Callable[[Analysis, str], Mutation]
+    holdout: Callable[[Path], float]
+    phase: int = 1
+    max_attempts: int = 3
+
+
+@dataclass(frozen=True)
 class EvolutionResult:
     accepted: bool
     branch: str | None

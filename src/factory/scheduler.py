@@ -13,31 +13,17 @@ import sys
 import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import redirect_stdout
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import aiosqlite
 from filelock import FileLock, Timeout
 
 from .db import SQLITE_TIMEOUT, initialize_db
-from .evolution import Analysis, EvolutionResult, Mutation, run_evolution
+from .evolution import Analysis, EvolutionJob, EvolutionResult, Mutation, run_evolution
 from .runner import RUN_ERRORS
 from .supervisor import recover_pending
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class EvolutionJob:
-    repo_path: Path
-    skill_path: Path
-    executor: Callable[[Path], Any]
-    analyst: Callable[[Any], Analysis]
-    mutator: Callable[[Analysis, str], Mutation]
-    holdout: Callable[[Path], float]
-    phase: int = 1
-    max_attempts: int = 3
 
 
 Publisher = Callable[[EvolutionJob, EvolutionResult], Awaitable[str]]

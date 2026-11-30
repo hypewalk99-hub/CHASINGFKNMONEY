@@ -1,0 +1,54 @@
+{
+  "version": 2,
+  "skills": {
+    "google-agents-cli-adk-code": {
+      "source": "google/agents-cli",
+      "commit": "ea7a3c9003d11514c5ba5a46a7ceaffb333e5b76",
+      "sourceType": "github",
+      "skillPath": "skills/google-agents-cli-adk-code/SKILL.md",
+      "computedHash": "2290d3021efb0053caf45ee2f2a908ca106e7b65869370ca4018579c1e3a9401"
+    },
+    "google-agents-cli-deploy": {
+      "source": "google/agents-cli",
+      "commit": "ea7a3c9003d11514c5ba5a46a7ceaffb333e5b76",
+      "sourceType": "github",
+      "skillPath": "skills/google-agents-cli-deploy/SKILL.md",
+      "computedHash": "c053855f149cfdae75ac3ca8fe88f9dbb14b35eed640bd7e793d652163d55346"
+    },
+    "google-agents-cli-eval": {
+      "source": "google/agents-cli",
+      "commit": "ea7a3c9003d11514c5ba5a46a7ceaffb333e5b76",
+      "sourceType": "github",
+      "skillPath": "skills/google-agents-cli-eval/SKILL.md",
+      "computedHash": "72dd276ef5acd395fb795bcfd3b7678dd53a6295b1a41f90fbae95998405a489"
+    },
+    "google-agents-cli-observability": {
+      "source": "google/agents-cli",
+      "commit": "ea7a3c9003d11514c5ba5a46a7ceaffb333e5b76",
+      "sourceType": "github",
+      "skillPath": "skills/google-agents-cli-observability/SKILL.md",
+      "computedHash": "e78f85a65a7bed78113782e3c35366a5a1373bdcb248cc886688ac5efc92a521"
+    },
+    "google-agents-cli-publish": {
+      "source": "google/agents-cli",
+      "commit": "ea7a3c9003d11514c5ba5a46a7ceaffb333e5b76",
+      "sourceType": "github",
+      "skillPath": "skills/google-agents-cli-publish/SKILL.md",
+      "computedHash": "d017d1dab4c0f9814aff364bbb9f353bc0c01d515c8a4abd99a260b468ad9cbf"
+    },
+    "google-agents-cli-scaffold": {
+      "source": "google/agents-cli",
+      "commit": "ea7a3c9003d11514c5ba5a46a7ceaffb333e5b76",
+      "sourceType": "github",
+      "skillPath": "skills/google-agents-cli-scaffold/SKILL.md",
+      "computedHash": "ae07b7865e6211eb0eaefb287c8cf4beb2d49f6623297cd1ba428949ad3401cb"
+    },
+    "google-agents-cli-workflow": {
+      "source": "google/agents-cli",
+      "commit": "ea7a3c9003d11514c5ba5a46a7ceaffb333e5b76",
+      "sourceType": "github",
+      "skillPath": "skills/google-agents-cli-workflow/SKILL.md",
+      "computedHash": "2f911bbd90360905e94a41db5100b645436d6ee9c770164d161a58d8af98aefb"
+    }
+  }
+}

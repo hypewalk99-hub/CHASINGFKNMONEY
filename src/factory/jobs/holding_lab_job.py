@@ -28,6 +28,7 @@ SKILL_ORDER: tuple[str, ...] = (
     "holding-triage",
     "holding-coder",
     "holding-reviewer",
+    "holding-estudioso",
     "agent-factory",
 )
 

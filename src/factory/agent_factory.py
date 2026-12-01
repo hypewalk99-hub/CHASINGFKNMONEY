@@ -233,3 +233,125 @@ def test_agent_has_required_controls(tmp_path, monkeypatch):
             (staged / "test_generated_agent.py").write_text(test, encoding="utf-8", newline="\n")
             os.rename(staged, target)
     return target
+
+
+def _ensure_proposals_table(conn) -> None:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_proposals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        dedupe_key TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        model_alias TEXT NOT NULL,
+        description TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        source_url TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected')) DEFAULT 'pending',
+        output_dir TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )""")
+
+
+def propose_agent_in_db(db_path: Path, spec: AgentSpec, *, source_url: str = "") -> bool:
+    """Registra uma proposta validada de novo especialista para aprovação humana."""
+    import hashlib
+    import sqlite3
+    from datetime import datetime, timezone
+
+    create_ir(spec)
+    dedupe_key = hashlib.sha256(f"{spec.name}:{spec.model_alias}".encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(db_path, timeout=30.0) as conn:
+        _ensure_proposals_table(conn)
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO agent_proposals
+               (dedupe_key, name, model_alias, description, instruction, source_url, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)""",
+            (dedupe_key, spec.name, spec.model_alias, spec.description, spec.instruction, source_url, now),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+
+
+def list_agent_proposals(db_path: Path, *, status: str | None = None) -> list[dict[str, str | int]]:
+    """Lista propostas de novos especialistas registradas no SQLite."""
+    import sqlite3
+
+    if not Path(db_path).exists():
+        return []
+    with sqlite3.connect(db_path, timeout=30.0) as conn:
+        _ensure_proposals_table(conn)
+        conn.row_factory = sqlite3.Row
+        if status is not None:
+            rows = conn.execute(
+                "SELECT id, name, model_alias, description, source_url, status, output_dir, created_at "
+                "FROM agent_proposals WHERE status=? ORDER BY id DESC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, name, model_alias, description, source_url, status, output_dir, created_at "
+                "FROM agent_proposals ORDER BY id DESC"
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def decide_agent_proposal(
+    db_path: Path, proposal_id: int, *, approved: bool, output_root: Path | None = None,
+) -> dict[str, str | int | bool]:
+    """Aprova (gerando o agente) ou rejeita uma proposta de especialista."""
+    import sqlite3
+
+    with sqlite3.connect(db_path, timeout=30.0) as conn:
+        _ensure_proposals_table(conn)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM agent_proposals WHERE id=?", (proposal_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Proposta {proposal_id} não encontrada.")
+        if row["status"] != "pending":
+            raise ValueError(f"Proposta {proposal_id} já decidida ({row['status']}).")
+        output_dir = ""
+        if approved:
+            spec = AgentSpec(
+                name=row["name"],
+                model_alias=row["model_alias"],
+                description=row["description"],
+                instruction=row["instruction"],
+            )
+            root = Path(output_root) if output_root else Path("agents")
+            output_dir = str(generate_agent(spec, root))
+        new_status = "approved" if approved else "rejected"
+        conn.execute(
+            "UPDATE agent_proposals SET status=?, output_dir=? WHERE id=? AND status='pending'",
+            (new_status, output_dir, proposal_id),
+        )
+        conn.commit()
+    return {"id": proposal_id, "status": new_status, "approved": approved, "output_dir": output_dir}
+
+
+def main() -> None:
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Fábrica de especialistas da Holding.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    create_cmd = sub.add_parser("create", help="Gera um novo especialista validado.")
+    create_cmd.add_argument("--name", required=True)
+    create_cmd.add_argument("--alias", required=True, choices=sorted(MODEL_ALIASES))
+    create_cmd.add_argument("--description", required=True)
+    create_cmd.add_argument("--instruction", required=True)
+    create_cmd.add_argument("--output", type=Path, default=Path("agents"))
+    args = parser.parse_args()
+    if args.command == "create":
+        spec = AgentSpec(
+            name=args.name,
+            model_alias=args.alias,
+            description=args.description,
+            instruction=args.instruction,
+        )
+        create_ir(spec)
+        target = generate_agent(spec, args.output)
+        print(json.dumps({"created": str(target), "name": spec.name, "alias": spec.model_alias}))
+
+
+if __name__ == "__main__":
+    main()

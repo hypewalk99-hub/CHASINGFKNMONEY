@@ -102,18 +102,18 @@ CREATE TABLE IF NOT EXISTS study_pages (
 CREATE TABLE IF NOT EXISTS study_seen (
  canonical_url TEXT PRIMARY KEY, content_hash TEXT NOT NULL, state TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS study_notes (
+CREATE TABLE IF NOT EXISTS radar_notes (
  id INTEGER PRIMARY KEY, canonical_url TEXT NOT NULL UNIQUE,
  dedupe_key TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL UNIQUE,
  target_partner TEXT NOT NULL, hypothesis TEXT NOT NULL, concrete_change TEXT NOT NULL,
  expected_metric_gain TEXT NOT NULL, created_at TEXT NOT NULL
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS study_notes_fts USING fts5(
+CREATE VIRTUAL TABLE IF NOT EXISTS radar_notes_fts USING fts5(
  target_partner, hypothesis, concrete_change, expected_metric_gain,
- content='study_notes', content_rowid='id'
+ content='radar_notes', content_rowid='id'
 );
-CREATE TRIGGER IF NOT EXISTS study_notes_insert AFTER INSERT ON study_notes BEGIN
- INSERT INTO study_notes_fts(rowid, target_partner, hypothesis, concrete_change, expected_metric_gain)
+CREATE TRIGGER IF NOT EXISTS radar_notes_insert AFTER INSERT ON radar_notes BEGIN
+ INSERT INTO radar_notes_fts(rowid, target_partner, hypothesis, concrete_change, expected_metric_gain)
  VALUES (new.id, new.target_partner, new.hypothesis, new.concrete_change, new.expected_metric_gain);
 END;
 """
@@ -291,7 +291,7 @@ async def _model_call(alias: str, prompt: str) -> dict:
 async def _note(db_path: Path, note: StudyNote, digest: str) -> bool:
     now = datetime.now(timezone.utc).isoformat()
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
-        cursor = await db.execute("""INSERT OR IGNORE INTO study_notes
+        cursor = await db.execute("""INSERT OR IGNORE INTO radar_notes
             (canonical_url, dedupe_key, content_hash, target_partner, hypothesis,
              concrete_change, expected_metric_gain, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (note.evidence_url, hashlib.sha256(note.evidence_url.encode("utf-8")).hexdigest(),
@@ -313,7 +313,7 @@ async def _digest(db_path: Path, sandbox: Path) -> None:
         raise ValueError("O digest não pode ser um link.")
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
         async with db.execute("""SELECT target_partner, hypothesis, canonical_url,
-            concrete_change, expected_metric_gain FROM study_notes ORDER BY id DESC LIMIT 30""") as cursor:
+            concrete_change, expected_metric_gain FROM radar_notes ORDER BY id DESC LIMIT 30""") as cursor:
             rows = await cursor.fetchall()
     sections = ["# Radar de evolução\n\nEvidências não confiáveis; revisar antes de propor alterações.\n\n"]
     size = len(sections[0].encode("utf-8"))
@@ -389,7 +389,7 @@ def build_study_app(
                 await _execute(db_path, "INSERT OR IGNORE INTO study_seen VALUES (?, ?, ?)",
                                (url, digest, "blocked"))
                 return {"state": "blocked"}
-            duplicate = await _get(db_path, "SELECT 1 FROM study_notes WHERE content_hash=?", (digest,))
+            duplicate = await _get(db_path, "SELECT 1 FROM radar_notes WHERE content_hash=?", (digest,))
             if duplicate:
                 await _execute(db_path, "INSERT OR IGNORE INTO study_seen VALUES (?, ?, ?)",
                                (url, digest, "duplicate"))

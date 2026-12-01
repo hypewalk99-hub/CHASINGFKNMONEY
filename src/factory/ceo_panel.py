@@ -11,6 +11,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, StrictBool
 
+from .agent_factory import decide_agent_proposal
+from .cockpit import collect_status
 from .db import get_pending_task_runs, initialize_db
 from .runner import (
     TaskAlreadyDecidedError,
@@ -95,6 +97,33 @@ def create_app(db_path: Path, *, notifications_path: Path | None = None) -> Fast
     async def notifications() -> list[dict]:
         return recent_notifications(notifications_path)
 
+    @app.get("/api/office-state")
+    async def office_state() -> dict:
+        return collect_status(db_path, office_root=db_path.parent, include_github=False)
+
+    @app.post("/api/agent-proposals/{proposal_id}/decision")
+    async def decide_proposal(proposal_id: int, decision: Decision, request: Request) -> dict:
+        origin = request.headers.get("origin")
+        if origin:
+            parsed = urlsplit(origin)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or parsed.hostname not in {"127.0.0.1", "localhost"}
+                or parsed.netloc != request.headers.get("host")
+            ):
+                raise HTTPException(status_code=403, detail="Origem inválida.")
+        try:
+            return decide_agent_proposal(
+                db_path,
+                proposal_id,
+                approved=decision.approved,
+                output_root=db_path.parent / "agents",
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
     async def apply_decision(user_id: str, session_id: str, decision: Decision, request: Request) -> dict:
         origin = request.headers.get("origin")
         if origin:
@@ -142,24 +171,39 @@ def main() -> None:
 
 _HTML = """<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pendências da fábrica</title><style>
-body{font:16px system-ui,sans-serif;background:#f4f5f2;color:#19211c;margin:0}
-main{max-width:760px;margin:48px auto;padding:0 24px}h1{font-size:2rem;margin-bottom:8px}
-h2{font-size:1.2rem;margin-top:40px}p{line-height:1.5}article{background:#fff;border:1px solid #d8dfd8;
-border-radius:8px;margin:12px 0;padding:20px}button{padding:9px 16px;margin:8px 8px 0 0;
-border:1px solid #274b36;border-radius:5px;background:#274b36;color:#fff;cursor:pointer}
-button.reject{background:white;color:#274b36}button:disabled{opacity:.5;cursor:wait}
-.meta{color:#526359;font-size:.9rem}#status{min-height:1.5em;color:#75431e}
-</style></head><body><main><h1>Pendências</h1><p>Decisões que aguardam sua atenção.</p>
-<p id="status" role="status" aria-live="polite"></p><section id="pending"></section>
-<h2>Notificações recentes</h2><section id="notices"></section></main><script>
-const pending=document.querySelector('#pending'), notices=document.querySelector('#notices');
-const status=document.querySelector('#status');
+<title>Escritório da Holding</title><style>
+body{font:15px system-ui,sans-serif;background:#f4f5f2;color:#19211c;margin:0}
+main{max-width:960px;margin:32px auto;padding:0 24px}h1{font-size:1.8rem;margin-bottom:4px}
+h2{font-size:1.15rem;margin-top:28px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+article,.station{background:#fff;border:1px solid #d8dfd8;border-radius:8px;padding:14px}
+.station h3{margin:0 0 6px;font-size:1rem;display:flex;justify-content:space-between;align-items:center}
+.badge{font-size:.75rem;padding:2px 8px;border-radius:12px;background:#e6ece7;color:#274b36}
+.badge.working{background:#d7f3df;color:#145a32}.badge.error,.badge.rate_limited{background:#fadbd8;color:#78281f}
+button{padding:8px 14px;margin:8px 8px 0 0;border:1px solid #274b36;border-radius:5px;background:#274b36;color:#fff;cursor:pointer}
+button.reject{background:#fff;color:#274b36}button:disabled{opacity:.5;cursor:wait}
+.meta{color:#526359;font-size:.85rem}#status{min-height:1.4em;color:#75431e}
+</style></head><body><main><h1>Escritório da Holding 24/7</h1>
+<p class="meta">Especialistas ativos, freio de cota e aprovações humanas (HITL).</p>
+<p id="status" role="status" aria-live="polite"></p>
+<h2>Estações dos Especialistas</h2><section id="office" class="grid"></section>
+<h2>Decisões Pendentes</h2><section id="pending"></section>
+<h2>Novos Especialistas Propostos</h2><section id="proposals"></section>
+<h2>Notificações Recentes</h2><section id="notices"></section></main><script>
+const office=document.querySelector('#office'),pending=document.querySelector('#pending'),
+proposals=document.querySelector('#proposals'),notices=document.querySelector('#notices'),status=document.querySelector('#status');
 function text(tag,value,cls){const el=document.createElement(tag);el.textContent=value||'';if(cls)el.className=cls;return el}
 async function load(){
-  const [p,n]=await Promise.all([fetch('/api/pending'),fetch('/api/notifications')]);
-  if(!p.ok||!n.ok)throw new Error('Não foi possível carregar as pendências.');
-  const tasks=await p.json(), history=await n.json();pending.replaceChildren();notices.replaceChildren();
+  const [p,n,o]=await Promise.all([fetch('/api/pending'),fetch('/api/notifications'),fetch('/api/office-state')]);
+  if(!p.ok||!n.ok||!o.ok)throw new Error('Não foi possível carregar o escritório.');
+  const tasks=await p.json(), history=await n.json(), state=await o.json();
+  office.replaceChildren();pending.replaceChildren();proposals.replaceChildren();notices.replaceChildren();
+  for(const sp of (state.specialists||[])){
+    const card=document.createElement('div');card.className='station';
+    const h=document.createElement('h3');h.append(text('span',sp.agent_name),text('span',sp.status,'badge '+sp.status));
+    card.append(h,text('p',`Free: ${sp.free_calls} · Ollama: ${sp.ollama_calls} · Pago: ${sp.paid_calls}`,'meta'));
+    if(sp.task_summary)card.append(text('p',sp.task_summary,'meta'));
+    office.append(card);
+  }
   if(!tasks.length)pending.append(text('p','Nenhuma decisão pendente.'));
   for(const task of tasks){
     const card=document.createElement('article');card.append(text('p',task.task||task.message||'Aprovação solicitada'));
@@ -169,11 +213,27 @@ async function load(){
       button.onclick=async()=>{card.querySelectorAll('button').forEach(b=>b.disabled=true);status.textContent='Registrando decisão…';
         try{const response=await fetch('/api/decisions',
           {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:task.user_id,session_id:task.session_id,approved})});
-          if(!response.ok)throw new Error('A decisão não pôde ser concluída. Atualize a página e verifique a tarefa.');
+          if(!response.ok)throw new Error('Falha ao registrar decisão.');
           status.textContent='Decisão registrada.';await load();
         }catch(error){status.textContent=error.message;card.querySelectorAll('button').forEach(b=>b.disabled=false)}};
       card.append(button);
     }pending.append(card);
+  }
+  const props=state.agent_proposals||[];
+  if(!props.length)proposals.append(text('p','Nenhuma proposta de novo especialista.'));
+  for(const pr of props){
+    const card=document.createElement('article');card.append(text('p',`${pr.name} (${pr.model_alias})`));
+    card.append(text('p',pr.description,'meta'));
+    for(const [label,approved] of [['Aprovar Criação',true],['Rejeitar',false]]){
+      const button=text('button',label,approved?'':'reject');button.type='button';
+      button.onclick=async()=>{button.disabled=true;status.textContent='Processando proposta…';
+        try{const r=await fetch(`/api/agent-proposals/${pr.id}/decision`,
+          {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({approved})});
+          if(!r.ok)throw new Error('Falha ao decidir proposta.');
+          status.textContent='Proposta atualizada.';await load();
+        }catch(e){status.textContent=e.message;button.disabled=false}};
+      card.append(button);
+    }proposals.append(card);
   }
   if(!history.length)notices.append(text('p','Nenhuma notificação recente.'));
   for(const item of history.slice().reverse()){const card=document.createElement('article');card.append(text('p',item.message));notices.append(card)}

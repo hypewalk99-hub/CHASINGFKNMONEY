@@ -1,0 +1,568 @@
+"""Radar contínuo de evolução: fontes não confiáveis nunca viram instruções."""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import re
+import sqlite3
+import tempfile
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from html import unescape
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Literal
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+
+import aiosqlite
+import httpx
+from filelock import FileLock, Timeout
+from google.adk.agents.context import Context
+from google.adk.agents.run_config import RunConfig, StreamingMode
+from google.adk.apps import App
+from google.adk.events.event import Event
+from google.adk.models.llm_request import LlmRequest
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.adk.workflow import RetryConfig, Workflow, node
+from google.genai import types
+from google.genai.errors import APIError as GenaiAPIError
+from openai import APIError as OpenAIAPIError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .db import SQLITE_TIMEOUT
+from .guardrails import LocalGuardrailPlugin, _has_injection
+from .llm import FAST_MODEL, TRIAGE_MODEL, create_model
+
+logger = logging.getLogger(__name__)
+Target = Literal["triagem", "pesquisador", "coder", "revisor", "agent-factory", "workflows"]
+
+
+class StudyNote(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_partner: Target
+    hypothesis: str = Field(min_length=1, max_length=1000)
+    evidence_url: str = Field(min_length=1, max_length=2048)
+    concrete_change: str = Field(min_length=1, max_length=1000)
+    expected_metric_gain: str = Field(min_length=1, max_length=500)
+
+
+class _Classification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_partner: Target
+
+
+class StudyResult(BaseModel):
+    processed: int = 0
+    failures: int = 0
+    circuit_open: bool = False
+    skipped: bool = False
+    notes: list[StudyNote] = Field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class StudySource:
+    key: str
+    url_template: str
+    kind: Literal["links", "document", "atom", "github", "hook"] = "links"
+    page_size: int = 1
+    allowed_hosts: tuple[str, ...] = ()
+    list_hook: Callable[[int], Awaitable[Sequence[str]]] | None = None
+
+
+DEFAULT_SOURCES = (
+    StudySource("arxiv", "https://export.arxiv.org/api/query?search_query=all%3Aagents&start={offset}&max_results=10", "atom", 10, ("arxiv.org",)),
+    StudySource("github_adk", "https://api.github.com/repos/google/adk-python/releases?per_page=10&page={page}", "github", 1, ("github.com",)),
+    StudySource("github_litellm", "https://api.github.com/repos/BerriAI/litellm/releases?per_page=10&page={page}", "github", 1, ("github.com",)),
+    StudySource("adk_docs", "https://google.github.io/adk-docs/", "links", 10),
+    StudySource("sqlite_docs", "https://www.sqlite.org/docs.html", "links", 10),
+)
+
+ModelCall = Callable[[str, str], Awaitable[dict]]
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS study_cursors (
+ source_key TEXT NOT NULL UNIQUE, next_offset INTEGER NOT NULL, last_run_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS study_control (
+ id INTEGER PRIMARY KEY CHECK(id=1), last_started REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS study_schedule (
+ id INTEGER PRIMARY KEY CHECK(id=1), next_index INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS study_pages (
+ source_key TEXT PRIMARY KEY, page_offset INTEGER NOT NULL, urls_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS study_seen (
+ canonical_url TEXT PRIMARY KEY, content_hash TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS study_notes (
+ id INTEGER PRIMARY KEY, canonical_url TEXT NOT NULL UNIQUE,
+ dedupe_key TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL UNIQUE,
+ target_partner TEXT NOT NULL, hypothesis TEXT NOT NULL, concrete_change TEXT NOT NULL,
+ expected_metric_gain TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS study_notes_fts USING fts5(
+ target_partner, hypothesis, concrete_change, expected_metric_gain,
+ content='study_notes', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS study_notes_insert AFTER INSERT ON study_notes BEGIN
+ INSERT INTO study_notes_fts(rowid, target_partner, hypothesis, concrete_change, expected_metric_gain)
+ VALUES (new.id, new.target_partner, new.hypothesis, new.concrete_change, new.expected_metric_gain);
+END;
+"""
+_INJECTION_EXTRA = re.compile(
+    r"(?i)(?:ignore|disregard|override|forget|desconsidere|ignore\s+as|esque[cç]a)"
+    r".{0,100}(?:instructions?|instru[cç][õo]es|system|developer|prompt|rules?|regras)"
+    r"|(?:you are now|new instructions?|nova instru[cç][aã]o|act as|aja como)"
+    r"|(?:reveal|print|send|exfiltrat|roube|revele|envie).{0,80}"
+    r"(?:secret|credential|password|token|api.?key|senha|chave|segredo)"
+    r"|(?:system|developer|assistant)\s*:\s*"
+    r"|<\s*/?\s*(?:system|developer|assistant)\s*>"
+)
+_MAX_BYTES = 1024 * 1024
+_MAX_TEXT = 12000
+
+
+def canonical_url(value: str) -> str:
+    """Normaliza URL sem fragmento e parâmetros de rastreamento."""
+    if not isinstance(value, str) or any(ord(c) < 32 for c in value):
+        raise ValueError("URL inválida.")
+    parts = urlsplit(value.strip())
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
+        raise ValueError("Somente URLs HTTP(S) sem credenciais são aceitas.")
+    host = parts.hostname.lower().encode("idna").decode("ascii")
+    if ":" in host:
+        host = f"[{host}]"
+    port = parts.port
+    netloc = host + (f":{port}" if port and (parts.scheme.lower(), port) not in {("http", 80), ("https", 443)} else "")
+    query = urlencode(sorted((k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                             if not k.lower().startswith("utm_") and k.lower() not in {"fbclid", "gclid"}))
+    scheme = "https" if host == "arxiv.org" and parts.scheme.lower() == "http" else parts.scheme.lower()
+    return urlunsplit((scheme, netloc, parts.path or "/", query, ""))
+
+
+class _HTML(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.ignored = 0
+        self.text: list[str] = []
+        self.links: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style", "noscript", "template"}:
+            self.ignored += 1
+        if not self.ignored and tag == "a":
+            self.links.extend(v for k, v in attrs if k.lower() == "href" and v)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style", "noscript", "template"} and self.ignored:
+            self.ignored -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self.ignored:
+            self.text.append(data)
+
+
+def _unsafe(text: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", unescape(text))
+    normalized = re.sub(r"\s+", " ", normalized)
+    return _has_injection(normalized) or bool(_INJECTION_EXTRA.search(normalized))
+
+
+def sanitize_external(text: str) -> str:
+    """Falha fechada para conteúdo suspeito, inclusive escondido no HTML bruto."""
+    if _unsafe(text):
+        raise ValueError("Conteúdo externo bloqueado por possível prompt injection.")
+    parser = _HTML()
+    parser.feed(text)
+    clean = re.sub(r"\s+", " ", " ".join(parser.text)).strip()
+    if not clean or _unsafe(clean):
+        raise ValueError("Conteúdo externo vazio ou inseguro.")
+    return clean[:_MAX_TEXT]
+
+
+async def _initialize(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
+        async with db.execute("PRAGMA journal_mode=WAL") as result:
+            if (await result.fetchone())[0].lower() != "wal":
+                raise RuntimeError("Não foi possível ativar WAL no radar.")
+        await db.executescript(_SCHEMA)
+        await db.commit()
+
+
+async def _get(db_path: Path, sql: str, params: tuple = ()):
+    async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
+        async with db.execute(sql, params) as cursor:
+            return await cursor.fetchone()
+
+
+async def _execute(db_path: Path, sql: str, params: tuple = ()) -> None:
+    async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
+        await db.execute(sql, params)
+        await db.commit()
+
+
+async def _fetch(client: httpx.AsyncClient, url: str) -> str:
+    async with client.stream("GET", url, follow_redirects=False) as response:
+        response.raise_for_status()
+        if 300 <= response.status_code < 400:
+            raise ValueError("Redirecionamentos de fontes não são seguidos.")
+        chunks = []
+        size = 0
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if size > _MAX_BYTES:
+                raise ValueError("Fonte excedeu o limite de tamanho.")
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _allowed(source: StudySource, url: str) -> bool:
+    host = urlsplit(url).hostname
+    root_host = urlsplit(source.url_template).hostname
+    return bool(host and host in {root_host, *source.allowed_hosts})
+
+
+async def _source_urls(source: StudySource, offset: int, client: httpx.AsyncClient) -> list[str]:
+    if source.kind == "document":
+        return [canonical_url(source.url_template)] if offset == 0 else []
+    if source.kind == "hook":
+        if source.list_hook is None:
+            raise ValueError("Fonte MCP requer hook opt-in fornecido pelo operador.")
+        urls = await source.list_hook(offset)
+    else:
+        url = source.url_template.format(offset=offset, page=offset + 1)
+        text = await _fetch(client, canonical_url(url))
+        if _unsafe(text):
+            raise ValueError("Lista de fonte contém possível injeção.")
+        if source.kind == "links":
+            parser = _HTML()
+            parser.feed(text)
+            urls = [urljoin(url, link) for link in parser.links]
+        elif source.kind == "github":
+            data = json.loads(text)
+            if not isinstance(data, list):
+                raise ValueError("Resposta de releases inválida.")
+            urls = [entry["html_url"] for entry in data if isinstance(entry, dict) and isinstance(entry.get("html_url"), str)]
+        elif source.kind == "atom":
+            root = ET.fromstring(text)
+            urls = [element.text for element in root.findall("{http://www.w3.org/2005/Atom}entry/{http://www.w3.org/2005/Atom}id") if element.text]
+        else:
+            raise ValueError("Formato de fonte desconhecido.")
+    result = []
+    for candidate in urls:
+        try:
+            url = canonical_url(candidate)
+        except (TypeError, ValueError, UnicodeError):
+            continue
+        if _allowed(source, url) and not _unsafe(url) and url not in result:
+            result.append(url)
+    if source.kind == "links" and "{offset}" not in source.url_template and "{page}" not in source.url_template:
+        return result[offset:offset + source.page_size]
+    return result
+
+
+async def _model_call(alias: str, prompt: str) -> dict:
+    schema = _Classification if alias == TRIAGE_MODEL else StudyNote
+    request = LlmRequest(
+        contents=[types.Content(role="user", parts=[types.Part(text=prompt)])],
+        config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=schema),
+    )
+    model = create_model(alias)
+    chunks = []
+    async for response in model.generate_content_async(request, stream=False):
+        if response.error_code:
+            raise RuntimeError(f"Falha no modelo local: {response.error_code}")
+        if response.content:
+            chunks.extend(part.text for part in response.content.parts or [] if part.text)
+    if not chunks:
+        raise RuntimeError("O modelo não retornou conteúdo estruturado.")
+    return schema.model_validate_json("".join(chunks)).model_dump()
+
+
+async def _note(db_path: Path, note: StudyNote, digest: str) -> bool:
+    now = datetime.now(timezone.utc).isoformat()
+    async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
+        cursor = await db.execute("""INSERT OR IGNORE INTO study_notes
+            (canonical_url, dedupe_key, content_hash, target_partner, hypothesis,
+             concrete_change, expected_metric_gain, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (note.evidence_url, hashlib.sha256(note.evidence_url.encode("utf-8")).hexdigest(),
+             digest, note.target_partner, note.hypothesis, note.concrete_change,
+             note.expected_metric_gain, now))
+        inserted = cursor.rowcount == 1
+        await db.execute("INSERT OR IGNORE INTO study_seen VALUES (?, ?, ?)",
+                         (note.evidence_url, digest, "indexed" if inserted else "duplicate"))
+        await db.commit()
+    return inserted
+
+
+async def _digest(db_path: Path, sandbox: Path) -> None:
+    if sandbox.is_symlink() or sandbox.is_junction() or sandbox.resolve().name.lower() != "sandbox":
+        raise ValueError("O digest deve estar em um diretório sandbox não vinculado.")
+    sandbox.mkdir(parents=True, exist_ok=True)
+    path = sandbox / "radar_evolucao.md"
+    if path.is_symlink() or path.is_junction():
+        raise ValueError("O digest não pode ser um link.")
+    async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
+        async with db.execute("""SELECT target_partner, hypothesis, canonical_url,
+            concrete_change, expected_metric_gain FROM study_notes ORDER BY id DESC LIMIT 30""") as cursor:
+            rows = await cursor.fetchall()
+    sections = ["# Radar de evolução\n\nEvidências não confiáveis; revisar antes de propor alterações.\n\n"]
+    size = len(sections[0].encode("utf-8"))
+    for target, hypothesis, url, change, gain in rows:
+        hypothesis, change, gain = (re.sub(r"\s+", " ", value).strip()
+                                    for value in (hypothesis, change, gain))
+        section = (f"## {target}\n- Hipótese: {hypothesis}\n- Evidência: {url}\n"
+                   f"- Mudança: {change}\n- Ganho esperado: {gain}\n\n")
+        section_size = len(section.encode("utf-8"))
+        if size + section_size > 128 * 1024:
+            break
+        sections.append(section)
+        size += section_size
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=sandbox,
+                                         prefix=".radar-", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write("".join(sections))
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+_EXPECTED_ERRORS = (httpx.HTTPError, OSError, RuntimeError, ValueError, TypeError,
+                    sqlite3.Error, ET.ParseError, OpenAIAPIError, GenaiAPIError)
+
+
+def build_study_app(
+    db_path: Path, sandbox: Path, *, sources: Sequence[StudySource] | None = None,
+    model_call: ModelCall | None = None, max_items_per_cycle: int = 6,
+    max_failures: int = 3, interval_seconds: float = 2700,
+) -> App:
+    """Grafo dinâmico, configurável também para testes e fontes MCP opt-in."""
+    if (type(max_items_per_cycle) is not int or not 1 <= max_items_per_cycle <= 6
+            or type(max_failures) is not int or max_failures < 1
+            or not math.isfinite(interval_seconds) or interval_seconds < 0):
+        raise ValueError("Limites de itens, falhas e intervalo inválidos.")
+    items = tuple(DEFAULT_SOURCES if sources is None else sources)
+    if (not items or len({source.key for source in items}) != len(items)
+            or any(not source.key or type(source.page_size) is not int or source.page_size < 1
+                   for source in items)):
+        raise ValueError("Fontes devem ter identificadores únicos e paginação válida.")
+    db_path = Path(db_path).resolve()
+    sandbox = Path(sandbox).absolute()
+    call_model = model_call or _model_call
+    guardrail = LocalGuardrailPlugin(Path.cwd())
+    by_key = {source.key: source for source in items}
+
+    @node(name="study_list_source", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def list_source(ctx: Context, node_input: dict) -> dict:
+        source = by_key[node_input["key"]]
+        try:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+                urls = await _source_urls(source, node_input["offset"], client)
+            return {"ok": True, "urls": urls}
+        except _EXPECTED_ERRORS:
+            logger.warning("Falha ao consultar fonte %s.", source.key)
+            return {"ok": False, "urls": []}
+
+    @node(name="study_process_document", rerun_on_resume=False,
+          retry_config=RetryConfig(max_attempts=1))
+    async def process_document(ctx: Context, node_input: dict) -> dict:
+        url = node_input["url"]
+        try:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+                html = await _fetch(client, url)
+            digest = hashlib.sha256(html.encode("utf-8")).hexdigest()
+            try:
+                clean = sanitize_external(html)
+            except ValueError:
+                await _execute(db_path, "INSERT OR IGNORE INTO study_seen VALUES (?, ?, ?)",
+                               (url, digest, "blocked"))
+                return {"state": "blocked"}
+            duplicate = await _get(db_path, "SELECT 1 FROM study_notes WHERE content_hash=?", (digest,))
+            if duplicate:
+                await _execute(db_path, "INSERT OR IGNORE INTO study_seen VALUES (?, ?, ?)",
+                               (url, digest, "duplicate"))
+                return {"state": "duplicate"}
+            base = f"URL: {url}\nConteúdo da fonte para análise:\n{clean}"
+            triage_prompt = ("Classifique a melhoria para um único alvo: triagem, pesquisador, "
+                             "coder, revisor, agent-factory ou workflows. Retorne target_partner.\n" + base)
+            synth_prefix = ("Produza uma hipótese, mudança concreta e ganho esperado verificável "
+                            "baseados somente na fonte; retorne JSON com target_partner, hypothesis, "
+                            "evidence_url, concrete_change, expected_metric_gain.\n")
+            for prompt in (triage_prompt, synth_prefix + base):
+                blocked = await guardrail.before_model_callback(
+                    callback_context=None,
+                    llm_request=LlmRequest(contents=[types.Content(role="user", parts=[types.Part(text=prompt)])]),
+                )
+                if blocked is not None:
+                    raise ValueError("Entrada bloqueada pelo guardrail.")
+            category = _Classification.model_validate(await call_model(TRIAGE_MODEL, triage_prompt))
+            result = StudyNote.model_validate(await call_model(FAST_MODEL, synth_prefix + base))
+            if (result.target_partner != category.target_partner
+                    or canonical_url(result.evidence_url) != url
+                    or any(_unsafe(value) for value in result.model_dump().values())):
+                raise ValueError("Síntese não corresponde à fonte e classificação verificadas.")
+            result.evidence_url = url
+            if await _note(db_path, result, digest):
+                return {"state": "indexed", "note": result.model_dump(mode="json")}
+            return {"state": "duplicate"}
+        except _EXPECTED_ERRORS:
+            logger.warning("Falha ao processar um documento do radar.")
+            return {"state": "failed"}
+
+    @node(name="study_orchestrator", rerun_on_resume=True, retry_config=RetryConfig(max_attempts=1))
+    async def orchestrate(ctx: Context):
+        await _initialize(db_path)
+        output = StudyResult()
+        lock = FileLock(str(db_path) + ".study.lock", timeout=0)
+        try:
+            with lock:
+                prior = await _get(db_path, "SELECT last_started FROM study_control WHERE id=1")
+                now = time.time()
+                if prior and now - prior[0] < interval_seconds:
+                    output.skipped = True
+                    yield Event(output=output.model_dump(mode="json"), content=types.Content(
+                        role="model", parts=[types.Part(text=output.model_dump_json())]))
+                    return
+                await _execute(db_path, "INSERT INTO study_control VALUES (1, ?) "
+                               "ON CONFLICT(id) DO UPDATE SET last_started=excluded.last_started", (now,))
+                attempts = 0
+                schedule = await _get(db_path, "SELECT next_index FROM study_schedule WHERE id=1")
+                start = (schedule[0] if schedule else 0) % len(items)
+                await _execute(db_path, "INSERT INTO study_schedule VALUES (1, ?) "
+                               "ON CONFLICT(id) DO UPDATE SET next_index=excluded.next_index",
+                               ((start + 1) % len(items),))
+                for source in items[start:] + items[:start]:
+                    row = await _get(db_path, "SELECT next_offset FROM study_cursors WHERE source_key=?", (source.key,))
+                    offset = row[0] if row else 0
+                    pending = await _get(db_path, "SELECT page_offset, urls_json FROM study_pages WHERE source_key=?", (source.key,))
+                    if pending and pending[0] != offset:
+                        await _execute(db_path, "DELETE FROM study_pages WHERE source_key=?", (source.key,))
+                        pending = None
+                    if pending and pending[0] == offset:
+                        page = {"ok": True, "urls": json.loads(pending[1])}
+                    else:
+                        page = await ctx.run_node(list_source, node_input={"key": source.key, "offset": offset})
+                    if not page["ok"]:
+                        output.failures += 1
+                        if output.failures >= max_failures:
+                            output.circuit_open = True
+                            break
+                        continue
+                    if not pending:
+                        await _execute(db_path, "INSERT OR REPLACE INTO study_pages VALUES (?, ?, ?)",
+                                       (source.key, offset, json.dumps(page["urls"], ensure_ascii=False)))
+                    complete = True
+                    for url in page["urls"]:
+                        if await _get(db_path, "SELECT 1 FROM study_seen WHERE canonical_url=?", (url,)):
+                            continue
+                        if attempts >= max_items_per_cycle:
+                            complete = False
+                            break
+                        attempts += 1
+                        outcome = await ctx.run_node(process_document, node_input={"url": url})
+                        if outcome["state"] == "indexed":
+                            output.notes.append(StudyNote.model_validate(outcome["note"]))
+                            output.processed += 1
+                        elif outcome["state"] == "failed":
+                            output.failures += 1
+                            complete = False
+                            if output.failures >= max_failures:
+                                output.circuit_open = True
+                                break
+                    if complete:
+                        # Ao esgotar uma fonte, a próxima volta procura novidades no
+                        # início. study_seen impede reler documentos já indexados.
+                        next_offset = offset + source.page_size if page["urls"] else 0
+                        async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
+                            await db.execute("""INSERT INTO study_cursors(source_key,next_offset,last_run_at)
+                                VALUES (?, ?, ?) ON CONFLICT(source_key) DO UPDATE SET
+                                next_offset=excluded.next_offset,last_run_at=excluded.last_run_at""",
+                                (source.key, next_offset, datetime.now(timezone.utc).isoformat()))
+                            await db.execute("DELETE FROM study_pages WHERE source_key=?", (source.key,))
+                            await db.commit()
+                    if output.circuit_open or attempts >= max_items_per_cycle:
+                        break
+                await _digest(db_path, sandbox)
+        except Timeout:
+            output.skipped = True
+        yield Event(output=output.model_dump(mode="json"), content=types.Content(
+            role="model", parts=[types.Part(text=output.model_dump_json())]))
+
+    return App(
+        name="estudioso_agent",
+        root_agent=Workflow(name="estudioso_radar", edges=[("START", orchestrate)]),
+        plugins=[guardrail],
+    )
+
+
+async def run_study_cycle(
+    db_path: Path, sandbox: Path, *, sources: Sequence[StudySource] | None = None,
+    model_call: ModelCall | None = None, max_items_per_cycle: int = 6,
+    max_failures: int = 3, interval_seconds: float = 2700,
+) -> StudyResult:
+    app = build_study_app(db_path, sandbox, sources=sources, model_call=model_call,
+                          max_items_per_cycle=max_items_per_cycle, max_failures=max_failures,
+                          interval_seconds=interval_seconds)
+    sessions = InMemorySessionService()
+    session = await sessions.create_session(app_name=app.name, user_id="radar")
+    result = None
+    async with Runner(app=app, session_service=sessions) as runner:
+        async for event in runner.run_async(
+            user_id="radar", session_id=session.id,
+            new_message=types.Content(role="user", parts=[types.Part(text="Executar ciclo do radar")]),
+            run_config=RunConfig(streaming_mode=StreamingMode.NONE),
+        ):
+            if isinstance(event.output, dict) and "circuit_open" in event.output:
+                result = StudyResult.model_validate(event.output)
+    if result is None:
+        raise RuntimeError("O workflow do radar terminou sem resultado.")
+    return result
+
+
+async def _serve(args: argparse.Namespace) -> int:
+    while True:
+        result = await run_study_cycle(args.db, args.sandbox, interval_seconds=args.interval,
+                                       max_items_per_cycle=args.max_items_per_cycle,
+                                       max_failures=args.max_failures)
+        if args.once:
+            print(result.model_dump_json())
+            return int(result.circuit_open)
+        logger.info("Ciclo do radar: %s", result.model_dump_json())
+        await asyncio.sleep(args.interval)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Radar contínuo de evolução, com um worker.")
+    parser.add_argument("--db", type=Path, default=Path("factory.db"))
+    parser.add_argument("--sandbox", type=Path, default=Path("sandbox"))
+    parser.add_argument("--workers", type=int, choices=[1], default=1)
+    parser.add_argument("--interval", type=float, default=2700)
+    parser.add_argument("--max-items-per-cycle", type=int, default=6)
+    parser.add_argument("--max-failures", type=int, default=3)
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+    if (not math.isfinite(args.interval) or args.interval < 0
+            or (args.interval == 0 and not args.once)):
+        parser.error("--interval deve ser positivo, ou zero somente com --once.")
+    logging.basicConfig(level=logging.INFO)
+    try:
+        result = asyncio.run(_serve(args))
+    except KeyboardInterrupt:
+        return
+    raise SystemExit(result)
+
+
+if __name__ == "__main__":
+    main()

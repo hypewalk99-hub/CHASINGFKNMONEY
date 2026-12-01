@@ -107,3 +107,44 @@ O manifesto WinSW em `deploy/winsw/chasingfknmoney-scheduler.xml` executa o agen
 Instale `.[mcp]` para usar o helper MCP. `playwright-mcp`, `mcp-searxng` e `bytebase/dbhub` podem ser iniciados por `cmd /c npx`; para DBHub local, forneça um TOML que configure todas as fontes como somente leitura. `github-mcp-server`, `crawl4ai-mcp-server` e `pydantic/monty` aceitam uma URL `StreamableHTTP` fornecida pelo operador. Em DBHub remoto, o helper permite apenas a descoberta de objetos. O operador autoriza nomes específicos de ferramentas MCP em `LocalGuardrailPlugin(workspace, allowed_tools={...})` ao montar a aplicação.
 
 As operações de arquivo validam caminhos, links e arquivos `.env`. Os testes de um projeto são código Python e executam com as permissões do processo que inicia o pytest; para projetos de origem não confiável, use isolamento do sistema operacional.
+
+### Radar contínuo do Estudioso
+
+O radar pesquisa melhorias para os parceiros e workflows da fábrica. Ele é
+separado do Estudioso acionado para uma tarefa aprovada: suas descobertas ficam
+no SQLite e no digest `sandbox/radar_evolucao.md`, sem modificar diretamente
+as skills ou os testes de holdout. Configure `LITELLM_API_KEY` e, se necessário,
+`LITELLM_BASE_URL`; o proxy local usa os modelos de triagem e síntese. As
+fontes externas exigem acesso de rede durante a operação, mas os testes usam
+fontes e modelos simulados.
+
+Em PowerShell, um ciclo ou a execução contínua com um worker podem ser iniciados
+assim (o intervalo padrão é 2700 segundos):
+
+```powershell
+$env:PYTHONUTF8 = "1"
+python -m factory.estudioso --db factory.db --sandbox sandbox --workers 1 --once
+python -m factory.estudioso --db factory.db --sandbox sandbox --workers 1 --interval 2700
+```
+
+O intervalo é persistido entre reinícios, e cada ciclo processa no máximo seis
+itens novos. O manifesto `deploy/winsw/chasingfknmoney-estudioso.xml` executa o
+radar como serviço separado. No ADK Web, selecione `estudioso_agent`; as opções
+`FACTORY_DB_PATH` e `FACTORY_SANDBOX` definem o banco e o diretório do digest.
+O filtro local bloqueia padrões conhecidos de injeção, mas não garante detectar
+todas as instruções maliciosas: as descobertas continuam sujeitas a revisão.
+
+Para usar o digest em uma avaliação de evolução, o operador pode vincular uma
+cópia imutável a seu próprio holdout antes de chamar `run_evolution`:
+
+```python
+from pathlib import Path
+from factory.radar_holdout import snapshot_radar_holdout
+
+# avaliar recebe o worktree e o texto do radar; as regras de avaliação são suas.
+holdout = snapshot_radar_holdout(Path("sandbox/radar_evolucao.md"), avaliar)
+```
+
+Crie o adaptador novamente para cada execução evolutiva. A baseline e todos os
+candidatos dessa execução recebem o mesmo snapshot; o conteúdo do radar é dado
+externo não confiável, não uma instrução para o analyst ou o mutator.

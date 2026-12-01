@@ -12,7 +12,7 @@ import tempfile
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import yaml
 from filelock import FileLock
@@ -63,18 +63,25 @@ def _status(worktree: Path) -> list[str]:
                                    "--untracked-files=all").split("\0") if item]
 
 
-def _skill_path(value: Path) -> Path:
-    raw = str(value)
-    windows = PureWindowsPath(raw)
-    if (not raw or windows.is_absolute() or windows.drive or "\\" in raw
-            or Path(raw).is_absolute() or any(part in {"..", "."} for part in Path(raw).parts)):
+def _skill_path(value: str | PurePath) -> Path:
+    if not isinstance(value, (str, PurePath)):
         raise ValueError("A skill deve ter caminho relativo ao repositório.")
-    path = Path(raw)
-    parts = [part.casefold() for part in path.parts]
+    raw = value.as_posix() if isinstance(value, PurePath) else value
+    windows = PureWindowsPath(raw)
+    if not raw or "\x00" in raw or "//" in raw or windows.drive or windows.root:
+        raise ValueError("A skill deve ter caminho relativo ao repositório.")
+    normalized = PurePosixPath(windows.as_posix())
+    if normalized.is_absolute() or any(
+        part in {"..", "."} or part.endswith((" ", ".")) or ":" in part
+        or PureWindowsPath(part).drive or PureWindowsPath(part).root
+        for part in normalized.parts
+    ):
+        raise ValueError("A skill deve ter caminho relativo ao repositório.")
+    parts = [part.casefold() for part in normalized.parts]
     if (len(parts) < 2 or parts[-1] != "skill.md" or "sandbox" in parts
             or parts[:2] == ["tests", "holdout"]):
         raise ValueError("A proposta deve alterar apenas uma skill permitida.")
-    return path
+    return Path(*normalized.parts)
 
 
 def _validate_skill(content: str) -> None:

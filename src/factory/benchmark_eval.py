@@ -92,40 +92,52 @@ def validate_skill_integrity(skill_name: str, skill_file: Path) -> tuple[bool, s
 
 
 def default_llm_caller(model_alias: str, system_instruction: str, user_prompt: str) -> str:
-    """Chama o proxy LiteLLM local via HTTP síncrono (stream=False, zero churn de event loop)."""
+    """Chama o proxy LiteLLM local via HTTP síncrono com timeout acima da janela de retry do proxy."""
     api_key = os.getenv("LITELLM_API_KEY", "").strip()
     if not api_key:
         raise ValueError("Defina LITELLM_API_KEY para executar o benchmark ao vivo.")
     base_url = (os.getenv("LITELLM_BASE_URL") or DEFAULT_LITELLM_BASE_URL).rstrip("/")
-    payload = json.dumps({
-        "model": model_alias,
-        "messages": [
-            {"role": "system", "content": system_instruction},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.0,
-        "stream": False,
-        "max_tokens": 1200,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=35.0) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
-        raise RuntimeError(f"Falha ao chamar LiteLLM ({model_alias}): {type(err).__name__}") from err
-    choices = data.get("choices") or []
-    if not choices:
-        return ""
-    message = choices[0].get("message") or {}
-    return str(message.get("content") or "")
+    aliases_to_try = [model_alias]
+    if model_alias == FAST_MODEL:
+        aliases_to_try.append(TRIAGE_MODEL)
+    else:
+        aliases_to_try.append(model_alias)
+
+    last_error: Exception | None = None
+    for candidate_alias in aliases_to_try:
+        payload = json.dumps({
+            "model": candidate_alias,
+            "messages": [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.0,
+            "stream": False,
+            "max_tokens": 1200,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=65.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = data.get("choices") or []
+            if not choices:
+                return ""
+            message = choices[0].get("message") or {}
+            return str(message.get("content") or "")
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
+            last_error = err
+            continue
+    raise RuntimeError(
+        f"Falha ao chamar LiteLLM ({model_alias}): {type(last_error).__name__}"
+    ) from last_error
 
 
 def _extract_code_block(text: str, lang: str = "python") -> str:

@@ -51,42 +51,50 @@ def _default_structured_client(schema: type[BaseModel], prompt: str) -> BaseMode
     if not api_key:
         raise ValueError("Defina LITELLM_API_KEY para executar análise/mutação.")
     base_url = (os.getenv("LITELLM_BASE_URL") or DEFAULT_LITELLM_BASE_URL).rstrip("/")
-    payload = json.dumps({
-        "model": TRIAGE_MODEL,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "Retorne APENAS um objeto JSON estrito aderente ao esquema pedido, "
-                    "sem texto adicional ou blocos markdown."
-                ),
+    last_error: Exception | None = None
+    for candidate_alias in (TRIAGE_MODEL, FAST_MODEL):
+        payload = json.dumps({
+            "model": candidate_alias,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Retorne APENAS um objeto JSON estrito aderente ao esquema pedido, "
+                        "sem texto adicional ou blocos markdown."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.2,
+            "stream": False,
+            "max_tokens": 1000,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
             },
-            {"role": "user", "content": prompt},
-        ],
-        "response_format": {"type": "json_object"},
-        "temperature": 0.2,
-        "stream": False,
-        "max_tokens": 1000,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=35.0) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
-        raise RuntimeError(f"Falha ao chamar LiteLLM ({FAST_MODEL}): {type(err).__name__}") from err
-    choices = data.get("choices") or []
-    raw_text = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
-    if not raw_text:
-        raise RuntimeError("LiteLLM retornou resposta vazia.")
-    return schema.model_validate_json(_extract_json_text(raw_text))
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=65.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = data.get("choices") or []
+            raw_text = str(
+                ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+            ).strip()
+            if not raw_text:
+                raise RuntimeError("LiteLLM retornou resposta vazia.")
+            return schema.model_validate_json(_extract_json_text(raw_text))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
+            last_error = err
+            continue
+    raise RuntimeError(
+        f"Falha ao chamar LiteLLM ({TRIAGE_MODEL}): {type(last_error).__name__}"
+    ) from last_error
 
 
 def select_next_skill(db_path: Path) -> str:

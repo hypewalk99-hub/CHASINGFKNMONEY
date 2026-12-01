@@ -558,9 +558,10 @@ def test_adk_web_discovers_and_runs_radar_offline(tmp_path, local_source, monkey
     monkeypatch.setenv("FACTORY_SANDBOX", str(sandbox))
     monkeypatch.setattr(radar, "DEFAULT_SOURCES", (source(base),))
     monkeypatch.setattr(radar, "_model_call", fake_models(calls))
+    monkeypatch.chdir(tmp_path)
     app = get_fast_api_app(
         agents_dir=str(Path(__file__).resolve().parents[1] / "agents"),
-        session_service_uri=URL.create("sqlite", database=str(db)).render_as_string(),
+        session_service_uri="sqlite:///web.db",
         web=True,
         use_local_storage=False,
     )

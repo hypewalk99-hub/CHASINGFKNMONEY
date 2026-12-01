@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,10 +30,18 @@ logger = logging.getLogger(__name__)
 Publisher = Callable[[EvolutionJob, EvolutionResult], Awaitable[str]]
 
 
+def _gh_executable() -> str:
+    found = shutil.which("gh")
+    if found:
+        return found
+    fallback = Path(r"C:\Program Files\GitHub CLI\gh.exe")
+    return str(fallback) if fallback.is_file() else "gh"
+
+
 def _git(repo: Path, *args: str) -> str:
     process = subprocess.run(
         ["git", "-C", str(repo), *args], capture_output=True, text=True,
-        encoding="utf-8", errors="replace", check=False,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
     )
     if process.returncode:
         raise RuntimeError(f"Git falhou: {process.stderr.strip()}")
@@ -186,10 +195,11 @@ def _publish_github(job: EvolutionJob, result: EvolutionResult) -> str:
     if changed.rstrip("\0") != Path(job.skill_path).as_posix():
         raise ValueError("O PR conteria mudanças fora da skill avaliada.")
     _git(repo, "push", "-u", "origin", result.branch)
+    gh = _gh_executable()
     existing = subprocess.run(
-        ["gh", "pr", "list", "--head", result.branch, "--base", "main", "--state", "open",
+        [gh, "pr", "list", "--head", result.branch, "--base", "main", "--state", "open",
          "--json", "url", "--jq", ".[0].url // empty"],
-        cwd=repo, capture_output=True, text=True, encoding="utf-8", check=False,
+        cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
     )
     if existing.returncode:
         raise RuntimeError(f"Não foi possível consultar o PR: {existing.stderr.strip()}")
@@ -201,9 +211,9 @@ def _publish_github(job: EvolutionJob, result: EvolutionResult) -> str:
         body_file = Path(directory) / "body.md"
         body_file.write_text(body, encoding="utf-8")
         created = subprocess.run(
-            ["gh", "pr", "create", "--base", "main", "--head", result.branch,
+            [gh, "pr", "create", "--base", "main", "--head", result.branch,
              "--title", f"Melhora a skill {job.skill_path.parent.name}", "--body-file", str(body_file)],
-            cwd=repo, capture_output=True, text=True, encoding="utf-8", check=False,
+            cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
         )
     if created.returncode:
         raise RuntimeError(f"Não foi possível abrir o PR: {created.stderr.strip()}")
@@ -226,8 +236,8 @@ def _load_job(reference: str) -> EvolutionJob:
 
 
 async def _serve(args: argparse.Namespace) -> int:
-    jobs = [_load_job(args.job)] if args.job else []
     while True:
+        jobs = [_load_job(args.job)] if args.job else []
         with redirect_stdout(sys.stderr):
             summary = await run_cycle(
                 args.db, jobs, office_root=args.office, sandbox_root=args.sandbox,

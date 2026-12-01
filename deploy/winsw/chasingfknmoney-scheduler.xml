@@ -7,6 +7,8 @@
   <executable>%BASE%\..\..\.venv\Scripts\python.exe</executable>
   <arguments>-m factory.scheduler --db factory.db --workers 1 --job factory.jobs.holding_lab_job:build_job</arguments>
   <env name="PYTHONUTF8" value="1"/>
+  <env name="FACTORY_SCHEDULE_JOB" value="factory.jobs.holding_lab_job:build_job"/>
+  <env name="FACTORY_SCHEDULE_PUBLISH" value="true"/>
   <depend>LiteLlmProxy</depend>
   <startmode>Automatic</startmode>
   <onfailure action="restart" delay="10 sec"/>

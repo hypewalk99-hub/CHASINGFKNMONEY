@@ -74,8 +74,10 @@ def local_source(monkeypatch):
         finally:
             local.pair = False
 
+    af_unix = getattr(socket, "AF_UNIX", None)
+
     def safe_address(sock, address):
-        if sock.family == socket.AF_UNIX or getattr(local, "pair", False):
+        if (af_unix is not None and sock.family == af_unix) or getattr(local, "pair", False):
             return True
         return isinstance(address, tuple) and address[:2] == (host, port)
 

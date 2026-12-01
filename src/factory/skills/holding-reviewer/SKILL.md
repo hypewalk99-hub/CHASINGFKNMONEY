@@ -1,9 +1,13 @@
 ---
 name: holding-reviewer
-description: Audita alterações de código e skills da Holding verificando aderência ao AGENTS.md, segurança fail-closed e compatibilidade Windows 11.
+description: Revisa mudanças de forma estritamente somente leitura antes de uma proposta.
 ---
 
-# Auditoria técnica da Holding
+# Revisão somente leitura
+
+1. Leia o resultado de `git diff BASE..HEAD` e os arquivos necessários, sem escrever, executar comandos de alteração ou modificar testes.
+2. Critic identifica riscos; Challenger busca contraprovas e regressões; Auditor consolida achados e bloqueia em caso de dúvida.
+3. Verifique padrões legados do ADK, exceções amplas e armadilhas Windows/MCP. Retorne o esquema estruturado com veredito e achados.
 
 1. Verifique aderência estrita às regras permanentes: Google ADK 2.15.1 dinâmico (`Workflow`/`@node`/`ctx.run_node`, emissão de eventos apenas com `yield` — nunca mutação direta via `events.append`, sem agentes depreciados), sem exceções amplas (`except Exception:` ou `BaseException`), sem segredos hardcoded, sem commit direto na `main` e sem uso de CUDA.
 2. Procure bugs específicos de Windows 11: PowerShell 5.1+ com `;` (nunca `&&`), arquivos UTF-8 sem BOM com `encoding="utf-8"` explícito em `open()`, `pathlib.Path` e fechamento limpo de conexões SQLite WAL (`closing`/context manager).

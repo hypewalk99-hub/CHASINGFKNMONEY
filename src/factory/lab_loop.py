@@ -39,6 +39,8 @@ from .jobs.holding_lab_job import (
     build_skill_job,
     select_next_skill,
 )
+from .nightly_challenger import NightlyResult, PromotionEvent, SkillProposal, run_nightly
+from .nightly_challenger import main as _nightly_main
 from .runner import RUN_ERRORS
 from .telemetry import configure_phoenix
 
@@ -295,7 +297,7 @@ def _load_dotenv_if_present(repo_path: Path) -> None:
             os.environ[key] = value
 
 
-def main() -> None:
+def _study_lab_main() -> None:
     parser = argparse.ArgumentParser(description="Laboratório contínuo da Fase 1 da Holding.")
     parser.add_argument("--db", type=Path, default=Path("factory.db"))
     parser.add_argument("--repo", type=Path, default=Path.cwd())
@@ -352,6 +354,16 @@ def main() -> None:
     except KeyboardInterrupt:
         return
     print(json.dumps(output, ensure_ascii=False))
+
+
+def main() -> None:
+    # Ambos os comandos legados compartilham --repo; --events/--holdout
+    # identificam a promoção noturna, preservando a CLI contínua da Fase 1.
+    if any(arg in {"--events", "--holdout"} or arg.startswith(("--events=", "--holdout="))
+           for arg in sys.argv[1:]):
+        _nightly_main()
+    else:
+        _study_lab_main()
 
 
 if __name__ == "__main__":

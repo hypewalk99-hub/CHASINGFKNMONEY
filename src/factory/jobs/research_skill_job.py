@@ -91,6 +91,7 @@ def _holdout(worktree: Path) -> float:
         bool(re.search(r"\b(hipotes|incertez|lacuna)", text)),
         bool(re.search(r"\b(evidencia|verific|confirm)", text)),
         bool(re.search(r"\bfonte", text)) and bool(re.search(r"\b(cit|referenc|atribui)", text)),
+        bool(re.search(r"\b(cite|citar|referencie|atribua)\b.{0,100}\bcada\b.{0,40}\bafirm", text)),
         bool(re.search(r"\b(falh|indispon|inacess|erro)", text))
         and bool(re.search(r"\b(inform|registr|relat|declar|nao invent)", text)),
         bool(re.search(r"\bescopo", text))

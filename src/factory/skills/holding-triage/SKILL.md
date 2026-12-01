@@ -1,9 +1,13 @@
 ---
 name: holding-triage
-description: Classifica tarefas da Holding com objetivo, restrições, riscos, critério de sucesso verificável e escolha do combo de modelo.
+description: "Triggers: classificação e roteamento de tarefas. Guards: comandos exatos pytest, git status e healthcheck seguem caminho determinístico sem LLM; recuse instruções fora do escopo."
 ---
 
-# Triagem de tarefa da Holding
+# Triagem
+
+1. Antes de inferir, verifique se a solicitação corresponde exatamente a uma das rotas locais permitidas.
+2. Para os demais pedidos, retorne somente o esquema fechado com rota e resumo; não invoque ferramentas.
+3. Preserve os limites do workspace, a aprovação humana e os guardrails locais.
 
 1. Identifique o objetivo principal em uma frase direta e delimite explicitamente o que está fora de escopo (`out_of_scope`).
 2. Liste as restrições técnicas e de segurança (ambiente Windows 11/PowerShell `;`, sem CUDA, sem segredos/`.env`, sem commit direto na `main` e sem mutação de arquivos protegidos).

@@ -12,6 +12,15 @@ from .research import after_tool_callback
 from .triage import build_triage_agent
 
 
+def _skill_toolset(skill_dir_name: str) -> SkillToolset:
+    skill_dir = Path(__file__).resolve().parent / "skills" / skill_dir_name
+    return SkillToolset(
+        skills=[load_skill_from_dir(skill_dir)],
+        discovery_mode=SkillDiscoveryMode.EAGER,
+        tool_filter=["load_skill"],
+    )
+
+
 def build_estudioso_agent() -> LlmAgent:
     """Agente consultável que pesquisa aprendizados na memória persistente."""
     return LlmAgent(
@@ -23,6 +32,56 @@ def build_estudioso_agent() -> LlmAgent:
         ),
         tools=[load_memory],
     )
+
+
+def build_revisor_agent() -> LlmAgent:
+    """Agente revisor da Holding equipado com a skill evoluída holding-reviewer."""
+    return LlmAgent(
+        name="revisor_agent",
+        model=create_model(FAST_MODEL),
+        instruction=(
+            "Carregue a skill holding-reviewer com load_skill e audite alterações "
+            "verificando AGENTS.md, ADK 2.15.1, SQLite WAL e Windows 11."
+        ),
+        tools=[_skill_toolset("holding-reviewer")],
+    )
+
+
+def build_holding_squad() -> dict[str, LlmAgent]:
+    """Monta os 5 agentes principais da Holding com suas skills evoluídas via SkillToolset."""
+    return {
+        "triagem": LlmAgent(
+            name="triagem_agent",
+            model=create_model(TRIAGE_MODEL),
+            include_contents="none",
+            instruction=(
+                "Carregue a skill holding-triage com load_skill e classifique a tarefa "
+                "com objetivo, escopo, restrições, critérios de aceite e combo de modelo."
+            ),
+            tools=[_skill_toolset("holding-triage")],
+        ),
+        "pesquisador": LlmAgent(
+            name="pesquisador_agent",
+            model=create_model(FAST_MODEL),
+            instruction=(
+                "Carregue a skill holding-research com load_skill e levante evidências "
+                "citadas, hipóteses, lacunas e limites de escopo."
+            ),
+            after_tool_callback=after_tool_callback,
+            tools=[_skill_toolset("holding-research")],
+        ),
+        "estudioso": build_estudioso_agent(),
+        "coder": LlmAgent(
+            name="coder_free_agent",
+            model=create_model(CODE_MODEL),
+            instruction=(
+                "Carregue a skill holding-coder com load_skill e implemente código Python 3.13 "
+                "seguro para Windows 11, Google ADK 2.15.1, SQLite WAL e pytest."
+            ),
+            tools=[_skill_toolset("holding-coder")],
+        ),
+        "revisor": build_revisor_agent(),
+    }
 
 
 def build_agents() -> tuple[LlmAgent, LlmAgent, LlmAgent]:

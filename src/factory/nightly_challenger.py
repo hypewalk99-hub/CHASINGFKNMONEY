@@ -1,0 +1,313 @@
+"""Promoções noturnas verificadas, em uma branch e um worktree isolados."""
+
+import argparse
+import hashlib
+import importlib
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import uuid
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass
+from pathlib import Path, PureWindowsPath
+
+import yaml
+from filelock import FileLock
+
+from .guardrails import _has_injection
+
+BRANCH = "auto/nightly-challenger"
+MAX_PROMOTIONS = 6
+MAX_FAILURES = 3
+
+
+@dataclass(frozen=True)
+class SkillProposal:
+    skill_path: Path
+    content: str
+
+
+@dataclass(frozen=True)
+class PromotionEvent:
+    accepted: bool
+    commit: str | None
+    baseline: float | None
+    candidate: float | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class NightlyResult:
+    events: tuple[PromotionEvent, ...]
+    promotions: int
+    failures: int
+    circuit_open: bool
+    limit_reached: bool
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", check=False,
+    )
+    if check and result.returncode:
+        raise RuntimeError(f"Git falhou: {result.stderr.strip()}")
+    return result.stdout
+
+
+def _status(worktree: Path) -> list[str]:
+    return [item for item in _git(worktree, "status", "--porcelain=v1", "-z",
+                                   "--untracked-files=all").split("\0") if item]
+
+
+def _skill_path(value: Path) -> Path:
+    raw = str(value)
+    windows = PureWindowsPath(raw)
+    if (not raw or windows.is_absolute() or windows.drive or "\\" in raw
+            or Path(raw).is_absolute() or any(part in {"..", "."} for part in Path(raw).parts)):
+        raise ValueError("A skill deve ter caminho relativo ao repositório.")
+    path = Path(raw)
+    parts = [part.casefold() for part in path.parts]
+    if (len(parts) < 2 or parts[-1] != "skill.md" or "sandbox" in parts
+            or parts[:2] == ["tests", "holdout"]):
+        raise ValueError("A proposta deve alterar apenas uma skill permitida.")
+    return path
+
+
+def _validate_skill(content: str) -> None:
+    if not isinstance(content, str) or not content.strip() or content.startswith("\ufeff"):
+        raise ValueError("A skill deve conter texto UTF-8 sem BOM.")
+    content.encode("utf-8")
+    lines = content.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError("A skill precisa de frontmatter YAML.")
+    closing = next((i for i, line in enumerate(lines[1:], 1) if line.strip() == "---"), None)
+    if closing is None:
+        raise ValueError("O frontmatter está incompleto.")
+    try:
+        metadata = yaml.safe_load("\n".join(lines[1:closing]))
+    except yaml.YAMLError as error:
+        raise ValueError("O frontmatter é inválido.") from error
+    if (not isinstance(metadata, dict) or not isinstance(metadata.get("name"), str)
+            or not metadata["name"].strip() or not isinstance(metadata.get("description"), str)
+            or not metadata["description"].strip() or _has_injection(content)):
+        raise ValueError("A skill não passou pela validação local.")
+
+
+def _protected_snapshot(worktree: Path) -> dict[str, str]:
+    result = {}
+    for relative in (Path("AGENTS.md"), Path("src/factory/guardrails.py"), Path("src/factory/db.py"),
+                     Path("tests/holdout")):
+        path = worktree / relative
+        if path.is_symlink() or path.is_junction():
+            raise ValueError("Um caminho protegido é um link.")
+        files = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else []
+        for file in files:
+            if file.is_symlink() or file.is_junction():
+                raise ValueError("Um arquivo protegido é um link.")
+            if "__pycache__" in file.parts or file.suffix == ".pyc":
+                continue
+            result[file.relative_to(worktree).as_posix()] = hashlib.sha256(file.read_bytes()).hexdigest()
+    return result
+
+
+def _check(worktree: Path, head: str, status: list[str], protected: dict[str, str]) -> None:
+    if (_git(worktree, "symbolic-ref", "HEAD").strip() != f"refs/heads/{BRANCH}"
+            or _git(worktree, "rev-parse", "HEAD").strip() != head
+            or _status(worktree) != status or _protected_snapshot(worktree) != protected):
+        raise RuntimeError("A validação modificou arquivos, branch ou testes protegidos.")
+
+
+def _score(holdout: Callable[[Path], float], worktree: Path) -> float:
+    value = holdout(worktree)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("Holdout deve retornar uma pontuação finita.")
+    return float(value)
+
+
+def _run_pytest(worktree: Path) -> bool:
+    env = os.environ.copy()
+    env.update(PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+    env["PYTHONPATH"] = str(worktree / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    try:
+        result = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=worktree,
+                                env=env, capture_output=True, timeout=600, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _ast_passes(worktree: Path) -> bool:
+    from .reviewer import scan_files
+
+    tracked = _git(worktree, "ls-files", "-z", "--", "*.py").split("\0")
+    paths = [worktree / item for item in tracked if item and not item.replace("\\", "/").startswith("tests/")]
+    return not scan_files(paths)
+
+
+def _report(sandbox: Path, event: PromotionEvent, skill: Path) -> None:
+    report = sandbox / "relatorio_madrugada.md"
+    if report.is_symlink() or report.is_junction():
+        raise ValueError("O relatório não pode ser um link.")
+    previous = report.read_text(encoding="utf-8") if report.exists() else "# Relatório da madrugada\n"
+    line = (f"\n- `{event.commit}` — `{skill.as_posix()}`: "
+            f"holdout {event.baseline} → {event.candidate}; pytest e AST aprovados.\n")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=sandbox,
+                                         prefix=".relatorio-", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(previous + line)
+        temporary.replace(report)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def run_nightly(
+    repo_path: Path, proposals: Iterable[SkillProposal], holdout: Callable[[Path], float], *,
+    sandbox_root: Path | None = None, pytest_runner: Callable[[Path], bool] | None = None,
+) -> NightlyResult:
+    """Promove imediatamente eventos aprovados; cada evento parte do campeão anterior.
+
+    `pytest_runner` é ponto de injeção para testes; omitido, executa pytest real.
+    O chamador é responsável pela independência e estabilidade do holdout.
+    """
+    repo = Path(repo_path).resolve()
+    if Path(_git(repo, "rev-parse", "--show-toplevel").strip()).resolve() != repo:
+        raise ValueError("repo_path deve ser a raiz de um repositório Git.")
+    sandbox = Path(sandbox_root) if sandbox_root is not None else repo / "sandbox"
+    if sandbox.is_symlink() or sandbox.is_junction() or sandbox.resolve() != (repo / "sandbox").resolve():
+        raise ValueError("O worktree deve estar no sandbox do repositório.")
+    sandbox.mkdir(parents=True, exist_ok=True)
+    test = pytest_runner if pytest_runner is not None else _run_pytest
+    outcomes: list[PromotionEvent] = []
+    promotions = failures = consecutive = 0
+    worktree = sandbox / f"nightly-{uuid.uuid4().hex}"
+    with FileLock(str(sandbox / ".nightly.lock"), timeout=0):
+        existing = subprocess.run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet",
+                                   f"refs/heads/{BRANCH}"], check=False).returncode == 0
+        args = ["worktree", "add"]
+        if not existing:
+            args += ["-b", BRANCH]
+        args += [str(worktree), BRANCH if existing else "HEAD"]
+        _git(repo, *args)
+        try:
+            for proposal in proposals:
+                if promotions >= MAX_PROMOTIONS or consecutive >= MAX_FAILURES:
+                    break
+                baseline = candidate = None
+                skill = None
+                path = None
+                head = None
+                protected = None
+                original = None
+                expected: list[str] = []
+                applied = False
+                try:
+                    if not isinstance(proposal, SkillProposal):
+                        raise ValueError("Evento de skill inválido.")
+                    skill = _skill_path(proposal.skill_path)
+                    _validate_skill(proposal.content)
+                    path = worktree / skill
+                    if (not path.resolve().is_relative_to(worktree.resolve()) or path.is_symlink()
+                            or any(parent.is_symlink() or parent.is_junction()
+                                   for parent in path.parents if parent != worktree and parent.is_relative_to(worktree))):
+                        raise ValueError("A skill não pode sair do worktree nem usar links.")
+                    head = _git(worktree, "rev-parse", "HEAD").strip()
+                    protected = _protected_snapshot(worktree)
+                    _check(worktree, head, [], protected)
+                    baseline = _score(holdout, worktree)
+                    _check(worktree, head, [], protected)
+                    original = path.read_text(encoding="utf-8", newline="") if path.exists() else None
+                    if original == proposal.content:
+                        raise ValueError("A proposta não altera a skill.")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(proposal.content, encoding="utf-8", newline="")
+                    expected = [f" M {skill.as_posix()}" if original is not None else f"?? {skill.as_posix()}"]
+                    applied = True
+                    _check(worktree, head, expected, protected)
+                    candidate = _score(holdout, worktree)
+                    _check(worktree, head, expected, protected)
+                    if path.is_symlink() or path.read_text(encoding="utf-8", newline="") != proposal.content:
+                        raise RuntimeError("O holdout modificou a skill candidata.")
+                    if candidate <= baseline:
+                        reason = "holdout não superou o campeão"
+                    elif not _ast_passes(worktree):
+                        reason = "AST reprovou"
+                    elif test(worktree) is not True:
+                        reason = "pytest reprovou"
+                    else:
+                        reason = "aprovado"
+                    _check(worktree, head, expected, protected)
+                    if path.is_symlink() or path.read_text(encoding="utf-8", newline="") != proposal.content:
+                        raise RuntimeError("A validação modificou a skill candidata.")
+                    if reason != "aprovado":
+                        raise ValueError(reason)
+                    _git(worktree, "add", "--", skill.as_posix())
+                    if _status(worktree) != [f"{'A' if original is None else 'M'}  {skill.as_posix()}"]:
+                        raise RuntimeError("A proposta contém alterações adicionais.")
+                    _git(worktree, "-c", "user.name=Factory", "-c", "user.email=factory@localhost",
+                         "commit", "-m", f"Evolui skill {skill.parent.name}")
+                    commit = _git(worktree, "rev-parse", "HEAD").strip()
+                    if (_git(worktree, "rev-parse", "HEAD^").strip() != head
+                            or _git(worktree, "symbolic-ref", "HEAD").strip() != f"refs/heads/{BRANCH}"
+                            or _status(worktree) or _protected_snapshot(worktree) != protected):
+                        raise RuntimeError("O commit não preservou as restrições de promoção.")
+                    event = PromotionEvent(True, commit, baseline, candidate, reason)
+                    _report(sandbox, event, skill)
+                    outcomes.append(event)
+                    promotions += 1
+                    consecutive = 0
+                except (ValueError, UnicodeError) as error:
+                    if head is not None and protected is not None:
+                        _check(worktree, head, expected if applied else [], protected)
+                        if applied:
+                            if path.is_symlink() or path.read_text(encoding="utf-8", newline="") != proposal.content:
+                                raise RuntimeError("A validação modificou a skill candidata.") from error
+                            if original is None:
+                                path.unlink()
+                            else:
+                                path.write_text(original, encoding="utf-8", newline="")
+                            _check(worktree, head, [], protected)
+                    outcomes.append(PromotionEvent(False, None, baseline, candidate, str(error)))
+                    failures += 1
+                    consecutive += 1
+        finally:
+            _git(repo, "worktree", "remove", "--force", str(worktree))
+    return NightlyResult(tuple(outcomes), promotions, failures,
+                         consecutive >= MAX_FAILURES, promotions >= MAX_PROMOTIONS)
+
+
+def main() -> None:
+    """Recebe eventos JSON locais e um holdout explicitamente escolhido pelo operador."""
+    parser = argparse.ArgumentParser(description="Promove eventos de skill no challenger noturno.")
+    parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument("--events", type=Path, required=True,
+                        help="JSON com lista de objetos skill_path e content.")
+    parser.add_argument("--holdout", required=True, help="Função independente modulo:funcao.")
+    args = parser.parse_args()
+    module, separator, name = args.holdout.partition(":")
+    if not separator or not module or not name:
+        parser.error("--holdout deve ter o formato modulo:funcao.")
+    evaluate = getattr(importlib.import_module(module), name)
+    if not callable(evaluate):
+        parser.error("--holdout deve identificar uma função.")
+    payload = json.loads(args.events.read_text(encoding="utf-8"))
+    if not isinstance(payload, list) or any(
+        not isinstance(item, dict) or set(item) != {"skill_path", "content"}
+        or not isinstance(item["skill_path"], str) or not isinstance(item["content"], str)
+        for item in payload
+    ):
+        parser.error("--events deve conter uma lista de objetos skill_path e content.")
+    proposals = (SkillProposal(Path(item["skill_path"]), item["content"]) for item in payload)
+    result = run_nightly(args.repo, proposals, evaluate)
+    print(json.dumps(asdict(result), ensure_ascii=False))
+    raise SystemExit(int(result.failures > 0))
+
+
+if __name__ == "__main__":
+    main()

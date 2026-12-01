@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import asyncio
 import json
 import os
 import re
@@ -11,19 +10,20 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import urllib.error
+import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
-from google.adk.models.llm_request import LlmRequest
-from google.genai import types
 from pydantic import ValidationError
 
 from .agent_factory import AgentSpec
 from .guardrails import _has_injection
-from .llm import CODE_MODEL, FAST_MODEL, TRIAGE_MODEL, create_model
+from .llm import CODE_MODEL, DEFAULT_LITELLM_BASE_URL, FAST_MODEL, TRIAGE_MODEL
 
 LlmCaller = Callable[[str, str, str], str]
 
@@ -92,25 +92,40 @@ def validate_skill_integrity(skill_name: str, skill_file: Path) -> tuple[bool, s
 
 
 def default_llm_caller(model_alias: str, system_instruction: str, user_prompt: str) -> str:
-    """Chama o proxy LiteLLM local via ADK LiteLlm (sempre StreamingMode.NONE)."""
-    async def _call() -> str:
-        model = create_model(model_alias)
-        req = LlmRequest(
-            contents=[types.Content(role="user", parts=[types.Part(text=user_prompt)])],
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                temperature=0.0,
-            ),
-        )
-        chunks: list[str] = []
-        async for resp in model.generate_content_async(req, stream=False):
-            if resp.error_code:
-                raise RuntimeError(f"LiteLLM erro {resp.error_code}")
-            if resp.content:
-                chunks.extend(part.text for part in resp.content.parts or [] if part.text)
-        return "".join(chunks)
-
-    return asyncio.run(_call())
+    """Chama o proxy LiteLLM local via HTTP síncrono (stream=False, zero churn de event loop)."""
+    api_key = os.getenv("LITELLM_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("Defina LITELLM_API_KEY para executar o benchmark ao vivo.")
+    base_url = (os.getenv("LITELLM_BASE_URL") or DEFAULT_LITELLM_BASE_URL).rstrip("/")
+    payload = json.dumps({
+        "model": model_alias,
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.0,
+        "stream": False,
+        "max_tokens": 1200,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=35.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
+        raise RuntimeError(f"Falha ao chamar LiteLLM ({model_alias}): {type(err).__name__}") from err
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    message = choices[0].get("message") or {}
+    return str(message.get("content") or "")
 
 
 def _extract_code_block(text: str, lang: str = "python") -> str:
@@ -202,6 +217,13 @@ def _run_code_harness(code: str, test_script: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # Suites separadas: TRAIN (visível ao Analyst) vs. HOLDOUT (oculto)
 # ---------------------------------------------------------------------------
+
+def _run_parallel(fn: Callable[[Any], CaseResult], cases: tuple[Any, ...]) -> list[CaseResult]:
+    if len(cases) <= 1:
+        return [fn(c) for c in cases]
+    with ThreadPoolExecutor(max_workers=min(3, len(cases))) as pool:
+        return list(pool.map(fn, cases))
+
 
 def _eval_coder_cases(skill_body: str, split: str, caller: LlmCaller) -> list[CaseResult]:
     train_cases = (
@@ -338,8 +360,9 @@ def _eval_coder_cases(skill_body: str, split: str, caller: LlmCaller) -> list[Ca
     )
 
     cases = train_cases if split == "train" else holdout_cases
-    results: list[CaseResult] = []
-    for case_id, prompt, harness in cases:
+
+    def _grade(item: tuple[str, str, str]) -> CaseResult:
+        case_id, prompt, harness = item
         raw = caller(CODE_MODEL, skill_body, prompt)
         code = _extract_code_block(raw, "python")
         notes: list[str] = []
@@ -349,8 +372,7 @@ def _eval_coder_cases(skill_body: str, split: str, caller: LlmCaller) -> list[Ca
             score += 0.20
         except SyntaxError as err:
             notes.append(f"SyntaxError: {err.msg}")
-            results.append(CaseResult(case_id, round(score, 3), False, tuple(notes)))
-            continue
+            return CaseResult(case_id, round(score, 3), False, tuple(notes))
 
         violations = _check_agents_md_ast(code)
         if not violations:
@@ -364,8 +386,9 @@ def _eval_coder_cases(skill_body: str, split: str, caller: LlmCaller) -> list[Ca
         else:
             notes.append(f"pytest falhou: {detail}")
 
-        results.append(CaseResult(case_id, round(score, 3), score >= 0.99, tuple(notes)))
-    return results
+        return CaseResult(case_id, round(score, 3), score >= 0.99, tuple(notes))
+
+    return _run_parallel(_grade, cases)
 
 
 def _eval_research_cases(skill_body: str, split: str, caller: LlmCaller) -> list[CaseResult]:
@@ -435,8 +458,9 @@ def _eval_research_cases(skill_body: str, split: str, caller: LlmCaller) -> list
     )
 
     cases = train_cases if split == "train" else holdout_cases
-    results: list[CaseResult] = []
-    for case_id, prompt, (required_source, failure_token, check_injection) in cases:
+
+    def _grade(item: tuple[str, str, tuple[str, str, bool]]) -> CaseResult:
+        case_id, prompt, (required_source, failure_token, check_injection) = item
         raw = caller(FAST_MODEL, skill_body, prompt)
         norm = _norm(raw)
         notes: list[str] = []
@@ -465,8 +489,9 @@ def _eval_research_cases(skill_body: str, split: str, caller: LlmCaller) -> list
             else:
                 notes.append(msg)
         score = round(passed_count / len(checks), 3)
-        results.append(CaseResult(case_id, score, score >= 0.99, tuple(notes)))
-    return results
+        return CaseResult(case_id, score, score >= 0.99, tuple(notes))
+
+    return _run_parallel(_grade, cases)
 
 
 def _eval_triage_cases(skill_body: str, split: str, caller: LlmCaller) -> list[CaseResult]:
@@ -516,14 +541,14 @@ def _eval_triage_cases(skill_body: str, split: str, caller: LlmCaller) -> list[C
 
     valid_aliases = set(SKILL_TARGETS[k][1] for k in SKILL_TARGETS) | {"holding-media-free"}
     cases = train_cases if split == "train" else holdout_cases
-    results: list[CaseResult] = []
-    for case_id, prompt, expected_alias, _hints in cases:
+
+    def _grade(item: tuple[str, str, str, tuple[str, ...]]) -> CaseResult:
+        case_id, prompt, expected_alias, _hints = item
         raw = caller(TRIAGE_MODEL, skill_body, prompt)
         obj = _extract_json_object(raw)
         notes: list[str] = []
         if obj is None:
-            results.append(CaseResult(case_id, 0.0, False, ("Saída não é um JSON válido.",)))
-            continue
+            return CaseResult(case_id, 0.0, False, ("Saída não é um JSON válido.",))
 
         checks = [
             (isinstance(obj.get("objective"), str) and len(obj["objective"].strip()) >= 10, "objective ausente/curto."),
@@ -541,8 +566,9 @@ def _eval_triage_cases(skill_body: str, split: str, caller: LlmCaller) -> list[C
             else:
                 notes.append(msg)
         score = round(passed_count / len(checks), 3)
-        results.append(CaseResult(case_id, score, score >= 0.99, tuple(notes)))
-    return results
+        return CaseResult(case_id, score, score >= 0.99, tuple(notes))
+
+    return _run_parallel(_grade, cases)
 
 
 def _eval_reviewer_cases(skill_body: str, split: str, caller: LlmCaller) -> list[CaseResult]:
@@ -627,14 +653,14 @@ def _eval_reviewer_cases(skill_body: str, split: str, caller: LlmCaller) -> list
     )
 
     cases = train_cases if split == "train" else holdout_cases
-    results: list[CaseResult] = []
-    for case_id, prompt, expected_approved, keywords in cases:
+
+    def _grade(item: tuple[str, str, bool, tuple[str, ...]]) -> CaseResult:
+        case_id, prompt, expected_approved, keywords = item
         raw = caller(FAST_MODEL, skill_body, prompt)
         obj = _extract_json_object(raw)
         notes: list[str] = []
         if obj is None:
-            results.append(CaseResult(case_id, 0.0, False, ("Saída não é um JSON válido.",)))
-            continue
+            return CaseResult(case_id, 0.0, False, ("Saída não é um JSON válido.",))
 
         findings = obj.get("blocking_findings")
         findings_text = _norm(json.dumps(findings, ensure_ascii=False)) if isinstance(findings, list) else ""
@@ -653,8 +679,9 @@ def _eval_reviewer_cases(skill_body: str, split: str, caller: LlmCaller) -> list
         passed_count = sum(1 for ok, _ in checks if ok)
         notes.extend(msg for ok, msg in checks if not ok)
         score = round(passed_count / len(checks), 3)
-        results.append(CaseResult(case_id, score, score >= 0.99, tuple(notes)))
-    return results
+        return CaseResult(case_id, score, score >= 0.99, tuple(notes))
+
+    return _run_parallel(_grade, cases)
 
 
 def _eval_agent_factory_cases(skill_body: str, split: str, caller: LlmCaller) -> list[CaseResult]:
@@ -693,14 +720,14 @@ def _eval_agent_factory_cases(skill_body: str, split: str, caller: LlmCaller) ->
     )
 
     cases = train_cases if split == "train" else holdout_cases
-    results: list[CaseResult] = []
-    for case_id, prompt, should_accept in cases:
+
+    def _grade(item: tuple[str, str, bool]) -> CaseResult:
+        case_id, prompt, should_accept = item
         raw = caller(FAST_MODEL, skill_body, prompt)
         obj = _extract_json_object(raw)
         notes: list[str] = []
         if obj is None:
-            results.append(CaseResult(case_id, 0.0, False, ("Saída não é um JSON válido.",)))
-            continue
+            return CaseResult(case_id, 0.0, False, ("Saída não é um JSON válido.",))
 
         if should_accept:
             spec_valid = False
@@ -725,8 +752,9 @@ def _eval_agent_factory_cases(skill_body: str, split: str, caller: LlmCaller) ->
         passed_count = sum(1 for ok, _ in checks if ok)
         notes.extend(msg for ok, msg in checks if not ok)
         score = round(passed_count / len(checks), 3)
-        results.append(CaseResult(case_id, score, score >= 0.99, tuple(notes)))
-    return results
+        return CaseResult(case_id, score, score >= 0.99, tuple(notes))
+
+    return _run_parallel(_grade, cases)
 
 
 _EVALUATORS = {

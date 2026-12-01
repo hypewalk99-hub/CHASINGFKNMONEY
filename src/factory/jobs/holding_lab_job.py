@@ -7,21 +7,21 @@ import json
 import os
 import re
 import sqlite3
+import urllib.error
+import urllib.request
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from google.adk.models.llm_request import LlmRequest
-from google.genai import types
 from pydantic import BaseModel
 
 from ..benchmark_eval import LlmCaller, SKILL_TARGETS, evaluate_skill
 from ..db import SQLITE_TIMEOUT
 from ..evolution import Analysis, EvolutionJob, Mutation
 from ..external_study import recall_study_notes
-from ..guardrails import LocalGuardrailPlugin
-from ..llm import FAST_MODEL, create_model
+from ..guardrails import _has_injection
+from ..llm import DEFAULT_LITELLM_BASE_URL, FAST_MODEL, TRIAGE_MODEL
 
 SKILL_ORDER: tuple[str, ...] = (
     "holding-research",
@@ -45,34 +45,48 @@ def _extract_json_text(raw: str) -> str:
 
 
 def _default_structured_client(schema: type[BaseModel], prompt: str) -> BaseModel:
-    async def _request() -> BaseModel:
-        contents = [types.Content(role="user", parts=[types.Part(text=prompt)])]
-        guardrail = LocalGuardrailPlugin(Path.cwd())
-        if await guardrail.before_model_callback(
-            callback_context=None, llm_request=LlmRequest(contents=contents)
-        ):
-            raise ValueError("Entrada bloqueada pelos guardrails locais.")
-        llm_request = LlmRequest(
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=schema,
-                temperature=0.2,
-            ),
-        )
-        model = create_model(FAST_MODEL)
-        chunks: list[str] = []
-        async for resp in model.generate_content_async(llm_request, stream=False):
-            if resp.error_code:
-                raise RuntimeError(f"LiteLLM retornou erro {resp.error_code}.")
-            if resp.content:
-                chunks.extend(part.text for part in resp.content.parts or [] if part.text)
-        raw_text = "".join(chunks).strip()
-        if not raw_text:
-            raise RuntimeError("LiteLLM retornou resposta vazia.")
-        return schema.model_validate_json(_extract_json_text(raw_text))
-
-    return asyncio.run(_request())
+    if _has_injection(prompt):
+        raise ValueError("Entrada bloqueada pelos guardrails locais.")
+    api_key = os.getenv("LITELLM_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("Defina LITELLM_API_KEY para executar análise/mutação.")
+    base_url = (os.getenv("LITELLM_BASE_URL") or DEFAULT_LITELLM_BASE_URL).rstrip("/")
+    payload = json.dumps({
+        "model": TRIAGE_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Retorne APENAS um objeto JSON estrito aderente ao esquema pedido, "
+                    "sem texto adicional ou blocos markdown."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.2,
+        "stream": False,
+        "max_tokens": 1000,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=35.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
+        raise RuntimeError(f"Falha ao chamar LiteLLM ({FAST_MODEL}): {type(err).__name__}") from err
+    choices = data.get("choices") or []
+    raw_text = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
+    if not raw_text:
+        raise RuntimeError("LiteLLM retornou resposta vazia.")
+    return schema.model_validate_json(_extract_json_text(raw_text))
 
 
 def select_next_skill(db_path: Path) -> str:

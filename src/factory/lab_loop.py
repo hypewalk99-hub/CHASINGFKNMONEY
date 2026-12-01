@@ -28,7 +28,7 @@ from google.adk.sessions import InMemorySessionService
 from google.adk.workflow import RetryConfig, Workflow, node
 from google.genai import types
 
-from .benchmark_eval import LlmCaller, evaluate_skill
+from .benchmark_eval import LlmCaller
 from .db import SQLITE_TIMEOUT, initialize_db, retry_wal_open_read
 from .evolution import run_evolution
 from .external_study import Distiller, Fetcher, run_external_study
@@ -145,22 +145,28 @@ def build_lab_round_app(
             benchmark_caller=benchmark_caller,
             max_attempts=max_attempts,
         )
-        train_diag = await asyncio.to_thread(
-            evaluate_skill, repo, skill_name, split="train", caller=benchmark_caller
-        )
+        captured_train: dict[str, Any] = {"train_score": 0.0, "cases": []}
+
+        def capturing_executor(worktree: Path) -> dict[str, Any]:
+            report = job.executor(worktree)
+            if not captured_train["cases"]:
+                captured_train["train_score"] = float(report.get("train_score", 0.0))
+                captured_train["cases"] = list(report.get("cases") or [])
+            return report
+
         evo = await asyncio.to_thread(
             run_evolution,
             job.repo_path,
             job.skill_path,
-            job.executor,
+            capturing_executor,
             job.analyst,
             job.mutator,
             job.holdout,
             max_attempts=job.max_attempts,
         )
         return {
-            "train_baseline": float(train_diag["score"]),
-            "train_cases": train_diag["cases"],
+            "train_baseline": captured_train["train_score"],
+            "train_cases": captured_train["cases"],
             "holdout_baseline": evo.baseline,
             "holdout_candidate": evo.candidate,
             "accepted": evo.accepted,

@@ -111,6 +111,16 @@ STUDY_SOURCES: tuple[StudySource, ...] = (
         kind="github_release",
         url="https://api.github.com/repos/BerriAI/litellm/releases/latest",
     ),
+    StudySource(
+        source_id="arxiv-multi-agent-architecture",
+        topic="agent-factory",
+        kind="arxiv",
+        url=(
+            "https://export.arxiv.org/api/query?"
+            "search_query=all:%22multi-agent%22+AND+all:%22structured+output%22"
+            "&sortBy=submittedDate&sortOrder=descending&max_results=4"
+        ),
+    ),
 )
 
 Fetcher = Callable[[str], str]

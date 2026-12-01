@@ -102,18 +102,18 @@ CREATE TABLE IF NOT EXISTS study_pages (
 CREATE TABLE IF NOT EXISTS study_seen (
  canonical_url TEXT PRIMARY KEY, content_hash TEXT NOT NULL, state TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS study_notes (
+CREATE TABLE IF NOT EXISTS radar_study_notes (
  id INTEGER PRIMARY KEY, canonical_url TEXT NOT NULL UNIQUE,
  dedupe_key TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL UNIQUE,
  target_partner TEXT NOT NULL, hypothesis TEXT NOT NULL, concrete_change TEXT NOT NULL,
  expected_metric_gain TEXT NOT NULL, created_at TEXT NOT NULL
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS study_notes_fts USING fts5(
+CREATE VIRTUAL TABLE IF NOT EXISTS radar_study_notes_fts USING fts5(
  target_partner, hypothesis, concrete_change, expected_metric_gain,
- content='study_notes', content_rowid='id'
+ content='radar_study_notes', content_rowid='id'
 );
-CREATE TRIGGER IF NOT EXISTS study_notes_insert AFTER INSERT ON study_notes BEGIN
- INSERT INTO study_notes_fts(rowid, target_partner, hypothesis, concrete_change, expected_metric_gain)
+CREATE TRIGGER IF NOT EXISTS radar_study_notes_insert AFTER INSERT ON radar_study_notes BEGIN
+ INSERT INTO radar_study_notes_fts(rowid, target_partner, hypothesis, concrete_change, expected_metric_gain)
  VALUES (new.id, new.target_partner, new.hypothesis, new.concrete_change, new.expected_metric_gain);
 END;
 """
@@ -194,7 +194,25 @@ async def _initialize(db_path: Path) -> None:
         async with db.execute("PRAGMA journal_mode=WAL") as result:
             if (await result.fetchone())[0].lower() != "wal":
                 raise RuntimeError("Não foi possível ativar WAL no radar.")
-        await db.executescript(_SCHEMA)
+        await db.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+        async with db.execute("PRAGMA table_info(study_notes)") as result:
+            legacy_columns = {row[1] for row in await result.fetchall()}
+        radar_columns = (
+            "id, canonical_url, dedupe_key, content_hash, target_partner, hypothesis, "
+            "concrete_change, expected_metric_gain, created_at"
+        )
+        legacy_radar = set(radar_columns.split(", ")).issubset(legacy_columns)
+        if legacy_radar:
+            await db.execute(
+                f"INSERT INTO radar_study_notes ({radar_columns}) "
+                f"SELECT {radar_columns} FROM study_notes"
+            )
+        if legacy_columns:
+            # O radar antigo podia criar estes objetos sobre a tabela do estudo externo.
+            await db.execute("DROP TRIGGER IF EXISTS study_notes_insert")
+            await db.execute("DROP TABLE IF EXISTS study_notes_fts")
+        if legacy_radar:
+            await db.execute("DROP TABLE study_notes")
         await db.commit()
 
 
@@ -241,9 +259,10 @@ async def _source_urls(source: StudySource, offset: int, client: httpx.AsyncClie
     else:
         url = source.url_template.format(offset=offset, page=offset + 1)
         text = await _fetch(client, canonical_url(url))
-        if _unsafe(text):
-            raise ValueError("Lista de fonte contém possível injeção.")
+        # Em feeds estruturados, só as URLs extraídas seguem para a validação abaixo.
         if source.kind == "links":
+            if _unsafe(text):
+                raise ValueError("Lista de fonte contém possível injeção.")
             parser = _HTML()
             parser.feed(text)
             urls = [urljoin(url, link) for link in parser.links]
@@ -291,7 +310,7 @@ async def _model_call(alias: str, prompt: str) -> dict:
 async def _note(db_path: Path, note: StudyNote, digest: str) -> bool:
     now = datetime.now(timezone.utc).isoformat()
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
-        cursor = await db.execute("""INSERT OR IGNORE INTO study_notes
+        cursor = await db.execute("""INSERT OR IGNORE INTO radar_study_notes
             (canonical_url, dedupe_key, content_hash, target_partner, hypothesis,
              concrete_change, expected_metric_gain, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (note.evidence_url, hashlib.sha256(note.evidence_url.encode("utf-8")).hexdigest(),
@@ -313,7 +332,7 @@ async def _digest(db_path: Path, sandbox: Path) -> None:
         raise ValueError("O digest não pode ser um link.")
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
         async with db.execute("""SELECT target_partner, hypothesis, canonical_url,
-            concrete_change, expected_metric_gain FROM study_notes ORDER BY id DESC LIMIT 30""") as cursor:
+            concrete_change, expected_metric_gain FROM radar_study_notes ORDER BY id DESC LIMIT 30""") as cursor:
             rows = await cursor.fetchall()
     sections = ["# Radar de evolução\n\nEvidências não confiáveis; revisar antes de propor alterações.\n\n"]
     size = len(sections[0].encode("utf-8"))
@@ -371,8 +390,8 @@ def build_study_app(
             async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
                 urls = await _source_urls(source, node_input["offset"], client)
             return {"ok": True, "urls": urls}
-        except _EXPECTED_ERRORS:
-            logger.warning("Falha ao consultar fonte %s.", source.key)
+        except _EXPECTED_ERRORS as exc:
+            logger.warning("Falha ao consultar fonte %s (%s).", source.key, type(exc).__name__)
             return {"ok": False, "urls": []}
 
     @node(name="study_process_document", rerun_on_resume=False,
@@ -389,7 +408,7 @@ def build_study_app(
                 await _execute(db_path, "INSERT OR IGNORE INTO study_seen VALUES (?, ?, ?)",
                                (url, digest, "blocked"))
                 return {"state": "blocked"}
-            duplicate = await _get(db_path, "SELECT 1 FROM study_notes WHERE content_hash=?", (digest,))
+            duplicate = await _get(db_path, "SELECT 1 FROM radar_study_notes WHERE content_hash=?", (digest,))
             if duplicate:
                 await _execute(db_path, "INSERT OR IGNORE INTO study_seen VALUES (?, ?, ?)",
                                (url, digest, "duplicate"))

@@ -792,8 +792,11 @@ def test_scheduler_winsw_manifest_uses_single_worker():
 
     manifest = Path(__file__).resolve().parents[1] / "deploy" / "winsw" / "chasingfknmoney-scheduler.xml"
     service = ElementTree.parse(manifest).getroot()
-    assert "-m factory.scheduler" in service.findtext("arguments")
-    assert "--workers 1" in service.findtext("arguments")
+    arguments = service.findtext("arguments")
+    assert "-m factory.scheduler" in arguments
+    assert "--db factory.db" in arguments
+    assert "--workers 1" in arguments
+    assert "--job factory.jobs.holding_lab_job:build_job" in arguments
     assert service.find("./env[@name='PYTHONUTF8']").get("value") == "1"
     assert service.findtext("depend") == "LiteLlmProxy"
 

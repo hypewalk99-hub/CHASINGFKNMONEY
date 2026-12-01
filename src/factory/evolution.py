@@ -50,6 +50,15 @@ class EvolutionResult:
     circuit_open: bool
 
 
+def promote_skill_events(repo_path: Path, proposals, holdout, *,
+                         sandbox_root: Path | None = None, pytest_runner=None):
+    """Entrega eventos de skill ao ciclo noturno com campeão e portões isolados."""
+    from .lab_loop import run_nightly
+
+    return run_nightly(repo_path, proposals, holdout, sandbox_root=sandbox_root,
+                       pytest_runner=pytest_runner)
+
+
 def _git(path: Path, *args: str) -> str:
     process = subprocess.run(
         ["git", "-C", str(path), *args],

@@ -8,6 +8,8 @@ from google.adk.tools.skill_toolset import SkillDiscoveryMode, SkillToolset
 from google.adk.tools import load_memory
 
 from .llm import CODE_MODEL, FAST_MODEL, TRIAGE_MODEL, create_model
+from .research import after_tool_callback
+from .triage import build_triage_agent
 
 
 def build_estudioso_agent() -> LlmAgent:
@@ -24,15 +26,7 @@ def build_estudioso_agent() -> LlmAgent:
 
 
 def build_agents() -> tuple[LlmAgent, LlmAgent, LlmAgent]:
-    triagem_agent = LlmAgent(
-        name="triagem_agent",
-        model=create_model(TRIAGE_MODEL),
-        include_contents="none",
-        instruction=(
-            "Classifique a tarefa. Resuma o objetivo, as restrições e o critério "
-            "de sucesso em poucas linhas."
-        ),
-    )
+    triagem_agent = build_triage_agent(model=create_model(TRIAGE_MODEL))
     research_dir = Path(__file__).resolve().parent / "skills" / "holding-research"
     pesquisador_agent = LlmAgent(
         name="pesquisador_agent",
@@ -41,6 +35,7 @@ def build_agents() -> tuple[LlmAgent, LlmAgent, LlmAgent]:
             "Carregue a skill holding-research com load_skill. Use as informações "
             "da tarefa e da triagem para levantar hipóteses e lacunas."
         ),
+        after_tool_callback=after_tool_callback,
         tools=[
             SkillToolset(
                 skills=[load_skill_from_dir(research_dir)],
@@ -54,7 +49,8 @@ def build_agents() -> tuple[LlmAgent, LlmAgent, LlmAgent]:
         model=create_model(CODE_MODEL),
         instruction=(
             "Proponha uma implementação e verificações para a tarefa aprovada "
-            "com base na triagem e na pesquisa fornecidas."
+            "com base na triagem e na pesquisa fornecidas. Se houver código executável, "
+            "retorne somente JSON com path relativo e code. Caso contrário, responda em texto."
         ),
     )
     return triagem_agent, pesquisador_agent, coder_free_agent

@@ -107,3 +107,33 @@ O manifesto WinSW em `deploy/winsw/chasingfknmoney-scheduler.xml` executa o agen
 Instale `.[mcp]` para usar o helper MCP. `playwright-mcp`, `mcp-searxng` e `bytebase/dbhub` podem ser iniciados por `cmd /c npx`; para DBHub local, forneça um TOML que configure todas as fontes como somente leitura. `github-mcp-server`, `crawl4ai-mcp-server` e `pydantic/monty` aceitam uma URL `StreamableHTTP` fornecida pelo operador. Em DBHub remoto, o helper permite apenas a descoberta de objetos. O operador autoriza nomes específicos de ferramentas MCP em `LocalGuardrailPlugin(workspace, allowed_tools={...})` ao montar a aplicação.
 
 As operações de arquivo validam caminhos, links e arquivos `.env`. Os testes de um projeto são código Python e executam com as permissões do processo que inicia o pytest; para projetos de origem não confiável, use isolamento do sistema operacional.
+
+### Challenger noturno por eventos
+
+O ciclo recebe propostas de `SKILL.md` e compara cada uma com o campeão atual
+da branch `auto/nightly-challenger`, em um worktree temporário dentro de
+`sandbox/`. A primeira execução cria a branch a partir do `HEAD`; as seguintes
+continuam do último commit promovido. Cada proposta precisa melhorar o holdout
+fornecido pelo operador e passar pelo scanner AST e pelo pytest real antes do
+commit. O relatório local é `sandbox/relatorio_madrugada.md`.
+
+No máximo seis propostas são promovidas por execução; três falhas consecutivas
+interrompem o ciclo. Caminhos protegidos e os testes em `tests/holdout/` não são
+alvos de propostas. O holdout deve ser independente e não pode alterar o
+worktree. O ponto `pytest_runner` da API existe para testes; o comando abaixo
+sempre executa o pytest real.
+
+```powershell
+# eventos.json: lista de objetos com "skill_path" relativo e "content" completo
+python -m factory.lab_loop --repo . --events eventos.json --holdout modulo:avaliar
+```
+
+Essa operação cria commits locais na branch challenger, sem fazer push ou
+alterar a `main`. Execução de testes de projetos não confiáveis requer
+isolamento do sistema operacional.
+
+Para verificar propostas executáveis do coder no workflow principal, configure
+`FACTORY_CODER_WORKSPACE` com o caminho de um projeto existente dentro de
+`sandbox/`. Sem esse caminho, propostas de código são recusadas. O fast-path de
+triagem identifica e roteia comandos locais sem chamar o modelo; a ação roteada
+precisa ser executada separadamente.

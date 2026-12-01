@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-import hashlib
 import importlib
 import json
 import logging
@@ -20,14 +19,16 @@ import aiosqlite
 from filelock import FileLock, Timeout
 
 from .db import SQLITE_TIMEOUT, initialize_db
-from .evolution import Analysis, EvolutionJob, EvolutionResult, Mutation, run_evolution
+from .evolution import Analysis, EvolutionJob, EvolutionResult, Mutation, evolution_job_key, run_evolution
 from .runner import RUN_ERRORS
 from .supervisor import recover_pending
+from .telemetry_budget import track_agent_cycle
 
 logger = logging.getLogger(__name__)
 
 
 Publisher = Callable[[EvolutionJob, EvolutionResult], Awaitable[str]]
+HOLDING_LAB_JOB = "factory.jobs.holding_lab_job:build_job"
 
 
 def _gh_executable() -> str:
@@ -59,8 +60,7 @@ def _job_key(job: EvolutionJob, office_root: Path, sandbox_root: Path) -> str:
     else:
         raise ValueError("A fase deve ser 1 ou 2.")
     head = _git(repo, "rev-parse", "--verify", "HEAD^{commit}")
-    data = json.dumps([str(repo), str(job.skill_path), head, job.phase], ensure_ascii=False)
-    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+    return evolution_job_key(repo, job.skill_path, head, job.phase)
 
 
 async def _ledger(db_path: Path) -> None:
@@ -72,8 +72,13 @@ async def _ledger(db_path: Path) -> None:
             attempts INTEGER NOT NULL,
             baseline REAL NOT NULL,
             candidate REAL,
-            proposal_url TEXT
+            proposal_url TEXT,
+            skill_path TEXT
         )""")
+        async with db.execute("PRAGMA table_info(scheduler_jobs)") as cursor:
+            columns = {row[1] for row in await cursor.fetchall()}
+        if "skill_path" not in columns:
+            await db.execute("ALTER TABLE scheduler_jobs ADD COLUMN skill_path TEXT")
         await db.commit()
 
 
@@ -86,13 +91,14 @@ async def _get_job(db_path: Path, key: str) -> tuple | None:
             return await cursor.fetchone()
 
 
-async def _save_job(db_path: Path, key: str, result: EvolutionResult) -> None:
+async def _save_job(db_path: Path, key: str, result: EvolutionResult, skill_path: Path) -> None:
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
         await db.execute(
             """INSERT OR IGNORE INTO scheduler_jobs
-               (job_key, state, branch, attempts, baseline, candidate) VALUES (?, ?, ?, ?, ?, ?)""",
+               (job_key, state, branch, attempts, baseline, candidate, skill_path)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (key, "accepted" if result.accepted else "rejected", result.branch,
-             result.attempts, result.baseline, result.candidate),
+             result.attempts, result.baseline, result.candidate, skill_path.as_posix()),
         )
         await db.commit()
 
@@ -146,41 +152,47 @@ async def run_cycle(
     summary = {"recovered": 0, "evaluated": 0, "published": 0, "skipped": 0, "failed": 0}
     try:
         with FileLock(locks / "scheduler.lock", timeout=0):
-            recovery = await recover_pending(db_path)
-            summary["recovered"] = recovery["recovered"]
-            summary["failed"] = recovery["failed"]
-            await _ledger(db_path)
-            for job in jobs:
-                try:
-                    key = await asyncio.to_thread(_job_key, job, office, sandbox)
-                    previous = await _get_job(db_path, key)
-                    if previous is None:
-                        result = await asyncio.to_thread(
-                            run_evolution, job.repo_path, job.skill_path, job.executor,
-                            job.analyst, job.mutator, job.holdout, max_attempts=job.max_attempts,
-                        )
-                        if key != await asyncio.to_thread(_job_key, job, office, sandbox):
-                            raise RuntimeError("O commit-base mudou durante a avaliação.")
-                        if result.accepted:
+            async with track_agent_cycle(db_path, "scheduler", "Recuperação e avaliação de skills") as activity:
+                recovery = await recover_pending(db_path)
+                summary["recovered"] = recovery["recovered"]
+                summary["failed"] = recovery["failed"]
+                await _ledger(db_path)
+                for job in jobs:
+                    try:
+                        key = await asyncio.to_thread(_job_key, job, office, sandbox)
+                        previous = await _get_job(db_path, key)
+                        if previous is None:
+                            result = await asyncio.to_thread(
+                                run_evolution, job.repo_path, job.skill_path, job.executor,
+                                job.analyst, job.mutator, job.holdout, max_attempts=job.max_attempts,
+                            )
+                            if key != await asyncio.to_thread(_job_key, job, office, sandbox):
+                                raise RuntimeError("O commit-base mudou durante a avaliação.")
+                            if result.accepted:
+                                await asyncio.to_thread(_verify_proposal, job, result)
+                            await _save_job(db_path, key, result, job.skill_path)
+                            summary["evaluated"] += 1
+                            state = "accepted" if result.accepted else "rejected"
+                        else:
+                            state, branch, attempts, baseline, candidate = previous
+                            result = EvolutionResult(state != "rejected", branch, attempts,
+                                                     baseline, candidate, state == "rejected")
+                            summary["skipped"] += 1
+                        if state == "accepted" and publisher is not None:
                             await asyncio.to_thread(_verify_proposal, job, result)
-                        await _save_job(db_path, key, result)
-                        summary["evaluated"] += 1
-                        state = "accepted" if result.accepted else "rejected"
-                    else:
-                        state, branch, attempts, baseline, candidate = previous
-                        result = EvolutionResult(state != "rejected", branch, attempts,
-                                                 baseline, candidate, state == "rejected")
-                        summary["skipped"] += 1
-                    if state == "accepted" and publisher is not None:
-                        await asyncio.to_thread(_verify_proposal, job, result)
-                        url = await publisher(job, result)
-                        if not url:
-                            raise RuntimeError("O publicador não retornou a URL da proposta.")
-                        await _mark_published(db_path, key, url)
-                        summary["published"] += 1
-                except RUN_ERRORS + (subprocess.SubprocessError, AssertionError, TypeError) as error:
-                    logger.warning("Falha ao processar job de evolução (%s).", type(error).__name__)
-                    summary["failed"] += 1
+                            url = await publisher(job, result)
+                            if not url:
+                                raise RuntimeError("O publicador não retornou a URL da proposta.")
+                            await _mark_published(db_path, key, url)
+                            summary["published"] += 1
+                    except RUN_ERRORS + (subprocess.SubprocessError, AssertionError, TypeError) as error:
+                        logger.warning("Falha ao processar job de evolução (%s).", type(error).__name__)
+                        summary["failed"] += 1
+                activity.failed = summary["failed"] > 0
+                activity.summary = (
+                    f"{summary['recovered']} recuperadas, {summary['evaluated']} avaliadas, "
+                    f"{summary['published']} publicadas, {summary['skipped']} ignoradas, {summary['failed']} falhas."
+                )
     except Timeout:
         summary["skipped"] += len(jobs)
     return summary
@@ -224,12 +236,21 @@ async def publish_github(job: EvolutionJob, result: EvolutionResult) -> str:
     return await asyncio.to_thread(_publish_github, job, result)
 
 
-def _load_job(reference: str) -> EvolutionJob:
+def _load_job(
+    reference: str, *, repo_path: Path | None = None, db_path: Path | None = None,
+    include_accepted: bool = False,
+) -> EvolutionJob | None:
     module_name, separator, factory_name = reference.partition(":")
     if not separator or not module_name or not factory_name:
         raise ValueError("Use --job modulo:funcao para carregar um job.")
     factory = getattr(importlib.import_module(module_name), factory_name)
-    job = factory()
+    if reference == HOLDING_LAB_JOB and repo_path is not None and db_path is not None:
+        job = factory(repo_path=repo_path, db_path=db_path, require_pending=True,
+                      include_accepted=include_accepted)
+        if job is None:
+            return None
+    else:
+        job = factory()
     if not isinstance(job, EvolutionJob):
         raise ValueError("A função configurada deve retornar EvolutionJob.")
     return job
@@ -237,7 +258,9 @@ def _load_job(reference: str) -> EvolutionJob:
 
 async def _serve(args: argparse.Namespace) -> int:
     while True:
-        jobs = [_load_job(args.job)] if args.job else []
+        job = _load_job(args.job, repo_path=args.office, db_path=args.db,
+                        include_accepted=args.publish) if args.job else None
+        jobs = [job] if job is not None else []
         with redirect_stdout(sys.stderr):
             summary = await run_cycle(
                 args.db, jobs, office_root=args.office, sandbox_root=args.sandbox,

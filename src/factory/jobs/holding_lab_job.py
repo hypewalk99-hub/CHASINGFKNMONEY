@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -18,10 +19,11 @@ from pydantic import BaseModel
 
 from ..benchmark_eval import LlmCaller, SKILL_TARGETS, evaluate_skill
 from ..db import SQLITE_TIMEOUT
-from ..evolution import Analysis, EvolutionJob, Mutation
+from ..evolution import Analysis, EvolutionJob, Mutation, evolution_job_key
 from ..external_study import recall_study_notes
 from ..guardrails import _has_injection
 from ..llm import DEFAULT_LITELLM_BASE_URL, FAST_MODEL, TRIAGE_MODEL
+from ..telemetry_budget import track_model_call
 
 SKILL_ORDER: tuple[str, ...] = (
     "holding-research",
@@ -81,8 +83,10 @@ def _default_structured_client(schema: type[BaseModel], prompt: str) -> BaseMode
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=65.0) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            with track_model_call(candidate_alias) as call:
+                with urllib.request.urlopen(req, timeout=65.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    call.observe(data.get("model"), getattr(resp, "headers", None))
             choices = data.get("choices") or []
             raw_text = str(
                 ((choices[0].get("message") or {}).get("content") or "") if choices else ""
@@ -99,7 +103,7 @@ def _default_structured_client(schema: type[BaseModel], prompt: str) -> BaseMode
 
 
 def select_next_skill(db_path: Path) -> str:
-    """Rotaciona entre as 5 skills core com base no histórico persistido em lab_rounds."""
+    """Rotaciona entre as seis skills com base no histórico do laboratório."""
     if not db_path.is_file():
         return SKILL_ORDER[0]
     try:
@@ -120,6 +124,67 @@ def select_next_skill(db_path: Path) -> str:
         return SKILL_ORDER[0]
 
 
+def _skill_path(skill_name: str) -> Path:
+    if skill_name not in SKILL_ORDER or skill_name not in SKILL_TARGETS:
+        raise ValueError(f"Skill desconhecida: {skill_name!r}")
+    skill_path, _ = SKILL_TARGETS[skill_name]
+    if skill_path != Path("src/factory/skills") / skill_name / "SKILL.md":
+        raise ValueError(f"Caminho fora do escopo da skill {skill_name!r}.")
+    return skill_path
+
+
+def _select_scheduled_skill(
+    db_path: Path, repo: Path, *, require_pending: bool, include_accepted: bool,
+) -> str | None:
+    git = ["git", "-C", str(repo)]
+    head = subprocess.run(
+        [*git, "rev-parse", "--verify", "HEAD^{commit}"],
+        capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
+    ).stdout.strip()
+    tree = subprocess.run(
+        [*git, "ls-tree", "-r", "-z", head, "--", "src/factory/skills/"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=True,
+    ).stdout
+    tracked_files = {
+        entry.split("\t", 1)[1] for entry in tree.split("\0")
+        if entry.startswith(("100644 blob ", "100755 blob "))
+    }
+    keys = {}
+    for name in SKILL_ORDER:
+        skill_path = _skill_path(name)
+        candidate = repo / skill_path
+        if skill_path.as_posix() in tracked_files and candidate.resolve() == candidate:
+            keys[name] = evolution_job_key(repo, skill_path, head, 1)
+    if not keys:
+        return None
+
+    assessed = {}
+    if db_path.is_file():
+        with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scheduler_jobs'"
+            ).fetchone():
+                placeholders = ", ".join("?" for _ in keys)
+                assessed = {
+                    key: (state, baseline) for key, state, baseline in conn.execute(
+                        f"SELECT job_key, state, baseline FROM scheduler_jobs WHERE job_key IN ({placeholders})",
+                        tuple(keys.values()),
+                    )
+                }
+    for name, key in keys.items():
+        if key not in assessed:
+            return name
+    pending = [
+        name for name, key in keys.items()
+        if include_accepted and assessed[key][0] == "accepted"
+    ]
+    if pending:
+        return min(pending, key=lambda name: assessed[keys[name]][1])
+    if require_pending:
+        return None
+    return min(keys, key=lambda name: assessed[keys[name]][1])
+
+
 def build_skill_job(
     skill_name: str,
     repo_path: Path | None = None,
@@ -130,10 +195,10 @@ def build_skill_job(
     max_attempts: int = 2,
 ) -> EvolutionJob:
     """Monta EvolutionJob com benchmark executável (train/holdout) e estudo externo."""
-    if skill_name not in SKILL_TARGETS:
-        raise ValueError(f"Skill desconhecida: {skill_name!r}")
     repo = Path(repo_path).resolve() if repo_path is not None else Path.cwd().resolve()
-    skill_rel, _ = SKILL_TARGETS[skill_name]
+    skill_rel = _skill_path(skill_name)
+    if (repo / skill_rel).resolve() != repo / skill_rel:
+        raise ValueError(f"O arquivo da skill {skill_name!r} não pode ser um link simbólico.")
     call_structured = (
         structured_client if structured_client is not None else _default_structured_client
     )
@@ -216,15 +281,24 @@ def build_job(
     skill_name: str | None = None,
     structured_client: StructuredClient | None = None,
     benchmark_caller: LlmCaller | None = None,
-) -> EvolutionJob:
-    """Ponto de entrada padrão para `factory.scheduler --job factory.jobs.holding_lab_job:build_job`."""
+    require_pending: bool = False,
+    include_accepted: bool = False,
+) -> EvolutionJob | None:
+    """Prioriza skills elegíveis sem avaliação no HEAD atual."""
     repo = Path(repo_path).resolve() if repo_path is not None else Path.cwd().resolve()
     resolved_db = (
         Path(db_path).resolve()
         if db_path is not None
         else Path(os.getenv("FACTORY_DB_PATH", str(repo / "factory.db"))).resolve()
     )
-    chosen = skill_name or os.getenv("FACTORY_LAB_SKILL") or select_next_skill(resolved_db)
+    pinned_skill = None if require_pending else os.getenv("FACTORY_LAB_SKILL")
+    chosen = skill_name or pinned_skill or _select_scheduled_skill(
+        resolved_db, repo, require_pending=require_pending, include_accepted=include_accepted,
+    )
+    if chosen is None:
+        if require_pending:
+            return None
+        raise ValueError("O HEAD atual não contém uma skill elegível.")
     return build_skill_job(
         chosen,
         repo,

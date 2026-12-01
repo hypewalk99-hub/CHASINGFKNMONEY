@@ -1,5 +1,7 @@
 """Evolução de uma skill em worktree isolado e avaliação holdout."""
 
+import hashlib
+import json
 import math
 import subprocess
 import tempfile
@@ -48,6 +50,12 @@ class EvolutionResult:
     baseline: float
     candidate: float | None
     circuit_open: bool
+
+
+def evolution_job_key(repo: Path, skill_path: Path, head: str, phase: int) -> str:
+    """Identifica uma avaliação já registrada pelo agendador."""
+    data = json.dumps([str(repo), str(skill_path), head, phase], ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 def promote_skill_events(repo_path: Path, proposals, holdout, *,

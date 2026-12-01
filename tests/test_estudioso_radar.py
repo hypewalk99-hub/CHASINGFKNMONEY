@@ -129,7 +129,7 @@ def fake_models(calls):
             "target_partner": target,
             "hypothesis": f"{item} pode melhorar os processos",
             "evidence_url": url.group(0),
-            "concrete_change": "Avaliar com um teste reproduzível",
+            "concrete_change": f"Avaliar {item} com um teste reproduzível",
             "expected_metric_gain": "Melhorar a taxa de aprovação",
         }
 
@@ -143,6 +143,101 @@ def source(base):
 def select(db_path, sql, params=()):
     with closing(sqlite3.connect(db_path)) as db:
         return db.execute(sql, params).fetchall()
+
+
+@pytest.mark.asyncio
+async def test_radar_deduplicates_normalized_change_from_existing_notes(tmp_path, local_source):
+    db = tmp_path / "factory.db"
+    sandbox = tmp_path / "sandbox"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executescript(estudioso._SCHEMA)
+        conn.execute(
+            "INSERT INTO radar_notes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (1, "https://example.org/original", "key", "hash", "coder", "Hipótese anterior",
+             "Padronizar a revisão do cache.", "Menos erros", "2026-12-01"),
+        )
+
+    base, listings, articles, _ = local_source
+    listings[0] = ["/article/repeat", "/article/distinct"]
+    articles.update({
+        "/article/repeat": (200, "<p>studyitemrepeat: the same change in a new article.</p>"),
+        "/article/distinct": (200, "<p>studyitemdistinct: a different change.</p>"),
+    })
+
+    async def model(alias, prompt):
+        if alias == "holding-triage-free":
+            return {"target_partner": "coder"}
+        url = next(line[5:] for line in prompt.splitlines() if line.startswith("URL: "))
+        return {
+            "target_partner": "coder",
+            "hypothesis": "Uma hipótese com outra redação.",
+            "evidence_url": url,
+            "concrete_change": (
+                "PADRONIZAR  A REVISAO DO CACHE!" if url.endswith("/repeat")
+                else "Padronizar a revisão dos logs."
+            ),
+            "expected_metric_gain": "Menos retrabalho.",
+        }
+
+    result = await run_study_cycle(
+        db, sandbox, sources=[source(base)], model_call=model, interval_seconds=0,
+    )
+    assert (result.processed, result.failures) == (1, 0)
+    assert select(db, "SELECT state FROM study_seen ORDER BY canonical_url") == [
+        ("indexed",), ("duplicate",),
+    ]
+    assert select(db, "SELECT hypothesis FROM radar_notes_fts "
+                  "WHERE radar_notes_fts MATCH 'cache'") == [("Hipótese anterior",)]
+
+
+@pytest.mark.asyncio
+async def test_radar_deduplicates_backport_by_repository_and_pr(tmp_path, monkeypatch):
+    litellm = "https://github.com/BerriAI/litellm/releases/tag"
+    other = "https://github.com/example/other/releases/tag"
+    releases = [f"{litellm}/v1.0.{n}" for n in range(4)] + [f"{other}/v1.0.0"]
+    listing_url = "https://api.github.com/test-releases"
+    changes = ["Mantém o resultado durante a retentativa.", "Preserva a resposta ao tentar de novo.",
+               "Evita perder a saída na próxima tentativa.", "Conserva a saída ao repetir o pedido."]
+    sources = [StudySource("releases", listing_url, kind="github", allowed_hosts=("github.com",))]
+    responses = {listing_url: json.dumps([{"html_url": url} for url in releases])}
+    for index, url in enumerate(releases):
+        repository = "example/other" if url.startswith(other) else "BerriAI/litellm"
+        responses[url] = (
+            f'<p>Release {index}: backport <a href="/{repository}/pull/54608">#54608</a>.</p>'
+            f'<p>Other change: <a href="/{repository}/pull/54700">#54700</a>.</p>'
+        )
+
+    async def fetch(_client, url):
+        return responses[url]
+
+    async def model(alias, prompt):
+        if alias == "holding-triage-free":
+            return {"target_partner": "coder"}
+        assert ("hypothesis, concrete_change e expected_metric_gain sempre em "
+                "português do Brasil (PT-BR)") in prompt
+        url = next(line[5:] for line in prompt.splitlines() if line.startswith("URL: "))
+        return {
+            "target_partner": "coder",
+            "hypothesis": "O backport reduz falhas na retentativa.",
+            "evidence_url": url,
+            "concrete_change": f"{changes[releases.index(url) % len(changes)]} PR #54608",
+            "expected_metric_gain": "Menos respostas perdidas.",
+        }
+
+    monkeypatch.setattr(estudioso, "_fetch", fetch)
+    db = tmp_path / "factory.db"
+    sandbox = tmp_path / "sandbox"
+    result = await run_study_cycle(
+        db, sandbox, sources=sources, model_call=model, interval_seconds=0,
+    )
+    assert (result.processed, result.failures) == (2, 0)
+    assert {note.evidence_url for note in result.notes} == {releases[0], releases[-1]}
+    assert select(db, "SELECT count(*) FROM study_seen WHERE state='duplicate'") == [(3,)]
+    assert select(db, "SELECT pr_key FROM radar_note_identity ORDER BY note_id") == [
+        ("berriai/litellm#54608",), ("example/other#54608",),
+    ]
+    digest = (sandbox / "radar_evolucao.md").read_text(encoding="utf-8")
+    assert all(url not in digest for url in releases[1:4])
 
 
 @pytest.mark.asyncio

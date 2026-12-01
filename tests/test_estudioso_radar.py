@@ -216,11 +216,11 @@ async def test_radar_pages_deduplicates_blocks_injection_and_indexes_fts(tmp_pat
     assert requests["/article/injection"] == 1
     assert len(calls) == 4
     assert {alias for alias, _ in calls} == {"holding-triage-free", "holding-fast-free"}
-    assert select(db, "SELECT canonical_url, target_partner FROM study_notes ORDER BY canonical_url") == [
+    assert select(db, "SELECT canonical_url, target_partner FROM radar_notes ORDER BY canonical_url") == [
         (f"{base}/article/a", "workflows"), (f"{base}/article/b", "coder"),
     ]
-    assert select(db, "SELECT target_partner FROM study_notes_fts WHERE study_notes_fts MATCH ?", ("studyitema",)) == [("workflows",)]
-    assert select(db, "SELECT target_partner FROM study_notes_fts WHERE study_notes_fts MATCH ?", ("studyitemb",)) == [("coder",)]
+    assert select(db, "SELECT target_partner FROM radar_notes_fts WHERE radar_notes_fts MATCH ?", ("studyitema",)) == [("workflows",)]
+    assert select(db, "SELECT target_partner FROM radar_notes_fts WHERE radar_notes_fts MATCH ?", ("studyitemb",)) == [("coder",)]
     digest = (sandbox / "radar_evolucao.md").read_text(encoding="utf-8")
     assert "studyitema" in digest and "studyitemb" in digest
     assert "workflows" in digest and "coder" in digest
@@ -241,10 +241,10 @@ async def test_page_larger_than_cycle_limit_does_not_lose_candidates(tmp_path, l
             db, tmp_path / "sandbox", sources=[source(base)], model_call=fake_models(calls),
             interval_seconds=0, max_items_per_cycle=2,
         )
-        count = select(db, "SELECT count(*) FROM study_notes")[0][0]
+        count = select(db, "SELECT count(*) FROM radar_notes")[0][0]
         assert count == min((cycle + 1) * 2, 7)
     assert all(requests[path] == 1 for path in paths)
-    assert {row[0] for row in select(db, "SELECT canonical_url FROM study_notes")} == {base + path for path in paths}
+    assert {row[0] for row in select(db, "SELECT canonical_url FROM radar_notes")} == {base + path for path in paths}
 
 
 @pytest.mark.asyncio
@@ -265,7 +265,7 @@ async def test_busy_sources_share_limited_cycle_budget(tmp_path, local_source):
         await run_study_cycle(db, tmp_path / "sandbox", sources=sources,
                               model_call=fake_models(calls), interval_seconds=0,
                               max_items_per_cycle=1)
-    assert select(db, "SELECT count(*) FROM study_notes") == [(3,)]
+    assert select(db, "SELECT count(*) FROM radar_notes") == [(3,)]
     assert all(any(requests[path] for path in group) for group in groups.values()), requests
 
 
@@ -286,7 +286,7 @@ async def test_pending_page_survives_changing_source_listing(tmp_path, local_sou
             listings[0] = ["/article/new"]
             articles["/article/new"] = (200, "<p>studyitemnew: newly listed.</p>")
     assert all(requests[path] == 1 for path in paths)
-    assert select(db, "SELECT count(*) FROM study_notes") == [(3,)]
+    assert select(db, "SELECT count(*) FROM radar_notes") == [(3,)]
 
 
 @pytest.mark.asyncio
@@ -324,7 +324,7 @@ async def test_exhausted_source_finds_new_items_on_later_cycles(tmp_path, local_
     await run_study_cycle(db, tmp_path / "sandbox", **arguments)
     assert requests["/article/a"] == 1
     assert requests["/article/c"] == 1
-    assert select(db, "SELECT count(*) FROM study_notes") == [(2,)]
+    assert select(db, "SELECT count(*) FROM radar_notes") == [(2,)]
 
 
 @pytest.mark.asyncio
@@ -378,7 +378,7 @@ async def test_atom_and_github_releases_advance_pages(tmp_path, local_source):
     assert select(db, "SELECT source_key, next_offset FROM study_cursors ORDER BY source_key") == [
         ("arxiv-local", 2), ("github-local", 2),
     ]
-    assert select(db, "SELECT count(*) FROM study_notes") == [(4,)]
+    assert select(db, "SELECT count(*) FROM radar_notes") == [(4,)]
     assert canonical_url("http://arxiv.org/abs/2401.00001#reference") == "https://arxiv.org/abs/2401.00001"
 
 
@@ -399,7 +399,7 @@ async def test_opt_in_hook_can_supply_discovery_urls(tmp_path, local_source):
                           model_call=fake_models(calls), interval_seconds=0)
     assert offsets == [0]
     assert requests["/hook"] == 0 and requests["/article/a"] == 1
-    assert select(db, "SELECT target_partner FROM study_notes") == [("workflows",)]
+    assert select(db, "SELECT target_partner FROM radar_notes") == [("workflows",)]
 
 
 def test_radar_cli_once_runs_workflow_with_offline_model(tmp_path, local_source):
@@ -463,7 +463,7 @@ radar.main()
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert requests["/article/a"] == 1
-    assert select(db, "SELECT target_partner FROM study_notes") == [("workflows",)]
+    assert select(db, "SELECT target_partner FROM radar_notes") == [("workflows",)]
     assert "studyitema" in (sandbox / "radar_evolucao.md").read_text(encoding="utf-8")
 
 
@@ -480,9 +480,10 @@ def test_adk_web_discovers_and_runs_radar_offline(tmp_path, local_source, monkey
     monkeypatch.setenv("FACTORY_SANDBOX", str(sandbox))
     monkeypatch.setattr(radar, "DEFAULT_SOURCES", (source(base),))
     monkeypatch.setattr(radar, "_model_call", fake_models(calls))
+    monkeypatch.chdir(tmp_path)
     app = get_fast_api_app(
         agents_dir=str(Path(__file__).resolve().parents[1] / "agents"),
-        session_service_uri=URL.create("sqlite", database=str(db)).render_as_string(),
+        session_service_uri="sqlite:///web.db",
         web=True,
         use_local_storage=False,
     )
@@ -497,7 +498,7 @@ def test_adk_web_discovers_and_runs_radar_offline(tmp_path, local_source, monkey
         })
         assert result.status_code == 200, result.text
     assert requests["/article/a"] == 1
-    assert select(db, "SELECT target_partner FROM study_notes") == [("workflows",)]
+    assert select(db, "SELECT target_partner FROM radar_notes") == [("workflows",)]
 
 
 def test_winsw_radar_is_continuous_utf8_and_single_worker():

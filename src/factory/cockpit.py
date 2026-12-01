@@ -62,7 +62,7 @@ def _db_summary(db_path: Path) -> dict[str, Any]:
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        for table in ("task_runs", "scheduler_jobs", "lab_rounds", "radar_notes", "study_notes", "agent_proposals"):
+        for table in ("task_runs", "scheduler_jobs", "lab_rounds", "radar_notes", "radar_study_notes", "study_notes", "agent_proposals"):
             if table in tables:
                 out["tables"][table] = conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     return out

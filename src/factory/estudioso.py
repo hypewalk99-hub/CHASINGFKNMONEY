@@ -194,7 +194,30 @@ async def _initialize(db_path: Path) -> None:
         async with db.execute("PRAGMA journal_mode=WAL") as result:
             if (await result.fetchone())[0].lower() != "wal":
                 raise RuntimeError("Não foi possível ativar WAL no radar.")
-        await db.executescript(_SCHEMA)
+        await db.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+        radar_columns = (
+            "canonical_url", "dedupe_key", "content_hash", "target_partner", "hypothesis",
+            "concrete_change", "expected_metric_gain", "created_at",
+        )
+        columns_sql = ", ".join(radar_columns)
+        for legacy_table in ("study_notes", "radar_study_notes"):
+            async with db.execute(f"PRAGMA table_info({legacy_table})") as result:
+                legacy_columns = {row[1] for row in await result.fetchall()}
+            if not legacy_columns:
+                continue
+            legacy_radar = {"id", *radar_columns}.issubset(legacy_columns)
+            if legacy_radar:
+                # Recria o índice pelo gatilho e evita colisões de IDs entre tabelas.
+                await db.execute(
+                    f"INSERT INTO radar_notes ({columns_sql}) "
+                    f"SELECT {columns_sql} FROM {legacy_table} ORDER BY id "
+                    "ON CONFLICT DO NOTHING"
+                )
+            # O radar antigo podia criar estes objetos sobre a tabela do estudo externo.
+            await db.execute(f"DROP TRIGGER IF EXISTS {legacy_table}_insert")
+            await db.execute(f"DROP TABLE IF EXISTS {legacy_table}_fts")
+            if legacy_radar:
+                await db.execute(f"DROP TABLE {legacy_table}")
         await db.commit()
 
 
@@ -241,9 +264,10 @@ async def _source_urls(source: StudySource, offset: int, client: httpx.AsyncClie
     else:
         url = source.url_template.format(offset=offset, page=offset + 1)
         text = await _fetch(client, canonical_url(url))
-        if _unsafe(text):
-            raise ValueError("Lista de fonte contém possível injeção.")
+        # Em feeds estruturados, só as URLs extraídas seguem para a validação abaixo.
         if source.kind == "links":
+            if _unsafe(text):
+                raise ValueError("Lista de fonte contém possível injeção.")
             parser = _HTML()
             parser.feed(text)
             urls = [urljoin(url, link) for link in parser.links]
@@ -313,7 +337,8 @@ async def _digest(db_path: Path, sandbox: Path) -> None:
         raise ValueError("O digest não pode ser um link.")
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
         async with db.execute("""SELECT target_partner, hypothesis, canonical_url,
-            concrete_change, expected_metric_gain FROM radar_notes ORDER BY id DESC LIMIT 30""") as cursor:
+            concrete_change, expected_metric_gain FROM radar_notes
+            ORDER BY created_at DESC, id DESC LIMIT 30""") as cursor:
             rows = await cursor.fetchall()
     sections = ["# Radar de evolução\n\nEvidências não confiáveis; revisar antes de propor alterações.\n\n"]
     size = len(sections[0].encode("utf-8"))
@@ -371,8 +396,8 @@ def build_study_app(
             async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
                 urls = await _source_urls(source, node_input["offset"], client)
             return {"ok": True, "urls": urls}
-        except _EXPECTED_ERRORS:
-            logger.warning("Falha ao consultar fonte %s.", source.key)
+        except _EXPECTED_ERRORS as exc:
+            logger.warning("Falha ao consultar fonte %s (%s).", source.key, type(exc).__name__)
             return {"ok": False, "urls": []}
 
     @node(name="study_process_document", rerun_on_resume=False,

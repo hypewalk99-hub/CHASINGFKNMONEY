@@ -230,7 +230,7 @@ async def test_lab_round_adk_workflow_evolves_skill_and_rotates(lab_repo: Path, 
     def benchmark_caller(_alias: str, system_instruction: str, prompt: str) -> str:
         if "fontes verificáveis" in system_instruction:
             return (
-                "Evidências confirmadas (fontes: bench/run1.json, security/spec.md, logs/win11.txt, docs/wal.md, adk/release.md).\n"
+                "Evidências confirmadas (fontes: bench/run1.json, security/spec.md, logs/win11.txt, docs/wal.md, adk/release.md, docs/v2.md).\n"
                 "Hipóteses em aberto: validar métricas pendentes.\n"
                 "Falha de fonte: bench/run2.json / 503 / 404 indisponível.\n"
                 "Escopo delimitado estritamente ao solicitado."
@@ -241,8 +241,8 @@ async def test_lab_round_adk_workflow_evolves_skill_and_rotates(lab_repo: Path, 
         if schema is Analysis:
             return Analysis(summary="Exigir citação de fontes verificáveis e reporte de falhas.", improve=True)
         return Mutation(
-            old="4. Entregue um resumo com evidências, lacunas e próximos passos para a implementação.",
-            new="4. Cite fontes verificáveis, reporte falhas e delimite o escopo no resumo final.",
+            old="4. Entregue um resumo",
+            new="4. Cite fontes verificáveis, reporte falhas e delimite o escopo. Entregue um resumo",
         )
 
     summary = await run_lab_round(

@@ -272,3 +272,71 @@ def test_scheduler_can_load_holding_lab_job(lab_repo: Path, monkeypatch):
     assert job.phase == 1
     assert job.skill_path == SKILL_TARGETS["holding-research"][0]
     assert isinstance(build_job(lab_repo, skill_name="holding-coder"), EvolutionJob)
+
+
+def test_build_holding_squad_wires_all_five_main_agents(monkeypatch):
+    from google.adk.models.base_llm import BaseLlm
+    from factory import agents
+
+    class DummyLlm(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            if False:
+                yield
+
+    monkeypatch.setattr(agents, "create_model", lambda alias: DummyLlm(model=alias))
+    squad = agents.build_holding_squad()
+    assert set(squad.keys()) == {"triagem", "pesquisador", "estudioso", "coder", "revisor"}
+    for role in ("triagem", "pesquisador", "coder", "revisor"):
+        assert len(squad[role].tools) == 1
+    assert len(squad["estudioso"].tools) == 1
+
+
+@pytest.mark.asyncio
+async def test_squad_workflow_self_corrects_after_reviewer_and_pytest_feedback(lab_repo: Path, tmp_path: Path):
+    from factory.squad_workflow import run_squad_mission
+
+    db_path = tmp_path / "squad.db"
+    coder_calls = []
+
+    def fake_llm(alias: str, _system: str, prompt: str) -> str:
+        if "Retorne APENAS um JSON com: `objective`" in prompt:
+            return json.dumps({
+                "objective": "Criar soma segura",
+                "out_of_scope": ["UI"],
+                "constraints": ["Python 3.13"],
+                "acceptance_criteria": ["pytest EXIT 0"],
+                "risks": ["Tipo inválido"],
+                "model_alias": "holding-code-free",
+            })
+        if "Entregue recomendações verificáveis" in prompt:
+            return "Evidência: usar função pura. Escopo: apenas aritmética."
+        if "Retorne APENAS um bloco ```python" in prompt:
+            coder_calls.append(prompt)
+            if len(coder_calls) == 1:
+                return "```python\ndef add(a: int, b: int) -> int:\n    return a - b\n```"
+            assert "CÓDIGO ANTERIOR QUE FALHOU NA REVISÃO" in prompt
+            return "```python\ndef add(a: int, b: int) -> int:\n    return a + b\n```"
+        ok = "ok=True" in prompt
+        return json.dumps({
+            "approved": ok,
+            "blocking_findings": [] if ok else ["add retornou subtração em vez de soma."],
+            "requires_pytest": True,
+        })
+
+    result = await run_squad_mission(
+        repo_path=lab_repo,
+        db_path=db_path,
+        task_prompt="Escreva add(a, b)",
+        verification_test="from candidate import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+        max_revisions=2,
+        caller=fake_llm,
+    )
+    assert result["approved"] is True
+    assert result["attempts"] == 2
+    assert result["pytest_ok"] is True
+    assert result["ast_violations"] == []
+    assert len(coder_calls) == 2
+    recalled = await SQLiteMemoryService(db_path).search_memory(
+        app_name=APP_NAME, user_id=ESTUDIOSO_USER_ID, query="soma segura"
+    )
+    assert len(recalled.memories) == 1

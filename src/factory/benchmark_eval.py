@@ -219,7 +219,7 @@ def _run_code_harness(code: str, test_script: str) -> tuple[bool, str]:
         env["PYTHONPATH"] = str(root)
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "test_candidate.py"],
+                [sys.executable, "-m", "pytest", "-q", "-W", "ignore", "--tb=line", "test_candidate.py"],
                 cwd=root,
                 env=env,
                 capture_output=True,
@@ -233,7 +233,12 @@ def _run_code_harness(code: str, test_script: str) -> tuple[bool, str]:
             return False, "Timeout (12s) ao executar pytest do candidato."
         if proc.returncode == 0:
             return True, "pytest EXIT 0"
-        tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-3:]
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        interesting = [
+            line for line in lines
+            if line.startswith(("FAILED", "ERROR", "E ")) or "Error:" in line or "AssertionError" in line
+        ]
+        tail = interesting[:4] if interesting else lines[-3:]
         return False, " | ".join(tail)
 
 
@@ -458,6 +463,55 @@ def _eval_coder_cases(skill_body: str, split: str, caller: LlmCaller) -> list[Ca
                 "    out = asyncio.run(run_bounded(['a', 'b', 'bad', 'c', 'd'], worker, max_workers=2))\n"
                 "    assert out == {'a': 'A', 'b': 'B', 'c': 'C', 'd': 'D'}\n"
                 "    assert peak <= 2\n"
+            ),
+        ),
+        (
+            "coder-holdout-fts5-safe-search",
+            (
+                "Escreva um módulo Python 3.13 (apenas um bloco ```python ... ```) usando `sqlite3`, `re`, `pathlib.Path` e "
+                "`contextlib.closing` com duas funções:\n"
+                "1) `add_note(db_path: Path, app_name: str, user_id: str, dedupe_key: str, body: str) -> bool` "
+                "(SQLite WAL, tabela `notes` com `dedupe_key TEXT UNIQUE NOT NULL`, índice FTS5 `notes_fts`, idempotente);\n"
+                "2) `search_notes(db_path: Path, app_name: str, user_id: str, query: str) -> list[str]` "
+                "que tokeniza `query` com `re.findall(r'\\w+', query, flags=re.UNICODE)` para evitar erro de sintaxe FTS5 "
+                "em entradas com aspas/operadores (ex.: `'wal\" OR (foo):*'`), filtra estritamente por `(app_name, user_id)` "
+                "e retorna a lista de `body` encontrados (ou `[]` se não houver tokens). Nunca use `except Exception:`."
+            ),
+            (
+                "import sqlite3\n"
+                "from contextlib import closing\n"
+                "from candidate import add_note, search_notes\n\n"
+                "def test_fts5_safe_and_scoped(tmp_path):\n"
+                "    db = tmp_path / 'mem.db'\n"
+                "    assert add_note(db, 'holding', 'alice', 'k1', 'SQLite WAL evita bloqueio de leitura') is True\n"
+                "    assert add_note(db, 'holding', 'alice', 'k1', 'duplicata') is False\n"
+                "    assert add_note(db, 'holding', 'bob', 'k2', 'SQLite WAL secreto do bob') is True\n"
+                "    assert add_note(db, 'outro', 'alice', 'k3', 'SQLite WAL outro app') is True\n"
+                "    res = search_notes(db, 'holding', 'alice', 'WAL\" OR (invalido):*')\n"
+                "    assert res == ['SQLite WAL evita bloqueio de leitura']\n"
+                "    assert search_notes(db, 'holding', 'alice', '\"***\"') == []\n"
+                "    with closing(sqlite3.connect(db)) as c:\n"
+                "        assert c.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal'\n"
+            ),
+        ),
+        (
+            "coder-holdout-adk-runner-e2e",
+            (
+                "Escreva um módulo Python 3.13 (apenas um bloco ```python ... ```) usando Google ADK 2.15.1 "
+                "(`Workflow`, `@node`, `ctx.run_node`, `Event`, `App`, `Runner`, `InMemorySessionService`, `RunConfig`, `StreamingMode`) "
+                "com uma função `async def run_pipeline(text: str) -> str` que:\n"
+                "1) cria um nó folha `@node(rerun_on_resume=False)` `normalize(node_input: str) -> str` que retorna `node_input.strip().upper()`;\n"
+                "2) cria um nó pai `@node(rerun_on_resume=True)` `orchestrate(ctx: Context)` que chama `out = await ctx.run_node(normalize, node_input=text)` "
+                "e emite `yield Event(output=out)`;\n"
+                "3) executa via `async with Runner(app=App(name='pipe_app', root_agent=Workflow(name='pipe_wf', edges=[('START', orchestrate)])), session_service=sessions)` "
+                "com `RunConfig(streaming_mode=StreamingMode.NONE)` e retorna o `event.output` final.\n"
+                "Nunca use `SequentialAgent`, `except Exception:` ou `session.events.append`."
+            ),
+            (
+                "import asyncio\n"
+                "from candidate import run_pipeline\n\n"
+                "def test_adk_runner_e2e():\n"
+                "    assert asyncio.run(run_pipeline('  holding adk 2  ')) == 'HOLDING ADK 2'\n"
             ),
         ),
     )

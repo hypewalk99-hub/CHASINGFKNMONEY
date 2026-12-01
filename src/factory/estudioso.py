@@ -40,6 +40,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .db import SQLITE_TIMEOUT
 from .guardrails import LocalGuardrailPlugin, _has_injection
 from .llm import FAST_MODEL, TRIAGE_MODEL, create_model
+from .telemetry_budget import track_agent_cycle
 
 logger = logging.getLogger(__name__)
 Target = Literal["triagem", "pesquisador", "coder", "revisor", "agent-factory", "workflows"]
@@ -116,6 +117,11 @@ CREATE TRIGGER IF NOT EXISTS radar_notes_insert AFTER INSERT ON radar_notes BEGI
  INSERT INTO radar_notes_fts(rowid, target_partner, hypothesis, concrete_change, expected_metric_gain)
  VALUES (new.id, new.target_partner, new.hypothesis, new.concrete_change, new.expected_metric_gain);
 END;
+CREATE TABLE IF NOT EXISTS radar_note_identity (
+ note_id INTEGER PRIMARY KEY, change_key TEXT, pr_key TEXT
+);
+CREATE INDEX IF NOT EXISTS radar_note_identity_change ON radar_note_identity(change_key);
+CREATE INDEX IF NOT EXISTS radar_note_identity_pr ON radar_note_identity(pr_key);
 """
 _INJECTION_EXTRA = re.compile(
     r"(?i)(?:ignore|disregard|override|forget|desconsidere|ignore\s+as|esque[cç]a)"
@@ -128,6 +134,8 @@ _INJECTION_EXTRA = re.compile(
 )
 _MAX_BYTES = 1024 * 1024
 _MAX_TEXT = 12000
+_GITHUB_RELEASE = re.compile(r"^/([\w.-]+/[\w.-]+)/releases/(?:tag|expanded_assets)/[^/]+/?$", re.I)
+_PR_REFERENCE = re.compile(r"(?i)(?:\b(?:PR|pull request)\s*)?(?<![\w#])#([1-9][0-9]*)\b")
 
 
 def canonical_url(value: str) -> str:
@@ -176,7 +184,7 @@ def _unsafe(text: str) -> bool:
     return _has_injection(normalized) or bool(_INJECTION_EXTRA.search(normalized))
 
 
-def sanitize_external(text: str) -> str:
+def sanitize_external(text: str, *, links: list[str] | None = None) -> str:
     """Falha fechada para conteúdo suspeito, inclusive escondido no HTML bruto."""
     if _unsafe(text):
         raise ValueError("Conteúdo externo bloqueado por possível prompt injection.")
@@ -185,7 +193,38 @@ def sanitize_external(text: str) -> str:
     clean = re.sub(r"\s+", " ", " ".join(parser.text)).strip()
     if not clean or _unsafe(clean):
         raise ValueError("Conteúdo externo vazio ou inseguro.")
+    if links is not None:
+        links.extend(parser.links)
     return clean[:_MAX_TEXT]
+
+
+def _change_key(target: str, change: str) -> str | None:
+    normalized = unicodedata.normalize("NFKD", change.casefold())
+    letters = "".join(char for char in normalized if not unicodedata.combining(char))
+    words = re.findall(r"[^\W_]+(?:[+#]+)?", letters)
+    return f"{target}:{' '.join(words)}" if words else None
+
+
+def _release_pr_key(
+    url: str, change: str, source_text: str | None = None, links: Sequence[str] = (),
+) -> str | None:
+    parts = urlsplit(url)
+    release = _GITHUB_RELEASE.fullmatch(parts.path) if parts.hostname == "github.com" else None
+    if release is None:
+        return None
+    repository = release[1].casefold()
+    references = set(_PR_REFERENCE.findall(change))
+    if source_text is not None:
+        pull_link = re.compile(
+            rf"(?:https://github\.com)?/{re.escape(repository)}/pull/([1-9][0-9]*)/?(?:[?#].*)?",
+            re.I,
+        )
+        available = set(_PR_REFERENCE.findall(source_text))
+        available.update(match[1] for link in links if (match := pull_link.fullmatch(link)))
+        references = references & available if references else available
+    if len(references) == 1:
+        return f"{repository}#{references.pop()}"
+    return None
 
 
 async def _initialize(db_path: Path) -> None:
@@ -218,6 +257,16 @@ async def _initialize(db_path: Path) -> None:
             await db.execute(f"DROP TABLE IF EXISTS {legacy_table}_fts")
             if legacy_radar:
                 await db.execute(f"DROP TABLE {legacy_table}")
+        async with db.execute("""
+            SELECT id, canonical_url, target_partner, concrete_change FROM radar_notes
+            WHERE id > (SELECT COALESCE(MAX(note_id), 0) FROM radar_note_identity)
+        """) as result:
+            while rows := await result.fetchmany(256):
+                row_batch = [
+                    (note_id, _change_key(target, change), _release_pr_key(url, change))
+                    for note_id, url, target, change in rows
+                ]
+                await db.executemany("INSERT INTO radar_note_identity VALUES (?, ?, ?)", row_batch)
         await db.commit()
 
 
@@ -312,16 +361,34 @@ async def _model_call(alias: str, prompt: str) -> dict:
     return schema.model_validate_json("".join(chunks)).model_dump()
 
 
-async def _note(db_path: Path, note: StudyNote, digest: str) -> bool:
+async def _note(db_path: Path, note: StudyNote, digest: str, pr_key: str | None) -> bool:
     now = datetime.now(timezone.utc).isoformat()
+    change_key = _change_key(note.target_partner, note.concrete_change)
     async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
-        cursor = await db.execute("""INSERT OR IGNORE INTO radar_notes
-            (canonical_url, dedupe_key, content_hash, target_partner, hypothesis,
-             concrete_change, expected_metric_gain, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (note.evidence_url, hashlib.sha256(note.evidence_url.encode("utf-8")).hexdigest(),
-             digest, note.target_partner, note.hypothesis, note.concrete_change,
-             note.expected_metric_gain, now))
-        inserted = cursor.rowcount == 1
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("""
+            SELECT note_id, pr_key FROM radar_note_identity
+            WHERE pr_key = ? OR (change_key = ? AND (? IS NULL OR pr_key IS NULL))
+            ORDER BY pr_key IS NULL
+            LIMIT 1
+        """, (pr_key, change_key, pr_key)) as cursor:
+            duplicate = await cursor.fetchone()
+        inserted = False
+        if duplicate:
+            if pr_key and not duplicate[1]:
+                await db.execute("UPDATE radar_note_identity SET pr_key=? WHERE note_id=?",
+                                 (pr_key, duplicate[0]))
+        else:
+            cursor = await db.execute("""INSERT OR IGNORE INTO radar_notes
+                (canonical_url, dedupe_key, content_hash, target_partner, hypothesis,
+                 concrete_change, expected_metric_gain, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (note.evidence_url, hashlib.sha256(note.evidence_url.encode("utf-8")).hexdigest(),
+                 digest, note.target_partner, note.hypothesis, note.concrete_change,
+                 note.expected_metric_gain, now))
+            inserted = cursor.rowcount == 1
+            if inserted:
+                await db.execute("INSERT INTO radar_note_identity VALUES (?, ?, ?)",
+                                 (cursor.lastrowid, change_key, pr_key))
         await db.execute("INSERT OR IGNORE INTO study_seen VALUES (?, ?, ?)",
                          (note.evidence_url, digest, "indexed" if inserted else "duplicate"))
         await db.commit()
@@ -409,7 +476,8 @@ def build_study_app(
                 html = await _fetch(client, url)
             digest = hashlib.sha256(html.encode("utf-8")).hexdigest()
             try:
-                clean = sanitize_external(html)
+                links: list[str] = []
+                clean = sanitize_external(html, links=links)
             except ValueError:
                 await _execute(db_path, "INSERT OR IGNORE INTO study_seen VALUES (?, ?, ?)",
                                (url, digest, "blocked"))
@@ -424,7 +492,11 @@ def build_study_app(
                              "coder, revisor, agent-factory ou workflows. Retorne target_partner.\n" + base)
             synth_prefix = ("Produza uma hipótese, mudança concreta e ganho esperado verificável "
                             "baseados somente na fonte; retorne JSON com target_partner, hypothesis, "
-                            "evidence_url, concrete_change, expected_metric_gain.\n")
+                            "evidence_url, concrete_change, expected_metric_gain. "
+                            "Escreva hypothesis, concrete_change e expected_metric_gain sempre em "
+                            "português do Brasil (PT-BR), mesmo que a fonte use outro idioma. "
+                            "Descreva uma mudança específica e cite seu PR #número em concrete_change "
+                            "quando o número estiver explícito na fonte.\n")
             for prompt in (triage_prompt, synth_prefix + base):
                 blocked = await guardrail.before_model_callback(
                     callback_context=None,
@@ -439,7 +511,8 @@ def build_study_app(
                     or any(_unsafe(value) for value in result.model_dump().values())):
                 raise ValueError("Síntese não corresponde à fonte e classificação verificadas.")
             result.evidence_url = url
-            if await _note(db_path, result, digest):
+            pr_key = _release_pr_key(url, result.concrete_change, clean, links)
+            if await _note(db_path, result, digest, pr_key):
                 return {"state": "indexed", "note": result.model_dump(mode="json")}
             return {"state": "duplicate"}
         except _EXPECTED_ERRORS:
@@ -460,66 +533,69 @@ def build_study_app(
                     yield Event(output=output.model_dump(mode="json"), content=types.Content(
                         role="model", parts=[types.Part(text=output.model_dump_json())]))
                     return
-                await _execute(db_path, "INSERT INTO study_control VALUES (1, ?) "
-                               "ON CONFLICT(id) DO UPDATE SET last_started=excluded.last_started", (now,))
-                attempts = 0
-                schedule = await _get(db_path, "SELECT next_index FROM study_schedule WHERE id=1")
-                start = (schedule[0] if schedule else 0) % len(items)
-                await _execute(db_path, "INSERT INTO study_schedule VALUES (1, ?) "
-                               "ON CONFLICT(id) DO UPDATE SET next_index=excluded.next_index",
-                               ((start + 1) % len(items),))
-                for source in items[start:] + items[:start]:
-                    row = await _get(db_path, "SELECT next_offset FROM study_cursors WHERE source_key=?", (source.key,))
-                    offset = row[0] if row else 0
-                    pending = await _get(db_path, "SELECT page_offset, urls_json FROM study_pages WHERE source_key=?", (source.key,))
-                    if pending and pending[0] != offset:
-                        await _execute(db_path, "DELETE FROM study_pages WHERE source_key=?", (source.key,))
-                        pending = None
-                    if pending and pending[0] == offset:
-                        page = {"ok": True, "urls": json.loads(pending[1])}
-                    else:
-                        page = await ctx.run_node(list_source, node_input={"key": source.key, "offset": offset})
-                    if not page["ok"]:
-                        output.failures += 1
-                        if output.failures >= max_failures:
-                            output.circuit_open = True
-                            break
-                        continue
-                    if not pending:
-                        await _execute(db_path, "INSERT OR REPLACE INTO study_pages VALUES (?, ?, ?)",
-                                       (source.key, offset, json.dumps(page["urls"], ensure_ascii=False)))
-                    complete = True
-                    for url in page["urls"]:
-                        if await _get(db_path, "SELECT 1 FROM study_seen WHERE canonical_url=?", (url,)):
-                            continue
-                        if attempts >= max_items_per_cycle:
-                            complete = False
-                            break
-                        attempts += 1
-                        outcome = await ctx.run_node(process_document, node_input={"url": url})
-                        if outcome["state"] == "indexed":
-                            output.notes.append(StudyNote.model_validate(outcome["note"]))
-                            output.processed += 1
-                        elif outcome["state"] == "failed":
+                async with track_agent_cycle(db_path, "estudioso", "Consulta de fontes do radar") as activity:
+                    await _execute(db_path, "INSERT INTO study_control VALUES (1, ?) "
+                                   "ON CONFLICT(id) DO UPDATE SET last_started=excluded.last_started", (now,))
+                    attempts = 0
+                    schedule = await _get(db_path, "SELECT next_index FROM study_schedule WHERE id=1")
+                    start = (schedule[0] if schedule else 0) % len(items)
+                    await _execute(db_path, "INSERT INTO study_schedule VALUES (1, ?) "
+                                   "ON CONFLICT(id) DO UPDATE SET next_index=excluded.next_index",
+                                   ((start + 1) % len(items),))
+                    for source in items[start:] + items[:start]:
+                        row = await _get(db_path, "SELECT next_offset FROM study_cursors WHERE source_key=?", (source.key,))
+                        offset = row[0] if row else 0
+                        pending = await _get(db_path, "SELECT page_offset, urls_json FROM study_pages WHERE source_key=?", (source.key,))
+                        if pending and pending[0] != offset:
+                            await _execute(db_path, "DELETE FROM study_pages WHERE source_key=?", (source.key,))
+                            pending = None
+                        if pending and pending[0] == offset:
+                            page = {"ok": True, "urls": json.loads(pending[1])}
+                        else:
+                            page = await ctx.run_node(list_source, node_input={"key": source.key, "offset": offset})
+                        if not page["ok"]:
                             output.failures += 1
-                            complete = False
                             if output.failures >= max_failures:
                                 output.circuit_open = True
                                 break
-                    if complete:
-                        # Ao esgotar uma fonte, a próxima volta procura novidades no
-                        # início. study_seen impede reler documentos já indexados.
-                        next_offset = offset + source.page_size if page["urls"] else 0
-                        async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
-                            await db.execute("""INSERT INTO study_cursors(source_key,next_offset,last_run_at)
-                                VALUES (?, ?, ?) ON CONFLICT(source_key) DO UPDATE SET
-                                next_offset=excluded.next_offset,last_run_at=excluded.last_run_at""",
-                                (source.key, next_offset, datetime.now(timezone.utc).isoformat()))
-                            await db.execute("DELETE FROM study_pages WHERE source_key=?", (source.key,))
-                            await db.commit()
-                    if output.circuit_open or attempts >= max_items_per_cycle:
-                        break
-                await _digest(db_path, sandbox)
+                            continue
+                        if not pending:
+                            await _execute(db_path, "INSERT OR REPLACE INTO study_pages VALUES (?, ?, ?)",
+                                           (source.key, offset, json.dumps(page["urls"], ensure_ascii=False)))
+                        complete = True
+                        for url in page["urls"]:
+                            if await _get(db_path, "SELECT 1 FROM study_seen WHERE canonical_url=?", (url,)):
+                                continue
+                            if attempts >= max_items_per_cycle:
+                                complete = False
+                                break
+                            attempts += 1
+                            outcome = await ctx.run_node(process_document, node_input={"url": url})
+                            if outcome["state"] == "indexed":
+                                output.notes.append(StudyNote.model_validate(outcome["note"]))
+                                output.processed += 1
+                            elif outcome["state"] == "failed":
+                                output.failures += 1
+                                complete = False
+                                if output.failures >= max_failures:
+                                    output.circuit_open = True
+                                    break
+                        if complete:
+                            # Ao esgotar uma fonte, a próxima volta procura novidades no
+                            # início. study_seen impede reler documentos já indexados.
+                            next_offset = offset + source.page_size if page["urls"] else 0
+                            async with aiosqlite.connect(db_path, timeout=SQLITE_TIMEOUT) as db:
+                                await db.execute("""INSERT INTO study_cursors(source_key,next_offset,last_run_at)
+                                    VALUES (?, ?, ?) ON CONFLICT(source_key) DO UPDATE SET
+                                    next_offset=excluded.next_offset,last_run_at=excluded.last_run_at""",
+                                    (source.key, next_offset, datetime.now(timezone.utc).isoformat()))
+                                await db.execute("DELETE FROM study_pages WHERE source_key=?", (source.key,))
+                                await db.commit()
+                        if output.circuit_open or attempts >= max_items_per_cycle:
+                            break
+                    await _digest(db_path, sandbox)
+                    activity.failed = output.failures > 0
+                    activity.summary = f"{output.processed} notas indexadas, {output.failures} falhas."
         except Timeout:
             output.skipped = True
         yield Event(output=output.model_dump(mode="json"), content=types.Content(

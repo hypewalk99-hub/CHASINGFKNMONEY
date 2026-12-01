@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from pydantic import ValidationError
 from .agent_factory import AgentSpec
 from .guardrails import _has_injection
 from .llm import CODE_MODEL, DEFAULT_LITELLM_BASE_URL, FAST_MODEL, TRIAGE_MODEL
+from .telemetry_budget import track_model_call
 
 LlmCaller = Callable[[str, str, str], str]
 
@@ -130,8 +132,10 @@ def default_llm_caller(model_alias: str, system_instruction: str, user_prompt: s
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=65.0) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            with track_model_call(candidate_alias) as call:
+                with urllib.request.urlopen(req, timeout=65.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    call.observe(data.get("model"), getattr(resp, "headers", None))
             choices = data.get("choices") or []
             content = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
             if not content:
@@ -251,7 +255,8 @@ def _run_parallel(fn: Callable[[Any], CaseResult], cases: tuple[Any, ...]) -> li
     if len(cases) <= 1:
         return [fn(c) for c in cases]
     with ThreadPoolExecutor(max_workers=min(3, len(cases))) as pool:
-        return list(pool.map(fn, cases))
+        futures = [pool.submit(copy_context().run, fn, case) for case in cases]
+        return [future.result() for future in futures]
 
 
 def _eval_coder_cases(skill_body: str, split: str, caller: LlmCaller) -> list[CaseResult]:

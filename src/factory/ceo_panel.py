@@ -98,7 +98,7 @@ def create_app(db_path: Path, *, notifications_path: Path | None = None) -> Fast
         return recent_notifications(notifications_path)
 
     @app.get("/api/office-state")
-    async def office_state() -> dict:
+    def office_state() -> dict:
         return collect_status(db_path, office_root=db_path.parent, include_github=False)
 
     @app.post("/api/agent-proposals/{proposal_id}/decision")
@@ -182,28 +182,52 @@ article,.station{background:#fff;border:1px solid #d8dfd8;border-radius:8px;padd
 button{padding:8px 14px;margin:8px 8px 0 0;border:1px solid #274b36;border-radius:5px;background:#274b36;color:#fff;cursor:pointer}
 button.reject{background:#fff;color:#274b36}button:disabled{opacity:.5;cursor:wait}
 .meta{color:#526359;font-size:.85rem}#status{min-height:1.4em;color:#75431e}
+.activity{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.activity h3{margin:0;font-size:1rem}.activity ul{padding-left:1.2em;margin:8px 0 0}.activity li+li{margin-top:7px}
 </style></head><body><main><h1>Escritório da Holding 24/7</h1>
 <p class="meta">Especialistas ativos, freio de cota e aprovações humanas (HITL).</p>
 <p id="status" role="status" aria-live="polite"></p>
 <h2>Estações dos Especialistas</h2><section id="office" class="grid"></section>
+<h2>Atividade recente</h2><section class="activity">
+<article><h3>Agendador</h3><ul id="jobs"></ul></article>
+<article><h3>Radar do Estudioso</h3><ul id="notes"></ul></article>
+</section>
 <h2>Decisões Pendentes</h2><section id="pending"></section>
 <h2>Novos Especialistas Propostos</h2><section id="proposals"></section>
 <h2>Notificações Recentes</h2><section id="notices"></section></main><script>
 const office=document.querySelector('#office'),pending=document.querySelector('#pending'),
 proposals=document.querySelector('#proposals'),notices=document.querySelector('#notices'),status=document.querySelector('#status');
 function text(tag,value,cls){const el=document.createElement(tag);el.textContent=value||'';if(cls)el.className=cls;return el}
-async function load(){
-  const [p,n,o]=await Promise.all([fetch('/api/pending'),fetch('/api/notifications'),fetch('/api/office-state')]);
-  if(!p.ok||!n.ok||!o.ok)throw new Error('Não foi possível carregar o escritório.');
-  const tasks=await p.json(), history=await n.json(), state=await o.json();
-  office.replaceChildren();pending.replaceChildren();proposals.replaceChildren();notices.replaceChildren();
+function recent(selector,rows,empty){
+  document.querySelector(selector).replaceChildren(...(rows.length?rows:[empty]).map(row=>text('li',row)));
+}
+async function loadOffice(){
+  const response=await fetch('/api/office-state',{cache:'no-store'});
+  if(!response.ok)throw new Error('Não foi possível carregar a atividade.');
+  const state=await response.json();
+  office.replaceChildren();
+  const statuses={working:'Em execução',idle:'Inativo',waiting_approval:'Em aprovação',rate_limited:'Limite atingido',error:'Falha'};
   for(const sp of (state.specialists||[])){
     const card=document.createElement('div');card.className='station';
-    const h=document.createElement('h3');h.append(text('span',sp.agent_name),text('span',sp.status,'badge '+sp.status));
+    const h=document.createElement('h3');h.append(text('span',sp.agent_name),text('span',statuses[sp.status]||sp.status,'badge '+sp.status));
     card.append(h,text('p',`Free: ${sp.free_calls} · Ollama: ${sp.ollama_calls} · Pago: ${sp.paid_calls}`,'meta'));
+    if(sp.model_alias)card.append(text('p',sp.model_alias,'meta'));
     if(sp.task_summary)card.append(text('p',sp.task_summary,'meta'));
     office.append(card);
   }
+  const db=state.db||{}, labels={accepted:'Aceita',rejected:'Rejeitada',published:'Publicada'};
+  recent('#jobs',(db.recent_scheduler_jobs||[]).map(job=>{
+    const skill=job.skill_path?.split('/').at(-2)||'Skill anterior';
+    return `${skill} · ${labels[job.state]||job.state} · Base ${job.baseline}${job.candidate==null?'':' → '+job.candidate}`;
+  }),'Nenhuma avaliação registrada.');
+  recent('#notes',(db.recent_radar_notes||[]).map(note=>`${note.target_partner} · ${note.hypothesis}`),'Nenhuma nota registrada.');
+  return state.agent_proposals||[];
+}
+async function load(){
+  const [p,n,props]=await Promise.all([fetch('/api/pending'),fetch('/api/notifications'),loadOffice()]);
+  if(!p.ok||!n.ok)throw new Error('Não foi possível carregar o escritório.');
+  const tasks=await p.json(), history=await n.json();
+  pending.replaceChildren();proposals.replaceChildren();notices.replaceChildren();
   if(!tasks.length)pending.append(text('p','Nenhuma decisão pendente.'));
   for(const task of tasks){
     const card=document.createElement('article');card.append(text('p',task.task||task.message||'Aprovação solicitada'));
@@ -219,7 +243,6 @@ async function load(){
       card.append(button);
     }pending.append(card);
   }
-  const props=state.agent_proposals||[];
   if(!props.length)proposals.append(text('p','Nenhuma proposta de novo especialista.'));
   for(const pr of props){
     const card=document.createElement('article');card.append(text('p',`${pr.name} (${pr.model_alias})`));
@@ -239,6 +262,12 @@ async function load(){
   for(const item of history.slice().reverse()){const card=document.createElement('article');card.append(text('p',item.message));notices.append(card)}
 }
 load().catch(error=>status.textContent=error.message);
+async function refreshOffice(){
+  try{await loadOffice();if(status.textContent==='Não foi possível carregar a atividade.')status.textContent=''}
+  catch(error){status.textContent=error.message}
+  finally{setTimeout(refreshOffice,5000)}
+}
+setTimeout(refreshOffice,5000);
 </script></body></html>"""
 
 

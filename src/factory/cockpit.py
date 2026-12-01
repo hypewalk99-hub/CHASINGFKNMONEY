@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -52,10 +53,13 @@ def _run_ro(cmd: list[str], cwd: Path, *, timeout: float = 8.0) -> tuple[int, st
 
 def _db_summary(db_path: Path) -> dict[str, Any]:
     if not db_path.exists():
-        return {"exists": False}
+        return {"exists": False, "recent_scheduler_jobs": [], "recent_radar_notes": []}
 
-    out: dict[str, Any] = {"exists": True, "tables": {}}
-    with sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT) as conn:
+    out: dict[str, Any] = {
+        "exists": True, "tables": {}, "recent_scheduler_jobs": [], "recent_radar_notes": [],
+    }
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn:
+        conn.row_factory = sqlite3.Row
         tables = {
             r[0]
             for r in conn.execute(
@@ -65,6 +69,22 @@ def _db_summary(db_path: Path) -> dict[str, Any]:
         for table in ("task_runs", "scheduler_jobs", "lab_rounds", "radar_notes", "radar_study_notes", "study_notes", "agent_proposals"):
             if table in tables:
                 out["tables"][table] = conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        if "scheduler_jobs" in tables:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(scheduler_jobs)")}
+            skill = "skill_path" if "skill_path" in columns else "NULL AS skill_path"
+            out["recent_scheduler_jobs"] = [
+                dict(row) for row in conn.execute(
+                    f"SELECT {skill}, state, baseline, candidate FROM scheduler_jobs ORDER BY rowid DESC LIMIT 5"
+                )
+            ]
+        radar_table = "radar_notes" if "radar_notes" in tables else "radar_study_notes"
+        if radar_table in tables:
+            out["recent_radar_notes"] = [
+                dict(row) for row in conn.execute(
+                    f"""SELECT target_partner, substr(hypothesis, 1, 180) AS hypothesis, created_at
+                        FROM {radar_table} ORDER BY created_at DESC, id DESC LIMIT 5"""
+                )
+            ]
     return out
 
 

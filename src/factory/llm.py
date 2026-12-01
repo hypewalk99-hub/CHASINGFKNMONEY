@@ -24,11 +24,21 @@ def create_model(alias: str) -> "LiteLlm":
     # O cliente usa os metadados empacotados e deixa o roteamento para o proxy.
     os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     os.environ.setdefault("LITELLM_OFFLINE_MODE", "true")
-    from google.adk.models.lite_llm import LiteLlm
+    from google.adk.models.lite_llm import LiteLlm, LiteLLMClient
+
+    from .telemetry_budget import track_model_call
+
+    class ActivityClient(LiteLLMClient):
+        async def acompletion(self, model, messages, tools, **kwargs):
+            with track_model_call(alias) as call:
+                response = await super().acompletion(model, messages, tools, **kwargs)
+                call.observe(getattr(response, "model", None), getattr(response, "_response_headers", None))
+                return response
 
     return LiteLlm(
         model=f"openai/{alias}",
         api_base=os.getenv("LITELLM_BASE_URL") or DEFAULT_LITELLM_BASE_URL,
         api_key=api_key,
         timeout=120,
+        llm_client=ActivityClient(),
     )

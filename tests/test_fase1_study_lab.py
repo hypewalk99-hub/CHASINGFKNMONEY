@@ -16,7 +16,7 @@ from factory.benchmark_eval import (
     evaluate_skill,
     validate_skill_integrity,
 )
-from factory.evolution import Analysis, Mutation
+from factory.evolution import Analysis, EvolutionResult, Mutation
 from factory.external_study import (
     ESTUDIOSO_USER_ID,
     StudySource,
@@ -27,7 +27,7 @@ from factory.external_study import (
 from factory.jobs.holding_lab_job import SKILL_ORDER, build_job, select_next_skill
 from factory.lab_loop import run_lab_round
 from factory.memory import SQLiteMemoryService
-from factory.scheduler import EvolutionJob, _load_job
+from factory.scheduler import HOLDING_LAB_JOB, EvolutionJob, _job_key, _ledger, _load_job, _mark_published, _save_job
 from factory.workflow import APP_NAME
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -272,6 +272,85 @@ def test_scheduler_can_load_holding_lab_job(lab_repo: Path, monkeypatch):
     assert job.phase == 1
     assert job.skill_path == SKILL_TARGETS["holding-research"][0]
     assert isinstance(build_job(lab_repo, skill_name="holding-coder"), EvolutionJob)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_rotates_all_six_skills_once_per_head(lab_repo, tmp_path, monkeypatch):
+    db_path = tmp_path / "custom.db"
+    monkeypatch.setenv("FACTORY_LAB_SKILL", "holding-estudioso")
+    await _ledger(db_path)
+    for name in SKILL_ORDER:
+        job = _load_job(HOLDING_LAB_JOB, repo_path=lab_repo, db_path=db_path)
+        assert job is not None
+        assert job.skill_path == SKILL_TARGETS[name][0]
+        key = _job_key(job, lab_repo, lab_repo / "sandbox")
+        await _save_job(db_path, key, EvolutionResult(False, None, 1, 1.0, None, True), job.skill_path)
+
+    assert len(SKILL_ORDER) == 6
+    assert _load_job(HOLDING_LAB_JOB, repo_path=lab_repo, db_path=db_path) is None
+
+    _git(lab_repo, "commit", "--allow-empty", "-m", "new HEAD")
+    job = build_job(lab_repo, db_path=db_path, require_pending=True)
+    assert job is not None
+    assert job.skill_path == SKILL_TARGETS[SKILL_ORDER[0]][0]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_prioritizes_lower_baselines_and_retries_pending_publications(
+    lab_repo, tmp_path, monkeypatch,
+):
+    db_path = tmp_path / "scores.db"
+    monkeypatch.delenv("FACTORY_LAB_SKILL", raising=False)
+    await _ledger(db_path)
+    scores = {"holding-coder": 0.75, "holding-reviewer": 0.25}
+    keys = {}
+    for name in SKILL_ORDER:
+        job = build_job(lab_repo, db_path=db_path, skill_name=name)
+        assert job is not None
+        keys[name] = _job_key(job, lab_repo, lab_repo / "sandbox")
+        baseline = scores.get(name, 1.0)
+        accepted = name in scores
+        await _save_job(
+            db_path, keys[name],
+            EvolutionResult(accepted, None, 1, baseline, 1.0 if accepted else None, False),
+            job.skill_path,
+        )
+
+    fallback = build_job(lab_repo, db_path=db_path)
+    assert fallback is not None
+    assert fallback.skill_path == SKILL_TARGETS["holding-reviewer"][0]
+    assert build_job(lab_repo, db_path=db_path, require_pending=True) is None
+
+    for name in ("holding-reviewer", "holding-coder"):
+        job = build_job(lab_repo, db_path=db_path, require_pending=True, include_accepted=True)
+        assert job is not None
+        assert job.skill_path == SKILL_TARGETS[name][0]
+        await _mark_published(db_path, keys[name], "https://example.invalid/pr")
+    assert build_job(lab_repo, db_path=db_path, require_pending=True, include_accepted=True) is None
+
+
+def test_scheduler_ignores_untracked_skill(lab_repo, tmp_path):
+    removed = SKILL_TARGETS[SKILL_ORDER[0]][0]
+    content = (lab_repo / removed).read_bytes()
+    _git(lab_repo, "rm", removed.as_posix())
+    _git(lab_repo, "commit", "-m", "remove first skill")
+    (lab_repo / removed).parent.mkdir(parents=True, exist_ok=True)
+    (lab_repo / removed).write_bytes(content)
+
+    job = build_job(lab_repo, db_path=tmp_path / "missing.db", require_pending=True)
+    assert job is not None
+    assert job.skill_path == SKILL_TARGETS[SKILL_ORDER[1]][0]
+
+
+@pytest.mark.parametrize("protected", ["AGENTS.md", "src/factory/guardrails.py", "src/factory/db.py",
+                                      "tests/holdout/SKILL.md"])
+def test_holding_job_rejects_protected_skill_targets(lab_repo, monkeypatch, protected):
+    name = SKILL_ORDER[0]
+    _, model = SKILL_TARGETS[name]
+    monkeypatch.setitem(SKILL_TARGETS, name, (Path(protected), model))
+
+    with pytest.raises(ValueError, match="fora do escopo"):
+        build_job(lab_repo, skill_name=name)
 
 
 def test_build_holding_squad_wires_all_five_main_agents(monkeypatch):

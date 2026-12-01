@@ -104,8 +104,9 @@ def default_llm_caller(model_alias: str, system_instruction: str, user_prompt: s
         aliases_to_try.append(model_alias)
 
     last_error: Exception | None = None
+    wants_json = "Retorne APENAS um JSON" in user_prompt
     for candidate_alias in aliases_to_try:
-        payload = json.dumps({
+        body_dict: dict[str, Any] = {
             "model": candidate_alias,
             "messages": [
                 {"role": "system", "content": system_instruction},
@@ -114,7 +115,10 @@ def default_llm_caller(model_alias: str, system_instruction: str, user_prompt: s
             "temperature": 0.0,
             "stream": False,
             "max_tokens": 2048,
-        }).encode("utf-8")
+        }
+        if wants_json:
+            body_dict["response_format"] = {"type": "json_object"}
+        payload = json.dumps(body_dict).encode("utf-8")
         req = urllib.request.Request(
             f"{base_url}/chat/completions",
             data=payload,
@@ -150,16 +154,22 @@ def _extract_code_block(text: str, lang: str = "python") -> str:
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    candidate = _extract_code_block(text, "json")
-    start = candidate.find("{")
-    end = candidate.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        return None
-    try:
-        parsed = json.loads(candidate[start : end + 1])
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+    decoder = json.JSONDecoder()
+    for source in (_extract_code_block(text, "json"), text):
+        idx = 0
+        while idx < len(source):
+            pos = source.find("{", idx)
+            if pos == -1:
+                break
+            try:
+                parsed, _ = decoder.raw_decode(source, pos)
+            except json.JSONDecodeError:
+                idx = pos + 1
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+            idx = pos + 1
+    return None
 
 
 def _check_agents_md_ast(code: str) -> list[str]:

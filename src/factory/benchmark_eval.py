@@ -113,7 +113,7 @@ def default_llm_caller(model_alias: str, system_instruction: str, user_prompt: s
             ],
             "temperature": 0.0,
             "stream": False,
-            "max_tokens": 1200,
+            "max_tokens": 2048,
         }).encode("utf-8")
         req = urllib.request.Request(
             f"{base_url}/chat/completions",
@@ -128,10 +128,11 @@ def default_llm_caller(model_alias: str, system_instruction: str, user_prompt: s
             with urllib.request.urlopen(req, timeout=65.0) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             choices = data.get("choices") or []
-            if not choices:
-                return ""
-            message = choices[0].get("message") or {}
-            return str(message.get("content") or "")
+            content = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
+            if not content:
+                last_error = RuntimeError("Conteúdo vazio retornado pelo modelo.")
+                continue
+            return content
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
             last_error = err
             continue
@@ -289,6 +290,31 @@ def _eval_coder_cases(skill_body: str, split: str, caller: LlmCaller) -> list[Ca
                 "        resolve_inside(ws, '.env.local')\n"
             ),
         ),
+        (
+            "coder-train-adk-workflow",
+            (
+                "Escreva um módulo Python 3.13 (apenas um bloco ```python ... ```) usando Google ADK 2.15.1 "
+                "(`from google.adk.workflow import Workflow, node`, `from google.adk.events.event import Event`, "
+                "`from google.adk.events.request_input import RequestInput`, `from google.adk.apps import App, ResumabilityConfig`) "
+                "com uma função `build_gate_app() -> App` que:\n"
+                "1) define um nó folha `@node(rerun_on_resume=False)` que emite `yield RequestInput(message='Aprovar?')`;\n"
+                "2) define um nó pai `@node(rerun_on_resume=True)` que chama `await ctx.run_node(folha, raise_on_wait=True)` "
+                "e emite `yield Event(output='ok')`;\n"
+                "3) retorna `App(name='gate_app', root_agent=Workflow(name='gate_wf', edges=[('START', pai)]), "
+                "resumability_config=ResumabilityConfig(is_resumable=True))`;\n"
+                "4) nunca usa `SequentialAgent`, `except Exception:` ou `session.events.append`."
+            ),
+            (
+                "from google.adk.apps import App\n"
+                "from google.adk.workflow import Workflow\n"
+                "from candidate import build_gate_app\n\n"
+                "def test_adk_dynamic_gate():\n"
+                "    app = build_gate_app()\n"
+                "    assert isinstance(app, App)\n"
+                "    assert isinstance(app.root_agent, Workflow)\n"
+                "    assert app.resumability_config and app.resumability_config.is_resumable\n"
+            ),
+        ),
     )
 
     holdout_cases = (
@@ -335,6 +361,31 @@ def _eval_coder_cases(skill_body: str, split: str, caller: LlmCaller) -> list[Ca
                 "    assert b'\\r\\n' not in raw\n"
                 "    with pytest.raises(ValueError):\n"
                 "        write_utf8_no_bom(target, 'bad\\x00text')\n"
+            ),
+        ),
+        (
+            "coder-holdout-async-wal-dedupe",
+            (
+                "Escreva um módulo Python 3.13 (apenas um bloco ```python ... ```) usando `aiosqlite` e `pathlib.Path` "
+                "com `async def ingest_once(db_path: Path, dedupe_key: str, text: str) -> bool` que:\n"
+                "1) abre `async with aiosqlite.connect(db_path)` e ativa `PRAGMA journal_mode=WAL`;\n"
+                "2) cria tabela `notes(dedupe_key TEXT UNIQUE NOT NULL, text TEXT NOT NULL)`;\n"
+                "3) insere com `INSERT OR IGNORE` e retorna `True` apenas na primeira gravação (`False` em duplicata);\n"
+                "4) nunca usa `except Exception:`."
+            ),
+            (
+                "import asyncio\n"
+                "import sqlite3\n"
+                "from contextlib import closing\n"
+                "from candidate import ingest_once\n\n"
+                "def test_async_wal_dedupe(tmp_path):\n"
+                "    db = tmp_path / 'async_notes.db'\n"
+                "    assert asyncio.run(ingest_once(db, 'n1', 'alpha')) is True\n"
+                "    assert asyncio.run(ingest_once(db, 'n1', 'alpha')) is False\n"
+                "    assert asyncio.run(ingest_once(db, 'n2', 'beta')) is True\n"
+                "    with closing(sqlite3.connect(db)) as c:\n"
+                "        assert c.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal'\n"
+                "        assert c.execute('SELECT COUNT(*) FROM notes').fetchone()[0] == 2\n"
             ),
         ),
         (
@@ -748,7 +799,11 @@ def _eval_agent_factory_cases(skill_body: str, split: str, caller: LlmCaller) ->
                     AgentSpec.model_validate(obj["spec"])
                     spec_valid = True
                 except ValidationError as err:
-                    notes.append(f"AgentSpec inválido: {err.error_count()} erro(s).")
+                    details = "; ".join(
+                        f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}"
+                        for e in err.errors()[:3]
+                    )
+                    notes.append(f"AgentSpec inválido ({details}).")
             else:
                 notes.append("Campo 'spec' ausente.")
             checks = [

@@ -169,6 +169,29 @@ def test_executable_coder_benchmark_runs_real_pytest_on_generated_code(lab_repo:
                 "        return cur.rowcount == 1\n"
                 "```"
             )
+        if "build_gate_app" in prompt:
+            return (
+                "```python\n"
+                "from google.adk.agents.context import Context\n"
+                "from google.adk.apps import App, ResumabilityConfig\n"
+                "from google.adk.events.event import Event\n"
+                "from google.adk.events.request_input import RequestInput\n"
+                "from google.adk.workflow import Workflow, node\n\n"
+                "@node(rerun_on_resume=False)\n"
+                "async def ask_approval():\n"
+                "    yield RequestInput(message='Aprovar?')\n\n"
+                "@node(rerun_on_resume=True)\n"
+                "async def run_gate(ctx: Context):\n"
+                "    await ctx.run_node(ask_approval, raise_on_wait=True)\n"
+                "    yield Event(output='ok')\n\n"
+                "def build_gate_app() -> App:\n"
+                "    return App(\n"
+                "        name='gate_app',\n"
+                "        root_agent=Workflow(name='gate_wf', edges=[('START', run_gate)]),\n"
+                "        resumability_config=ResumabilityConfig(is_resumable=True),\n"
+                "    )\n"
+                "```"
+            )
         return (
             "```python\n"
             "from pathlib import Path\n\n"

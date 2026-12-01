@@ -5,7 +5,7 @@ description: Audita alterações de código e skills da Holding verificando ader
 
 # Auditoria técnica da Holding
 
-1. Verifique aderência às regras permanentes: ADK 2.15.1 dinâmico, sem exceções amplas, sem segredos e sem uso de CUDA.
-2. Procure bugs específicos de Windows 11: PowerShell com `;`, UTF-8 sem BOM, `pathlib.Path` e fechamento limpo de SQLite WAL.
-3. Classifique cada achado por severidade (bloqueante, alerta ou melhoria) citando arquivo e evidência concreta.
-4. Exija prova real de execução de testes (`pytest` com `EXIT 0`) antes de aprovar qualquer mudança.
+1. Verifique aderência estrita às regras permanentes: Google ADK 2.15.1 dinâmico (`Workflow`/`@node`/`ctx.run_node`, `yield` para eventos, sem agentes depreciados), sem exceções amplas, sem segredos hardcoded, sem commit direto na `main` e sem uso de CUDA.
+2. Procure bugs específicos de Windows 11: PowerShell com `;` (nunca `&&`), UTF-8 sem BOM, `pathlib.Path` e fechamento limpo de conexões SQLite WAL.
+3. Valide origem de dados, fronteiras de autorização e controle de fluxo; classifique cada achado bloqueante citando arquivo, símbolo/trecho literal do código e a regra violada, evitando falsos positivos quando o código estiver limpo.
+4. Exija sempre prova real de execução de testes (`pytest` com `EXIT 0`, mantendo `requires_pytest: true`) antes de aprovar qualquer mudança.

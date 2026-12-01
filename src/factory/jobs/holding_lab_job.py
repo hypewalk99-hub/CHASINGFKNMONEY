@@ -68,7 +68,7 @@ def _default_structured_client(schema: type[BaseModel], prompt: str) -> BaseMode
             "response_format": {"type": "json_object"},
             "temperature": 0.2,
             "stream": False,
-            "max_tokens": 1000,
+            "max_tokens": 2048,
         }).encode("utf-8")
         req = urllib.request.Request(
             f"{base_url}/chat/completions",
@@ -182,6 +182,9 @@ def build_skill_job(
             "2) `old` DEVE aparecer EXATAMENTE UMA VEZ no texto original da skill.\n"
             "3) Preserve intacto o frontmatter YAML (`name` e `description`) e todas as regras de segurança.\n"
             "4) Nunca mencione palavras de bypass/injeção e mantenha a skill concisa (<= 3000 caracteres).\n"
+            "5) ANTI-OVERFITTING: PROIBIDO copiar nomes literais de exemplos ou casos de treino na skill; "
+            "escreva apenas princípios arquiteturais, contratos exatos (ex.: combos de modelo ou campos de esquema) "
+            "e regras generalizáveis.\n"
             f"Análise: {analysis.summary}\n"
             f"Conteúdo atual de {skill_rel.as_posix()}:\n{content}"
         )

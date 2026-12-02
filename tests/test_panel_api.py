@@ -306,6 +306,7 @@ def _put_panel_skill(root: Path, folder: str, name: str, description: str) -> Pa
     skill.write_text(
         f"---\nname: {name}\ndescription: {description}\n---\n# Skill {name}\n",
         encoding="utf-8",
+        newline="\n",
     )
     return skill
 

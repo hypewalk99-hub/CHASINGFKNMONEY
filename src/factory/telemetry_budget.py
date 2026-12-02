@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import sqlite3
-from collections.abc import Mapping
+import sys
+from collections.abc import Iterator, Mapping
 from contextlib import asynccontextmanager, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .db import SQLITE_TIMEOUT
 
@@ -41,6 +45,18 @@ CREATE TABLE IF NOT EXISTS agent_activity (
     updated_at TEXT NOT NULL
 );
 """
+
+_USAGE_SCHEMA = """CREATE TABLE IF NOT EXISTS model_usage (
+    dedupe_key TEXT NOT NULL UNIQUE,
+    recorded_at TEXT NOT NULL,
+    routine_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    route TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cost_usd REAL NOT NULL,
+    cooldown_until TEXT NOT NULL
+)"""
 
 
 class BudgetExceededError(RuntimeError):
@@ -75,6 +91,7 @@ def record_agent_activity(
     calls_delta: int = 0,
     requested_alias: str = "",
     cycle_event: str = "",
+    usage: _Usage | None = None,
 ) -> None:
     """Atualiza o estado e contadores de cota de um especialista em SQLite WAL."""
     db_path = Path(db_path)
@@ -116,6 +133,8 @@ def record_agent_activity(
             (agent_name, status, model_alias[:160], summary, free_inc, ollama_inc,
              paid_inc, now, started_at, finished_at, cycle_event),
         )
+        if usage is not None:
+            _save_usage(conn, usage)
 
 
 @dataclass
@@ -133,6 +152,7 @@ class _Cycle:
 
 
 _active_cycle: ContextVar[_Cycle | None] = ContextVar("agent_activity_cycle", default=None)
+_usage_scope: ContextVar[tuple[Path, str] | None] = ContextVar("model_usage_scope", default=None)
 
 
 @asynccontextmanager
@@ -150,16 +170,124 @@ async def track_agent_cycle(db_path: Path, agent_name: str, summary: str):
         await asyncio.to_thread(cycle.record, status, task_summary=cycle.summary, cycle_event="finish")
 
 
+@dataclass(frozen=True)
+class _Usage:
+    dedupe_key: str
+    routine_id: str
+    alias: str
+    route: str
+    recorded_at: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    cooldown_until: str
+
+
+def _save_usage(conn: sqlite3.Connection, usage: _Usage) -> None:
+    conn.execute(_USAGE_SCHEMA)
+    conn.execute("CREATE INDEX IF NOT EXISTS model_usage_time ON model_usage(recorded_at)")
+    conn.execute(
+        """INSERT INTO model_usage
+           (dedupe_key, routine_id, alias, route, recorded_at,
+            input_tokens, output_tokens, cost_usd, cooldown_until)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING""",
+        (usage.dedupe_key, usage.routine_id, usage.alias, usage.route, usage.recorded_at,
+         usage.input_tokens, usage.output_tokens, usage.cost_usd, usage.cooldown_until),
+    )
+
+
+def _record_usage(db_path: Path, usage: _Usage) -> None:
+    try:
+        with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn, conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _save_usage(conn, usage)
+    except sqlite3.Error as exc:
+        logger.warning("Falha na telemetria de uso (%s).", type(exc).__name__)
+
+
+@contextmanager
+def model_usage_scope(db_path: Path, routine_id: str) -> Iterator[None]:
+    """Associa chamadas a uma sessão sem alterar o seu estado de atividade."""
+    token = _usage_scope.set((db_path, routine_id))
+    try:
+        yield
+    finally:
+        _usage_scope.reset(token)
+
+
+@contextmanager
+def open_model_usage(db_path: Path) -> Iterator[sqlite3.Connection | None]:
+    """Abre somente para leitura o histórico observado, quando disponível."""
+    if not db_path.is_file():
+        yield None
+        return
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=SQLITE_TIMEOUT)) as conn:
+        conn.row_factory = sqlite3.Row
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_usage'"
+        ).fetchone()
+        yield conn if exists else None
+
+
+def _token_count(usage: object, name: str, alternate: str) -> int:
+    if isinstance(usage, Mapping):
+        value = usage.get(name, usage.get(alternate))
+    else:
+        value = getattr(usage, name, getattr(usage, alternate, None))
+    return value if type(value) is int and 0 < value <= (2**31 - 1) else 0
+
+
+def _proxy_cost(value: object) -> float:
+    if not isinstance(value, (str, int, float)):
+        return 0.0
+    try:
+        cost = float(value)
+    except (ValueError, OverflowError):
+        return 0.0
+    return cost if math.isfinite(cost) and cost > 0 else 0.0
+
+
+def _retry_until(error: object, now: datetime) -> str:
+    response = getattr(error, "response", None)
+    status = getattr(error, "status_code", getattr(error, "code", None))
+    if status is None:
+        status = getattr(response, "status_code", None)
+    if status not in {429, 503}:
+        return ""
+    headers = getattr(response, "headers", None) or getattr(error, "headers", None)
+    retry_after = headers.get("retry-after") if headers is not None else None
+    if not isinstance(retry_after, str):
+        return ""
+    retry_after = retry_after.strip()
+    if retry_after.isdecimal() and len(retry_after) <= 9:
+        until = now + timedelta(seconds=int(retry_after))
+    else:
+        try:
+            until = parsedate_to_datetime(retry_after).astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            return ""
+    return until.isoformat() if until > now else ""
+
+
 @dataclass
 class _ModelCall:
     model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
 
-    def observe(self, model: object, headers: Mapping[str, str] | None = None) -> None:
+    def observe(
+        self, model: object, headers: Mapping[str, str] | None = None, *, usage: object = None,
+    ) -> None:
+        self.input_tokens = _token_count(usage, "prompt_tokens", "input_tokens")
+        self.output_tokens = _token_count(usage, "completion_tokens", "output_tokens")
         requested = self.model
         if isinstance(model, str) and model:
             self.model = model
         if not headers:
             return
+        self.cost_usd = _proxy_cost(headers.get("x-litellm-response-cost"))
         group = headers.get("x-litellm-model-group", "")
         base = headers.get("x-litellm-model-api-base", "")
         if re.match(r"https?://(?:127\.0\.0\.1|localhost|\[::1\]):11434(?:/|$)", base, re.I):
@@ -169,18 +297,49 @@ class _ModelCall:
             self.model = group
 
 
-@contextmanager
-def track_model_call(requested_alias: str):
-    """Conta uma tentativa ao proxy e usa a rota retornada quando identificável."""
+def _finish_model_call(requested_alias: str, call: _ModelCall, error: object) -> None:
     cycle = _active_cycle.get()
+    scope = _usage_scope.get()
+    if cycle is None and scope is None:
+        return
+    now = datetime.now(timezone.utc)
+    routine_id = scope[1] if scope is not None else cycle.agent_name
+    usage = _Usage(
+        uuid4().hex, routine_id, requested_alias, call.model, now.isoformat(),
+        call.input_tokens, call.output_tokens, call.cost_usd, _retry_until(error, now),
+    )
+    if cycle is not None:
+        cycle_usage = usage if scope is None or scope[0] == cycle.db_path else None
+        cycle.record("working", model_alias=call.model, requested_alias=requested_alias,
+                     calls_delta=1, cycle_event="call", usage=cycle_usage)
+    if scope is not None and (cycle is None or scope[0] != cycle.db_path):
+        _record_usage(scope[0], usage)
+
+
+@contextmanager
+def track_model_call(requested_alias: str) -> Iterator[_ModelCall]:
+    """Conta uma tentativa ao proxy e usa a rota retornada quando identificável."""
     call = _ModelCall(requested_alias)
+    completed = False
     try:
         yield call
+        completed = True
     finally:
-        if cycle is not None:
-            model = call.model if isinstance(call.model, str) else requested_alias
-            cycle.record("working", model_alias=model, requested_alias=requested_alias,
-                         calls_delta=1, cycle_event="call")
+        _finish_model_call(requested_alias, call, None if completed else sys.exception())
+
+
+@asynccontextmanager
+async def track_async_model_call(requested_alias: str):
+    """Registra a chamada ADK sem bloquear o event loop com escrita SQLite."""
+    call = _ModelCall(requested_alias)
+    completed = False
+    try:
+        yield call
+        completed = True
+    finally:
+        if _active_cycle.get() is not None or _usage_scope.get() is not None:
+            await asyncio.to_thread(_finish_model_call, requested_alias, call,
+                                    None if completed else sys.exception())
 
 
 def get_office_activity(db_path: Path) -> list[dict[str, Any]]:

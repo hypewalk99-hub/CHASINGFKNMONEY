@@ -23,6 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from .db import TaskRun, get_task_run, initialize_db, retry_wal_open_read, save_task_run
 from .memory import SQLiteMemoryService
 from .telemetry import configure_phoenix
+from .telemetry_budget import model_usage_scope
 from .workflow import (
     APP_NAME,
     APPROVAL_MESSAGE,
@@ -214,14 +215,15 @@ async def _run_task(
         async with Runner(
             app=build_app(db_path), session_service=sessions, memory_service=memory
         ) as runner:
-            async for _ in runner.run_async(
-                user_id=user_id,
-                session_id=session_id,
-                invocation_id=invocation_id,
-                new_message=message,
-                run_config=RunConfig(streaming_mode=StreamingMode.NONE),
-            ):
-                pass
+            with model_usage_scope(db_path, session_id):
+                async for _ in runner.run_async(
+                    user_id=user_id,
+                    session_id=session_id,
+                    invocation_id=invocation_id,
+                    new_message=message,
+                    run_config=RunConfig(streaming_mode=StreamingMode.NONE),
+                ):
+                    pass
 
         session = await sessions.get_session(**session_key)
         progress = _read_workflow_progress(session) if session is not None else None

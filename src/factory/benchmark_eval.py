@@ -135,7 +135,7 @@ def default_llm_caller(model_alias: str, system_instruction: str, user_prompt: s
             with track_model_call(candidate_alias) as call:
                 with urllib.request.urlopen(req, timeout=65.0) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    call.observe(data.get("model"), getattr(resp, "headers", None))
+                    call.observe(data.get("model"), getattr(resp, "headers", None), usage=data.get("usage"))
             choices = data.get("choices") or []
             content = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
             if not content:

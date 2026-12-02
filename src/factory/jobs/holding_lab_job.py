@@ -86,7 +86,7 @@ def _default_structured_client(schema: type[BaseModel], prompt: str) -> BaseMode
             with track_model_call(candidate_alias) as call:
                 with urllib.request.urlopen(req, timeout=65.0) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    call.observe(data.get("model"), getattr(resp, "headers", None))
+                    call.observe(data.get("model"), getattr(resp, "headers", None), usage=data.get("usage"))
             choices = data.get("choices") or []
             raw_text = str(
                 ((choices[0].get("message") or {}).get("content") or "") if choices else ""

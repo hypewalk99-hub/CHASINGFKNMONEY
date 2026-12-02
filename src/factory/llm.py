@@ -26,13 +26,16 @@ def create_model(alias: str) -> "LiteLlm":
     os.environ.setdefault("LITELLM_OFFLINE_MODE", "true")
     from google.adk.models.lite_llm import LiteLlm, LiteLLMClient
 
-    from .telemetry_budget import track_model_call
+    from .telemetry_budget import track_async_model_call
 
     class ActivityClient(LiteLLMClient):
         async def acompletion(self, model, messages, tools, **kwargs):
-            with track_model_call(alias) as call:
+            async with track_async_model_call(alias) as call:
                 response = await super().acompletion(model, messages, tools, **kwargs)
-                call.observe(getattr(response, "model", None), getattr(response, "_response_headers", None))
+                call.observe(
+                    getattr(response, "model", None), getattr(response, "_response_headers", None),
+                    usage=getattr(response, "usage", None),
+                )
                 return response
 
     return LiteLlm(

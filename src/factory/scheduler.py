@@ -12,29 +12,57 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 
 import aiosqlite
+import httpx
 from filelock import FileLock, Timeout
+from pydantic import ValidationError
 
 from .backup import create_backup
+from .benchmark_eval import LlmCaller
 from .compaction import MemoryLintReport, lint_memory_db
 from .db import SQLITE_TIMEOUT, initialize_db
 from .estudioso import MemorySyncReport, sync_radar_notes_to_memory
 from .evolution import Analysis, EvolutionJob, EvolutionResult, Mutation, evolution_job_key, run_evolution
 from .runner import RUN_ERRORS
 from .secrets_scanner import mask_secrets, scan_text
+from .squad_workflow import run_relay_cycle
 from .supervisor import recover_pending
-from .telemetry_budget import track_agent_cycle
+from .telemetry_budget import CircuitOpenError, track_agent_cycle
+from .ticket_inbox import get_active_ticket, get_relay_control, update_relay_control
 
 logger = logging.getLogger(__name__)
 
 
 Publisher = Callable[[EvolutionJob, EvolutionResult], Awaitable[str]]
 HOLDING_LAB_JOB = "factory.jobs.holding_lab_job:build_job"
+DEFAULT_RELAY_COOLDOWN_SECONDS = 45.0
+_RELAY_BOUNDARY_ERRORS = RUN_ERRORS + (
+    sqlite3.Error,
+    subprocess.SubprocessError,
+    httpx.HTTPError,
+    urllib.error.URLError,
+    TimeoutError,
+    ValidationError,
+    CircuitOpenError,
+)
+
+
+def _configured_relay_cooldown() -> float:
+    raw = os.getenv("FACTORY_RELAY_COOLDOWN_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_RELAY_COOLDOWN_SECONDS
+    try:
+        value = float(raw)
+        return value if math.isfinite(value) and value >= 0 else DEFAULT_RELAY_COOLDOWN_SECONDS
+    except ValueError:
+        return DEFAULT_RELAY_COOLDOWN_SECONDS
 
 
 def _gh_executable() -> str:
@@ -279,6 +307,139 @@ async def run_cycle(
     return summary
 
 
+async def run_relay_once(
+    db_path: Path,
+    *,
+    office_root: Path,
+    sandbox_root: Path | None = None,
+    cooldown_seconds: float | None = None,
+    step_pause_seconds: float = 0.5,
+    force: bool = False,
+    allow_live_study: bool = True,
+    caller: LlmCaller | None = None,
+) -> dict[str, object]:
+    """Executa no máximo 1 ciclo de revezamento respeitando lock único e cooldown."""
+    db_path = Path(db_path).resolve()
+    office = Path(office_root).resolve()
+    sandbox = Path(sandbox_root).resolve() if sandbox_root else office / "sandbox"
+    cooldown = _configured_relay_cooldown() if cooldown_seconds is None else max(0.0, float(cooldown_seconds))
+    await initialize_db(db_path)
+    locks = db_path.parent / ".factory-locks"
+    locks.mkdir(exist_ok=True)
+    try:
+        with FileLock(locks / "relay.lock", timeout=0):
+            now = time.time()
+            control = get_relay_control(db_path)
+            if not force and control.next_allowed_at > now:
+                remaining = round(control.next_allowed_at - now, 2)
+                return {
+                    "status": "cooldown",
+                    "cooldown_remaining": remaining,
+                    "cycles_completed": control.cycles_completed,
+                }
+            active = get_active_ticket(db_path)
+            if active is not None and active.locked_at and (now - active.locked_at) < 900.0:
+                return {"status": "busy", "ticket_id": active.id}
+
+            update_relay_control(
+                db_path,
+                last_cycle_started_at=now,
+                last_status="running",
+                last_error="",
+                now=now,
+            )
+            try:
+                outcome = await run_relay_cycle(
+                    repo_path=office,
+                    db_path=db_path,
+                    sandbox_root=sandbox,
+                    step_pause_seconds=step_pause_seconds,
+                    allow_live_study=allow_live_study,
+                    caller=caller,
+                )
+            except _RELAY_BOUNDARY_ERRORS as error:
+                finished = time.time()
+                safe_err = mask_secrets(f"{type(error).__name__}: {error}")
+                logger.warning("Ciclo do revezamento falhou (%s).", mask_secrets(type(error).__name__))
+                backoff = max(cooldown, 60.0) if (
+                    "429" in safe_err or "503" in safe_err or isinstance(error, CircuitOpenError)
+                ) else cooldown
+                update_relay_control(
+                    db_path,
+                    last_cycle_finished_at=finished,
+                    next_allowed_at=finished + backoff,
+                    last_status="error",
+                    last_error=safe_err,
+                    now=finished,
+                )
+                return {"status": "error", "error": safe_err, "next_cooldown": backoff}
+
+            finished = time.time()
+            status = str(outcome.get("status") or "completed")
+            ticket_id = str(outcome.get("ticket_id") or "")
+            effective_pause = cooldown if status != "busy" else min(cooldown, 5.0)
+            update_relay_control(
+                db_path,
+                last_cycle_finished_at=finished,
+                next_allowed_at=finished + effective_pause,
+                last_status=status,
+                last_ticket_id=ticket_id,
+                last_error="",
+                increment_cycles=(status in {"awaiting_approval", "skipped", "rejected"}),
+                now=finished,
+            )
+            return outcome
+    except Timeout:
+        return {"status": "busy"}
+
+
+async def run_factory_loop(
+    db_path: Path,
+    *,
+    office_root: Path,
+    sandbox_root: Path | None = None,
+    poll_interval_seconds: float = 10.0,
+    relay_cooldown_seconds: float | None = None,
+    step_pause_seconds: float = 0.5,
+    backup_dir: Path | None = None,
+    stop_event: asyncio.Event | None = None,
+) -> None:
+    """Loop contínuo em background do serviço único da fábrica."""
+    db_path = Path(db_path).resolve()
+    office = Path(office_root).resolve()
+    sandbox = Path(sandbox_root).resolve() if sandbox_root else office / "sandbox"
+    effective_backup = backup_dir or (db_path.parent / ".factory-locks" / "backups")
+    while stop_event is None or not stop_event.is_set():
+        try:
+            await run_cycle(
+                db_path,
+                office_root=office,
+                sandbox_root=sandbox,
+                backup_dir=effective_backup,
+            )
+        except _RELAY_BOUNDARY_ERRORS as error:
+            logger.warning("Manutenção do scheduler falhou (%s).", mask_secrets(type(error).__name__))
+        try:
+            outcome = await run_relay_once(
+                db_path,
+                office_root=office,
+                sandbox_root=sandbox,
+                cooldown_seconds=relay_cooldown_seconds,
+                step_pause_seconds=step_pause_seconds,
+            )
+            if outcome.get("status") not in {"cooldown", "idle", "busy"}:
+                logger.info("Ciclo do Escritório Vivo: %s", outcome)
+        except _RELAY_BOUNDARY_ERRORS as error:
+            logger.warning("Loop do Escritório Vivo falhou (%s).", mask_secrets(type(error).__name__))
+        if stop_event is None:
+            await asyncio.sleep(poll_interval_seconds)
+        else:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_seconds)
+            except TimeoutError:
+                continue
+
+
 def _publish_github(job: EvolutionJob, result: EvolutionResult) -> str:
     _verify_proposal(job, result)
     repo = Path(job.repo_path).resolve()
@@ -353,12 +514,38 @@ async def _serve(args: argparse.Namespace) -> int:
                 backup_keep_last=args.backup_keep_last,
                 backup_include_env=args.backup_include_env,
             )
+            relay_outcome = None
+            if getattr(args, "relay", False):
+                relay_outcome = await run_relay_once(
+                    args.db,
+                    office_root=args.office,
+                    sandbox_root=args.sandbox,
+                    cooldown_seconds=args.relay_cooldown,
+                    force=args.once,
+                )
         if args.once:
-            print(json.dumps(summary))
-            return int(summary["failed"] > 0)
-        if any(summary.values()):
-            logger.info("Ciclo do agendador %s", summary)
+            output = {**summary, "relay": relay_outcome} if relay_outcome is not None else summary
+            print(json.dumps(output, ensure_ascii=False))
+            relay_failed = isinstance(relay_outcome, dict) and relay_outcome.get("status") == "error"
+            return int(summary["failed"] > 0 or relay_failed)
+        if any(summary.values()) or relay_outcome is not None:
+            logger.info("Ciclo do agendador %s relay=%s", summary, relay_outcome)
         await asyncio.sleep(args.interval)
+
+
+def _load_dotenv_if_present(root: Path) -> None:
+    env_file = Path(root) / ".env"
+    if not env_file.is_file():
+        return
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 
 def main() -> None:
@@ -378,6 +565,8 @@ def main() -> None:
         default=os.getenv("FACTORY_SCHEDULE_PUBLISH", "").lower() == "true",
         help="Publica propostas verificadas no GitHub.",
     )
+    parser.add_argument("--relay", action="store_true", help="Executa o revezamento contínuo do Escritório.")
+    parser.add_argument("--relay-cooldown", type=float, default=None, help="Pausa em segundos entre ciclos do revezamento.")
     parser.add_argument("--interval", type=float, default=300)
     parser.add_argument("--workers", type=int, choices=[1], default=1)
     parser.add_argument("--once", action="store_true")
@@ -388,6 +577,7 @@ def main() -> None:
         parser.error("--publish exige --job.")
     if args.backup_keep_last < 1:
         parser.error("--backup-keep-last deve ser pelo menos 1.")
+    _load_dotenv_if_present(args.office)
     logging.basicConfig(level=logging.INFO)
     try:
         result = asyncio.run(_serve(args))

@@ -7,6 +7,7 @@ import { AgentsPage } from './pages/AgentsPage'
 import { CostsPage } from './pages/CostsPage'
 import { HeartbeatsPage } from './pages/HeartbeatsPage'
 import { MemoryPage } from './pages/MemoryPage'
+import { OfficePage } from './pages/OfficePage'
 import { OverviewPage } from './pages/OverviewPage'
 import { SkillsPage } from './pages/SkillsPage'
 import { TasksPage } from './pages/TasksPage'
@@ -49,6 +50,7 @@ export function App() {
       <Layout operatorName={operatorName}>
         <Routes>
           <Route path="/" element={<OverviewPage />} />
+          <Route path="/office" element={<OfficePage />} />
           <Route path="/chat" element={<AgentChatPage />} />
           <Route path="/agents" element={<AgentsPage />} />
           <Route path="/tasks" element={<TasksPage />} />

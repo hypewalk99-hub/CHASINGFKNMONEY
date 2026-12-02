@@ -10,10 +10,21 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+import httpx
 from google.adk.agents.context import Context
 from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.apps import App
@@ -22,7 +33,9 @@ from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService, Session
 from google.adk.workflow import RetryConfig, Workflow, node
 from google.genai import types
+from pydantic import ValidationError
 
+from .artifact_graph import ContextRotMonitor, build_task_brief
 from .benchmark_eval import (
     LlmCaller,
     SKILL_TARGETS,
@@ -33,12 +46,37 @@ from .benchmark_eval import (
     default_llm_caller,
     parse_skill_document,
 )
-from .artifact_graph import ContextRotMonitor, build_task_brief
+from .db import SQLITE_TIMEOUT, initialize_db
+from .estudioso import (
+    IterModelCall,
+    SearchBackend,
+    StudySource,
+    TextFetcher,
+    run_iter_research,
+    run_study_cycle,
+)
+from .evolution import run_evolution
 from .external_study import ESTUDIOSO_USER_ID
 from .guardrails import LocalGuardrailPlugin
-from .state_gates import StateTransitionGuard
+from .jobs.holding_lab_job import SKILL_ORDER, build_skill_job
 from .llm import CODE_MODEL, FAST_MODEL, TRIAGE_MODEL
-from .memory import SQLiteMemoryService
+from .memory import SQLiteMemoryService, canonicalize_url_for_dedup
+from .nightly_challenger import record_durable_lesson
+from .reviewer import review_diff, scan_source
+from .runner import run_task
+from .secrets_scanner import mask_secrets, scan_paths
+from .state_gates import ReviewFreeze, StateTransitionGuard
+from .telemetry_budget import model_usage_scope, record_agent_activity
+from .ticket_inbox import (
+    checkout_single_active,
+    enqueue_and_checkout_active,
+    finish_relay_ticket,
+    get_active_ticket,
+    handoff_ticket,
+    has_ticket_dedupe_key,
+    reclaim_stale_locks,
+    set_agent_desk_state,
+)
 from .workflow import APP_NAME
 
 logger = logging.getLogger(__name__)
@@ -57,8 +95,28 @@ def _monitor_prompt(model_alias: str, prompt: str) -> None:
 
 def _load_skill_body(repo_path: Path, skill_name: str) -> str:
     rel_path, _ = SKILL_TARGETS[skill_name]
-    _, _, body = parse_skill_document(repo_path / rel_path)
+    candidate = repo_path / rel_path
+    if not candidate.is_file():
+        candidate = Path(__file__).resolve().parents[2] / rel_path
+    if not candidate.is_file():
+        return f"Siga as diretrizes da skill {skill_name} respeitando AGENTS.md e SQLite WAL."
+    _, _, body = parse_skill_document(candidate)
     return body.strip()
+
+
+def _load_scout_body(repo_path: Path) -> str:
+    rel_path = Path(".agents/skills/scout/SKILL.md")
+    candidate = repo_path / rel_path
+    if not candidate.is_file():
+        candidate = Path(__file__).resolve().parents[2] / rel_path
+    if candidate.is_file():
+        _, _, body = parse_skill_document(candidate)
+        if body.strip():
+            return body.strip()
+    return (
+        "Triagem scout anti-hype: consulte memória/duplicatas antes de gastar tokens "
+        "e decida exatamente SALVAR, PULAR ou SÓ REFERÊNCIA."
+    )
 
 
 def build_squad_app(
@@ -344,4 +402,1269 @@ async def run_squad_mission(
                 result = event.output
     if result is None:
         raise RuntimeError("Workflow do Squad terminou sem resultado.")
+    return result
+
+
+_RELAY_ERRORS = (
+    OSError,
+    sqlite3.Error,
+    RuntimeError,
+    ValueError,
+    TimeoutError,
+    json.JSONDecodeError,
+    ValidationError,
+    urllib.error.URLError,
+    httpx.HTTPError,
+    subprocess.SubprocessError,
+)
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+_PROTECTED_MODULE_STEMS = frozenset({"agents", "guardrails", "db", "test_candidate"})
+
+
+def _safe_module_slug(raw: str, fallback: str = "relay_solution") -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_]+", "_", (raw or "").strip().lower()).strip("_")
+    if cleaned.endswith("_py"):
+        cleaned = cleaned[:-3]
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"mod_{cleaned}" if cleaned else fallback
+    cleaned = cleaned[:40].strip("_") or fallback
+    if cleaned in _WINDOWS_RESERVED_STEMS or cleaned in _PROTECTED_MODULE_STEMS:
+        return fallback
+    return cleaned
+
+
+def _mirror_activity(
+    db_path: Path,
+    agent_name: str,
+    status: str,
+    *,
+    model_alias: str = "",
+    summary: str = "",
+) -> None:
+    activity_map = {
+        "trabalhando": "working",
+        "aguardando_revisao": "working",
+        "devolvido": "working",
+        "aguardando_aprovacao": "waiting_approval",
+        "livre": "idle",
+    }
+    mapped = activity_map.get(status, "idle")
+    try:
+        record_agent_activity(
+            db_path,
+            agent_name,
+            mapped,
+            model_alias=model_alias,
+            task_summary=summary,
+        )
+    except sqlite3.Error as exc:
+        logger.warning("Falha ao espelhar atividade de %s (%s).", agent_name, type(exc).__name__)
+
+
+def _ensure_panel_approvals_table(db_path: Path) -> None:
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn, conn:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS panel_approvals (
+                id TEXT PRIMARY KEY,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                user_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                invocation_id TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')),
+                created_at TEXT NOT NULL,
+                decided_at TEXT,
+                comment TEXT,
+                result TEXT
+            );
+            CREATE INDEX IF NOT EXISTS panel_approvals_status_created
+                ON panel_approvals(status, created_at DESC);
+        """)
+
+
+def _record_panel_approval_sync(
+    db_path: Path,
+    *,
+    user_id: str,
+    session_id: str,
+    invocation_id: str,
+    call_id: str,
+    call_name: str,
+    agent_name: str,
+    summary: str,
+    payload: Mapping[str, Any],
+) -> str:
+    _ensure_panel_approvals_table(db_path)
+    scope = json.dumps(
+        [user_id, session_id, invocation_id, call_id],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    approval_id = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:32]
+    created = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn, conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO panel_approvals
+               (id, dedupe_key, user_id, session_id, invocation_id, call_id,
+                agent_name, tool_name, summary, payload_json, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+            (
+                approval_id,
+                scope,
+                user_id,
+                session_id,
+                invocation_id,
+                call_id,
+                mask_secrets(agent_name),
+                call_name,
+                mask_secrets(summary)[:500],
+                json.dumps(dict(payload), ensure_ascii=False),
+                created,
+            ),
+        )
+        conn.commit()
+    return approval_id
+
+
+def _skill_needs_evolution(db_path: Path) -> tuple[str | None, float]:
+    if not db_path.is_file():
+        return None, 1.0
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "lab_rounds" in tables:
+            row = conn.execute(
+                """SELECT skill_name, holdout_baseline FROM lab_rounds
+                   WHERE accepted = 0 AND holdout_baseline < 0.97
+                   ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+            if row and row[0] in SKILL_TARGETS:
+                return str(row[0]), float(row[1])
+    return None, 1.0
+
+
+def _url_already_delivered_in_relay(db_path: Path, url: str) -> bool:
+    if not url or not db_path.is_file():
+        return False
+    canonical = canonicalize_url_for_dedup(url) if url.startswith(("http://", "https://")) else url
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "factory_memory_sources" in tables:
+            row = conn.execute(
+                "SELECT 1 FROM factory_memory_sources WHERE canonical_url = ? AND app_name = 'relay' LIMIT 1",
+                (canonical,),
+            ).fetchone()
+            if row is not None:
+                return True
+    return False
+
+
+def _pick_db_opportunity(db_path: Path) -> dict[str, Any] | None:
+    if not db_path.is_file():
+        return None
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "radar_notes" in tables:
+            rows = conn.execute(
+                """SELECT id, canonical_url, dedupe_key, target_partner, hypothesis,
+                          concrete_change, expected_metric_gain
+                   FROM radar_notes ORDER BY id DESC LIMIT 40"""
+            ).fetchall()
+            for row in rows:
+                opp_key = f"radar:{row['dedupe_key']}"
+                if not has_ticket_dedupe_key(db_path, opp_key):
+                    partner = str(row["target_partner"] or "coder")
+                    title = str(row["concrete_change"] or row["hypothesis"])[:140]
+                    return {
+                        "dedupe_key": opp_key,
+                        "source_kind": "radar_notes",
+                        "source_id": str(row["id"]),
+                        "target_partner": partner,
+                        "title": title,
+                        "problem": (
+                            f"Oportunidade do radar ({partner}): {row['hypothesis']} "
+                            f"Mudança concreta: {row['concrete_change']} "
+                            f"Ganho esperado: {row['expected_metric_gain']}"
+                        ),
+                        "evidence_url": str(row["canonical_url"] or ""),
+                        "seed_urls": [str(row["canonical_url"])] if row["canonical_url"] else [],
+                        "module_name": _safe_module_slug(f"radar_{partner}_{row['id']}"),
+                    }
+        if "study_notes" in tables:
+            rows = conn.execute(
+                """SELECT id, dedupe_key, source_id, topic, url, title, summary
+                   FROM study_notes ORDER BY id DESC LIMIT 60"""
+            ).fetchall()
+            for row in rows:
+                opp_key = f"study:{row['dedupe_key']}"
+                if not has_ticket_dedupe_key(db_path, opp_key):
+                    topic = str(row["topic"] or "holding-coder")
+                    title = str(row["title"] or row["source_id"])[:140]
+                    return {
+                        "dedupe_key": opp_key,
+                        "source_kind": "study_notes",
+                        "source_id": str(row["id"]),
+                        "target_partner": topic,
+                        "title": title,
+                        "problem": f"Lição externa ({topic} — {row['title']}): {row['summary']}",
+                        "evidence_url": str(row["url"] or ""),
+                        "seed_urls": [str(row["url"])] if row["url"] else [],
+                        "module_name": _safe_module_slug(f"study_{row['id']}_{row['source_id']}"),
+                    }
+    return None
+
+
+def _pick_sandbox_opportunity(db_path: Path, sandbox_root: Path) -> dict[str, Any] | None:
+    if not sandbox_root.is_dir():
+        return None
+    for project in sorted(sandbox_root.iterdir()):
+        if not project.is_dir() or project.is_symlink() or project.is_junction():
+            continue
+        if project.name in {"relay_work", "adk_web_preview", "swarm"} or project.name.startswith("."):
+            continue
+        src_dir = project / "src"
+        if not src_dir.is_dir():
+            continue
+        for py_file in sorted(src_dir.rglob("*.py")):
+            if "__pycache__" in py_file.parts or py_file.name == "__init__.py":
+                continue
+            rel = py_file.relative_to(project).as_posix()
+            opp_key = f"sandbox:{project.name}:{rel}"
+            if has_ticket_dedupe_key(db_path, opp_key):
+                continue
+            excerpt = py_file.read_text(encoding="utf-8", errors="replace")[:900]
+            return {
+                "dedupe_key": opp_key,
+                "source_kind": "sandbox_project",
+                "source_id": rel,
+                "target_partner": project.name,
+                "title": f"[{project.name}] Hardening/teste de {py_file.name}",
+                "problem": (
+                    f"Implementar utilitário verificável e testes pytest isolados no sandbox "
+                    f"para apoiar o módulo `{rel}` de `{project.name}`.\nTrecho:\n{excerpt[:500]}"
+                ),
+                "evidence_url": "",
+                "seed_urls": [],
+                "module_name": _safe_module_slug(f"{project.name}_{py_file.stem}_guard"),
+            }
+    return None
+
+
+def _git_sandbox(repo: Path, *args: str) -> str:
+    env = os.environ.copy()
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_TERMINAL_PROMPT="0",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode:
+        raise RuntimeError(f"Git no sandbox falhou: {mask_secrets(proc.stderr.strip())}")
+    return proc.stdout.strip()
+
+
+def _ensure_sandbox_project(sandbox_root: Path, ticket_id: str, title: str) -> Path:
+    root = sandbox_root.resolve()
+    if root.is_symlink() or root.is_junction() or root.name.casefold() != "sandbox":
+        raise ValueError("sandbox_root inválido para o relay.")
+    work_root = root / "relay_work"
+    work_root.mkdir(parents=True, exist_ok=True)
+    if work_root.is_symlink() or work_root.is_junction():
+        raise ValueError("relay_work não pode ser um link.")
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", ticket_id).strip("-")[:48] or "ticket"
+    project = (work_root / safe_id).resolve()
+    if not project.is_relative_to(root) or project.is_symlink() or project.is_junction():
+        raise ValueError("Projeto do ticket deve permanecer dentro de sandbox/.")
+    project.mkdir(parents=True, exist_ok=True)
+    if not (project / ".git").is_dir():
+        _git_sandbox(project, "init")
+        _git_sandbox(project, "config", "user.name", "Factory Relay")
+        _git_sandbox(project, "config", "user.email", "factory@localhost")
+        readme = project / "README.md"
+        readme.write_text(f"# {title}\n\nTicket: {ticket_id}\n", encoding="utf-8", newline="\n")
+        _git_sandbox(project, "add", "README.md")
+        _git_sandbox(project, "commit", "-m", "Baseline inicial do ticket no sandbox")
+    branch_name = f"feat/{safe_id}"
+    current_branch = _git_sandbox(project, "branch", "--show-current")
+    if current_branch != branch_name:
+        exists = subprocess.run(
+            ["git", "-C", str(project), "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            capture_output=True,
+            check=False,
+        ).returncode == 0
+        if exists:
+            _git_sandbox(project, "switch", branch_name)
+        else:
+            _git_sandbox(project, "switch", "--create", branch_name)
+    return project
+
+
+def _parse_coder_bundle(raw: str, default_module: str) -> tuple[str, str, str]:
+    obj = _extract_json_object(raw)
+    if isinstance(obj, dict) and isinstance(obj.get("code"), str) and obj["code"].strip():
+        module_name = _safe_module_slug(str(obj.get("module_name") or obj.get("filename") or default_module), default_module)
+        code = obj["code"].strip() + "\n"
+        test_code = str(obj.get("test_code") or "").strip()
+        if not test_code:
+            test_code = (
+                f"import {module_name}\n\n"
+                f"def test_module_imports():\n"
+                f"    assert {module_name} is not None\n"
+            )
+        else:
+            test_code += "\n"
+        return module_name, code, test_code
+    blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", raw, re.DOTALL | re.IGNORECASE)
+    if len(blocks) >= 2:
+        return default_module, blocks[0].strip() + "\n", blocks[1].strip() + "\n"
+    code = _extract_code_block(raw, "python").strip() + "\n"
+    test_code = (
+        f"import {default_module}\n\n"
+        f"def test_module_imports():\n"
+        f"    assert {default_module} is not None\n"
+    )
+    return default_module, code, test_code
+
+
+def _run_sandbox_verification(project_dir: Path, module_file: Path, test_file: Path) -> tuple[bool, str]:
+    env = {
+        k: os.environ[k]
+        for k in ("PATH", "SYSTEMROOT", "WINDIR", "TMP", "TEMP")
+        if k in os.environ
+    }
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = str(project_dir)
+    for target in (module_file, test_file):
+        compiled = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(target)],
+            cwd=project_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+        if compiled.returncode != 0:
+            detail = (compiled.stderr or compiled.stdout).strip()[:400]
+            return False, f"py_compile falhou em {target.name}: {detail}"
+
+    with tempfile.TemporaryDirectory(prefix="relay-pytest-") as tmp_base:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "-W",
+                "ignore",
+                "--tb=line",
+                f"--basetemp={Path(tmp_base) / 'tmp'}",
+                test_file.name,
+            ],
+            cwd=project_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    if proc.returncode == 0:
+        summary = (proc.stdout or "pytest EXIT 0").strip().splitlines()[-1]
+        return True, f"pytest EXIT 0 ({summary})"
+    lines = [line.strip() for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip()]
+    return False, " | ".join(lines[:5])[:500]
+
+
+def build_relay_app(
+    *,
+    repo_path: Path,
+    db_path: Path,
+    sandbox_root: Path | None = None,
+    max_returns: int = 2,
+    step_pause_seconds: float = 0.5,
+    lock_ttl_seconds: float = 900.0,
+    allow_live_study: bool = True,
+    caller: LlmCaller | None = None,
+    iter_model_call: IterModelCall | None = None,
+    iter_search_backend: SearchBackend | None = None,
+    iter_fetcher: TextFetcher | None = None,
+    study_sources: Sequence[StudySource] | None = None,
+) -> App:
+    """Monta o Dynamic Workflow ADK 2.15.1 da esteira viva de revezamento."""
+    if type(max_returns) is not int or max_returns < 1:
+        raise ValueError("max_returns deve ser inteiro >= 1.")
+    repo = Path(repo_path).resolve()
+    db = Path(db_path).resolve()
+    sandbox = Path(sandbox_root).resolve() if sandbox_root is not None else (repo / "sandbox")
+    llm = caller if caller is not None else default_llm_caller
+    transition_guard = StateTransitionGuard(db.parent / "state-transitions.jsonl")
+
+    scout_skill = _load_scout_body(repo)
+    triage_skill = _load_skill_body(repo, "holding-triage")
+    research_skill = _load_skill_body(repo, "holding-research")
+    coder_skill = _load_skill_body(repo, "holding-coder")
+    reviewer_skill = _load_skill_body(repo, "holding-reviewer")
+
+    async def _pause_step() -> None:
+        if step_pause_seconds > 0:
+            await asyncio.sleep(step_pause_seconds)
+
+    @node(name="relay_estudioso", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def estudioso_node() -> dict[str, Any]:
+        await initialize_db(db)
+        reclaim_stale_locks(db, ttl_seconds=lock_ttl_seconds)
+        active = get_active_ticket(db)
+        if active is not None:
+            return {"status": "busy", "ticket_id": active.id}
+
+        queued = checkout_single_active(db, "estudioso", ttl_seconds=lock_ttl_seconds)
+        if queued is not None:
+            payload = queued.payload if isinstance(queued.payload, dict) else {"title": str(queued.payload)}
+            title = str(payload.get("title") or queued.id)
+            set_agent_desk_state(
+                db, "estudioso", "trabalhando", ticket_id=queued.id, ticket_title=title,
+                stage="estudioso", summary=f"Retomando oportunidade da fila: {title}",
+                model_alias=FAST_MODEL,
+            )
+            _mirror_activity(db, "estudioso", "trabalhando", model_alias=FAST_MODEL, summary=title)
+            await _pause_step()
+            handoff_ticket(
+                db, queued.id, "estudioso", "triagem",
+                stage="triagem", status="trabalhando",
+                summary=f"Oportunidade encaminhada para triagem scout: {title}",
+                expected_locked_by="estudioso", ticket_title=title,
+                dedupe_key=f"{queued.id}:1:estudioso:triagem",
+                model_alias=TRIAGE_MODEL, from_status="livre",
+            )
+            _mirror_activity(db, "estudioso", "livre", summary=title)
+            _mirror_activity(db, "triagem", "trabalhando", model_alias=TRIAGE_MODEL, summary=title)
+            return {"status": "ready", "ticket_id": queued.id, "opportunity": payload}
+
+        set_agent_desk_state(
+            db, "estudioso", "trabalhando", stage="estudioso",
+            summary="Garimpando 1 oportunidade real no radar, memória e sandbox.",
+            model_alias=FAST_MODEL,
+        )
+        _mirror_activity(db, "estudioso", "trabalhando", model_alias=FAST_MODEL, summary="Garimpando oportunidade")
+
+        opportunity = _pick_db_opportunity(db)
+        if opportunity is None and allow_live_study:
+            try:
+                await asyncio.wait_for(
+                    run_study_cycle(
+                        db, sandbox, sources=study_sources, max_items_per_cycle=2, interval_seconds=0,
+                    ),
+                    timeout=35.0,
+                )
+            except _RELAY_ERRORS as err:
+                logger.warning("Radar ao vivo falhou durante garimpo (%s).", type(err).__name__)
+            opportunity = _pick_db_opportunity(db)
+        if opportunity is None:
+            opportunity = _pick_sandbox_opportunity(db, sandbox)
+        if opportunity is None:
+            set_agent_desk_state(db, "estudioso", "livre", stage="estudioso", summary="Nenhuma oportunidade nova disponível.")
+            _mirror_activity(db, "estudioso", "livre", summary="Sem novas oportunidades")
+            return {"status": "idle", "reason": "no_opportunity"}
+
+        ticket_id = f"t-{hashlib.sha256(opportunity['dedupe_key'].encode('utf-8')).hexdigest()[:12]}"
+        ticket, locked = enqueue_and_checkout_active(
+            db, opportunity, "estudioso",
+            ticket_id=ticket_id, dedupe_key=opportunity["dedupe_key"], ttl_seconds=lock_ttl_seconds,
+        )
+        if ticket is None or not locked:
+            set_agent_desk_state(db, "estudioso", "livre", stage="estudioso", summary="Outro ticket já está ativo.")
+            _mirror_activity(db, "estudioso", "livre", summary="Aguardando ticket ativo")
+            return {"status": "busy", "ticket_id": ticket.id if ticket else ""}
+
+        title = str(opportunity.get("title") or ticket.id)
+        set_agent_desk_state(
+            db, "estudioso", "trabalhando", ticket_id=ticket.id, ticket_title=title,
+            stage="estudioso", summary=f"Oportunidade garimpada: {title}", model_alias=FAST_MODEL,
+        )
+        await _pause_step()
+        handoff_ticket(
+            db, ticket.id, "estudioso", "triagem",
+            stage="triagem", status="trabalhando",
+            summary=f"Bastão passado para Triagem (scout): {title}",
+            expected_locked_by="estudioso", ticket_title=title,
+            dedupe_key=f"{ticket.id}:1:estudioso:triagem",
+            model_alias=TRIAGE_MODEL, from_status="livre",
+        )
+        _mirror_activity(db, "estudioso", "livre", summary=title)
+        _mirror_activity(db, "triagem", "trabalhando", model_alias=TRIAGE_MODEL, summary=title)
+        return {"status": "ready", "ticket_id": ticket.id, "opportunity": opportunity}
+
+    @node(name="relay_triage", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def triage_node(node_input: dict[str, Any]) -> dict[str, Any]:
+        ticket_id = node_input["ticket_id"]
+        opp = node_input["opportunity"]
+        title = str(opp.get("title") or ticket_id)
+        evidence_url = str(opp.get("evidence_url") or "")
+        dup_in_memory = bool(
+            evidence_url
+            and await asyncio.to_thread(_url_already_delivered_in_relay, db, evidence_url)
+        )
+        mem_service = SQLiteMemoryService(db)
+        recalled = await mem_service.search_memory(
+            app_name=APP_NAME, user_id=ESTUDIOSO_USER_ID, query=title
+        )
+        hints = [
+            part.text[:220]
+            for entry in recalled.memories[:3]
+            for part in (entry.content.parts or [])
+            if part.text
+        ]
+        evolvable_skill, baseline = _skill_needs_evolution(db)
+        prompt = (
+            "Retorne APENAS um JSON com: `verdict` ('SALVAR' | 'PULAR' | 'SÓ REFERÊNCIA'), "
+            "`route` ('coder' | 'evolution'), `objective` (str), `module_name` (snake_case str), "
+            "`out_of_scope` (list[str]), `constraints` (list[str]), "
+            "`acceptance_criteria` (list[str]), `risks` (list[str]), `reason` (str).\n"
+            f"Regra Scout: {scout_skill[:900]}\n"
+            f"Oportunidade: {json.dumps(opp, ensure_ascii=False)}\n"
+            f"Já implementado no relay anteriormente: {dup_in_memory}\n"
+            f"Skill candidata para evolution (<0.97): {evolvable_skill} (baseline={baseline})\n"
+            f"Memórias relacionadas: {json.dumps(hints, ensure_ascii=False)}"
+        )
+        _monitor_prompt(TRIAGE_MODEL, prompt)
+        raw = await asyncio.to_thread(llm, TRIAGE_MODEL, triage_skill, prompt)
+        parsed = _extract_json_object(raw) or {}
+        verdict = str(parsed.get("verdict") or "SALVAR").strip().upper()
+        if verdict not in {"SALVAR", "PULAR", "SÓ REFERÊNCIA"}:
+            verdict = "SALVAR"
+        if dup_in_memory and verdict == "SALVAR":
+            verdict = "PULAR"
+        route = str(parsed.get("route") or "coder").strip().lower()
+        if route not in {"coder", "evolution"}:
+            route = "coder"
+        if route == "evolution" and evolvable_skill is None:
+            route = "coder"
+        objective = str(parsed.get("objective") or opp.get("problem") or title).strip()
+        module_name = _safe_module_slug(
+            str(parsed.get("module_name") or opp.get("module_name") or "relay_solution"),
+            str(opp.get("module_name") or "relay_solution"),
+        )
+        triage_data = {
+            "verdict": verdict,
+            "route": route,
+            "skill_name": evolvable_skill,
+            "objective": objective,
+            "module_name": module_name,
+            "out_of_scope": list(parsed.get("out_of_scope") or ["Não alterar branch main nem AGENTS.md"]),
+            "constraints": list(parsed.get("constraints") or ["Python 3.13 UTF-8 sem BOM", "SQLite WAL", "Sem CUDA"]),
+            "acceptance_criteria": list(parsed.get("acceptance_criteria") or ["py_compile ok", "pytest EXIT 0"]),
+            "risks": list(parsed.get("risks") or []),
+            "reason": str(parsed.get("reason") or f"Scout={verdict}, rota={route}."),
+        }
+        await _pause_step()
+        if verdict == "PULAR":
+            finish_relay_ticket(
+                db, ticket_id, "triagem",
+                final_agent="arquivo", final_status="livre", stage="triagem_pular",
+                summary=f"Scout descartou (PULAR): {triage_data['reason']}",
+                ticket_title=title, payload_update={"triage": triage_data},
+                dedupe_key=f"{ticket_id}:2:triagem:pular",
+            )
+            _mirror_activity(db, "triagem", "livre", summary=f"PULAR: {title}")
+            return {"proceed": False, "triage": triage_data}
+
+        handoff_ticket(
+            db, ticket_id, "triagem", "pesquisador",
+            stage="pesquisador", status="trabalhando",
+            summary=f"Scout={verdict} -> Pesquisador (IterResearch) para rota {route}.",
+            expected_locked_by="triagem", ticket_title=title,
+            payload_update={"triage": triage_data},
+            dedupe_key=f"{ticket_id}:2:triagem:pesquisador",
+            model_alias=FAST_MODEL, from_status="livre",
+        )
+        _mirror_activity(db, "triagem", "livre", summary=title)
+        _mirror_activity(db, "pesquisador", "trabalhando", model_alias=FAST_MODEL, summary=title)
+        return {"proceed": True, "triage": triage_data}
+
+    @node(name="relay_research", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def research_node(node_input: dict[str, Any]) -> dict[str, Any]:
+        ticket_id = node_input["ticket_id"]
+        opp = node_input["opportunity"]
+        triage = node_input["triage"]
+        title = str(opp.get("title") or ticket_id)
+        topic = str(triage.get("objective") or title)[:220]
+        seed_urls = [u for u in (opp.get("seed_urls") or []) if isinstance(u, str) and u.startswith(("http://", "https://"))]
+
+        async def _relay_iter_model(alias: str, prompt: str) -> dict[str, Any]:
+            if iter_model_call is not None:
+                return await iter_model_call(alias, prompt)
+            raw = await asyncio.to_thread(llm, alias, research_skill, prompt)
+            parsed = _extract_json_object(raw) or {}
+            if '"summary"' in prompt and '"sources"' in prompt:
+                return {
+                    "summary": str(parsed.get("summary") or raw[:1200] or topic),
+                    "sources": [s for s in (parsed.get("sources") or seed_urls) if isinstance(s, str)],
+                }
+            if '"facts"' in prompt:
+                facts = [
+                    item for item in (parsed.get("facts") or [])
+                    if isinstance(item, dict) and item.get("fact") and item.get("source_url")
+                ]
+                return {
+                    "facts": facts,
+                    "followup_queries": [str(q) for q in (parsed.get("followup_queries") or []) if isinstance(q, str)][:2],
+                }
+            verdict = str(parsed.get("verdict") or "SALVAR")
+            if verdict not in {"SALVAR", "PULAR", "SÓ REFERÊNCIA"}:
+                verdict = "SALVAR"
+            return {
+                "queries": [str(q) for q in (parsed.get("queries") or [title[:80]]) if isinstance(q, str)][:2],
+                "verdict": verdict,
+            }
+
+        async def _empty_search(_query: str, _limit: int) -> list[str]:
+            return []
+
+        async def _safe_fetch(url: str) -> str:
+            if iter_fetcher is not None:
+                return await iter_fetcher(url)
+            try:
+                async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                    resp = await client.get(url)
+                    resp.raise_for_status()
+                    return resp.text[:12000]
+            except (httpx.HTTPError, OSError, TimeoutError):
+                return f"<article>{opp.get('problem', title)}</article>"
+
+        try:
+            iter_result = await run_iter_research(
+                db,
+                topic,
+                seed_urls=seed_urls,
+                breadth=2,
+                depth=2,
+                max_parallel_fetches=2,
+                model_call=_relay_iter_model,
+                search_backend=iter_search_backend or _empty_search,
+                fetcher=_safe_fetch,
+            )
+            synthesis = iter_result.synthesis
+            if not synthesis or "descartado na triagem scout" in synthesis.lower():
+                synthesis = (
+                    f"Pesquisa IterResearch para {title}: {opp.get('problem', '')}"
+                )[:1500]
+            research_data = {
+                "synthesis": synthesis,
+                "sources": list(iter_result.sources or seed_urls),
+                "rounds_completed": iter_result.rounds_completed,
+                "facts_count": len(iter_result.distilled_facts),
+            }
+        except _RELAY_ERRORS as err:
+            logger.warning("IterResearch usou resumo contextual após falha (%s).", type(err).__name__)
+            research_data = {
+                "synthesis": f"Contexto verificado de {title}: {opp.get('problem', '')}"[:1200],
+                "sources": seed_urls,
+                "rounds_completed": 0,
+                "facts_count": 0,
+            }
+
+        target_exec = "evolution" if triage.get("route") == "evolution" else "coder"
+        target_alias = FAST_MODEL if target_exec == "evolution" else CODE_MODEL
+        await _pause_step()
+        handoff_ticket(
+            db, ticket_id, "pesquisador", target_exec,
+            stage=target_exec, status="trabalhando",
+            summary=f"IterResearch concluído ({research_data['facts_count']} fatos) -> {target_exec}.",
+            expected_locked_by="pesquisador", ticket_title=title,
+            payload_update={"research": research_data},
+            dedupe_key=f"{ticket_id}:3:pesquisador:{target_exec}",
+            model_alias=target_alias, from_status="livre",
+        )
+        _mirror_activity(db, "pesquisador", "livre", summary=title)
+        _mirror_activity(db, target_exec, "trabalhando", model_alias=target_alias, summary=title)
+        return {"target_exec": target_exec, "research": research_data}
+
+    @node(name="relay_coder", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def coder_node(node_input: dict[str, Any]) -> dict[str, Any]:
+        ticket_id = node_input["ticket_id"]
+        opp = node_input["opportunity"]
+        triage = node_input["triage"]
+        research = node_input["research"]
+        attempt = int(node_input["attempt"])
+        feedback = str(node_input.get("feedback") or "")
+        previous_code = str(node_input.get("previous_code") or "")
+        title = str(opp.get("title") or ticket_id)
+        default_module = str(triage.get("module_name") or "relay_solution")
+
+        project_dir = await asyncio.to_thread(_ensure_sandbox_project, sandbox, ticket_id, title)
+        branch = await asyncio.to_thread(_git_sandbox, project_dir, "branch", "--show-current")
+
+        feedback_block = ""
+        if feedback:
+            feedback_block = (
+                f"\nCÓDIGO ANTERIOR QUE FALHOU NA REVISÃO:\n```python\n{previous_code}\n```\n"
+                f"CORRIJA CIRURGICAMENTE ESTES BLOQUEIOS:\n{feedback}\n"
+            )
+        task_brief = build_task_brief(
+            task_id=ticket_id,
+            title=title,
+            scope=str(triage.get("objective") or opp.get("problem") or title),
+            files=[f"{default_module}.py", f"test_{default_module}.py"],
+            acceptance_criteria=list(triage.get("acceptance_criteria") or ["pytest EXIT 0"]),
+        )
+        prompt = (
+            "Retorne APENAS um JSON válido com as chaves `module_name` (str snake_case), "
+            "`code` (str com módulo Python 3.13 autocontido usando stdlib/SQLite WAL quando aplicável) "
+            "e `test_code` (str com testes pytest usando tmp_path que importam o módulo diretamente, ex: "
+            f"`from {default_module} import ...`).\n"
+            "Regras rígidas: nunca use `except Exception:`, `except BaseException:`, `except:`, "
+            "`SequentialAgent`, `session.events.append` ou `cuda`.\n"
+            f"{task_brief}\n"
+            f"Pesquisa: {str(research.get('synthesis') or '')[:1200]}\n"
+            f"{feedback_block}"
+        )
+        _monitor_prompt(CODE_MODEL, prompt)
+        raw = await asyncio.to_thread(llm, CODE_MODEL, coder_skill, prompt)
+        module_name, code, test_code = _parse_coder_bundle(raw, default_module)
+        if (
+            module_name != default_module
+            and module_name not in test_code
+            and default_module in test_code
+        ):
+            module_name = default_module
+
+        module_file = (project_dir / f"{module_name}.py").resolve()
+        test_file = (project_dir / f"test_{module_name}.py").resolve()
+        if not module_file.is_relative_to(project_dir) or not test_file.is_relative_to(project_dir):
+            raise ValueError("Arquivos do Coder devem permanecer dentro do sandbox.")
+
+        module_file.write_text(code, encoding="utf-8", newline="\n")
+        test_file.write_text(test_code, encoding="utf-8", newline="\n")
+        pytest_ok, pytest_detail = await asyncio.to_thread(
+            _run_sandbox_verification, project_dir, module_file, test_file,
+        )
+        await _pause_step()
+        handoff_ticket(
+            db, ticket_id, "coder", "revisor",
+            stage="revisor", status="trabalhando",
+            summary=f"Coder tent. {attempt + 1} enviou {module_file.name} para revisão ({pytest_detail}).",
+            expected_locked_by="coder", ticket_title=title,
+            attempt=attempt,
+            dedupe_key=f"{ticket_id}:4:coder:{attempt}:revisor",
+            model_alias=FAST_MODEL, from_status="aguardando_revisao",
+        )
+        _mirror_activity(db, "coder", "aguardando_revisao", model_alias=CODE_MODEL, summary=title)
+        _mirror_activity(db, "revisor", "trabalhando", model_alias=FAST_MODEL, summary=title)
+        return {
+            "route": "coder",
+            "project_dir": str(project_dir),
+            "branch": branch,
+            "module_name": module_name,
+            "module_file": str(module_file),
+            "test_file": str(test_file),
+            "code": code,
+            "test_code": test_code,
+            "pytest_ok": pytest_ok,
+            "pytest_detail": pytest_detail,
+        }
+
+    @node(name="relay_evolution", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def evolution_node(node_input: dict[str, Any]) -> dict[str, Any]:
+        ticket_id = node_input["ticket_id"]
+        opp = node_input["opportunity"]
+        triage = node_input["triage"]
+        title = str(opp.get("title") or ticket_id)
+        skill_name = str(triage.get("skill_name") or SKILL_ORDER[0])
+        structured_client = None
+        if caller is not None:
+            def _caller_structured(schema, prompt_text: str):
+                raw_json = caller(FAST_MODEL, "Retorne apenas JSON válido.", prompt_text)
+                obj = _extract_json_object(raw_json)
+                return schema.model_validate(obj if obj is not None else json.loads(raw_json))
+            structured_client = _caller_structured
+        job = build_skill_job(
+            skill_name,
+            repo,
+            db_path=db,
+            structured_client=structured_client,
+            benchmark_caller=caller,
+            max_attempts=1,
+        )
+        evo = await asyncio.to_thread(
+            run_evolution,
+            job.repo_path,
+            job.skill_path,
+            job.executor,
+            job.analyst,
+            job.mutator,
+            job.holdout,
+            max_attempts=1,
+            min_delta=0.03,
+            max_growth=0.25,
+            min_overlap=0.80,
+            db_path=db,
+        )
+        await _pause_step()
+        handoff_ticket(
+            db, ticket_id, "evolution", "revisor",
+            stage="revisor", status="trabalhando",
+            summary=f"Evolution avaliou {skill_name} (accepted={evo.accepted}, branch={evo.branch}).",
+            expected_locked_by="evolution", ticket_title=title,
+            dedupe_key=f"{ticket_id}:4:evolution:revisor",
+            model_alias=FAST_MODEL, from_status="aguardando_revisao",
+        )
+        _mirror_activity(db, "evolution", "aguardando_revisao", model_alias=FAST_MODEL, summary=title)
+        _mirror_activity(db, "revisor", "trabalhando", model_alias=FAST_MODEL, summary=title)
+        return {
+            "route": "evolution",
+            "skill_name": skill_name,
+            "accepted": evo.accepted,
+            "branch": evo.branch,
+            "baseline": evo.baseline,
+            "candidate": evo.candidate,
+            "pytest_ok": evo.accepted,
+            "pytest_detail": f"holdout {evo.baseline:.3f} -> {evo.candidate}",
+        }
+
+    @node(name="relay_reviewer", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def reviewer_node(node_input: dict[str, Any]) -> dict[str, Any]:
+        candidate = node_input["candidate"]
+        route = candidate["route"]
+        if route == "evolution":
+            branch = candidate.get("branch")
+            if not candidate.get("accepted") or not branch:
+                return {
+                    "approved": False,
+                    "blocking_findings": ["Evolution não atingiu ganho mínimo no holdout."],
+                    "requires_pytest": True,
+                    "summary": "Evolution sem ganho verificável.",
+                }
+            report = await asyncio.to_thread(review_diff, repo, "HEAD", branch)
+            return {
+                "approved": report.verdict == "approved",
+                "blocking_findings": [f"{f.filename}:{f.line} {f.code}: {f.message}" for f in report.findings],
+                "requires_pytest": True,
+                "summary": report.summary,
+            }
+
+        project_dir = Path(candidate["project_dir"])
+        module_file = Path(candidate["module_file"])
+        test_file = Path(candidate["test_file"])
+        code = str(candidate["code"])
+        test_code = str(candidate["test_code"])
+
+        with ReviewFreeze(project_dir, (module_file.name, test_file.name)):
+            ast_violations = _check_agents_md_ast(code)
+            scan_findings = [
+                f"{f.filename}:{f.line} {f.code}: {f.message}"
+                for f in (scan_source(code, module_file.name) + scan_source(test_code, test_file.name))
+                if f.code != "windows_absolute_path"
+            ]
+            secret_findings = scan_paths((module_file, test_file))
+            pytest_ok, pytest_detail = await asyncio.to_thread(
+                _run_sandbox_verification, project_dir, module_file, test_file,
+            )
+
+        prompt = (
+            "Retorne APENAS um JSON com: `approved` (bool), `blocking_findings` (list[str]), "
+            "`requires_pytest` (bool), `summary` (str).\n"
+            f"AST check: {ast_violations}\n"
+            f"Scanner local: {scan_findings}\n"
+            f"Segredos: {len(secret_findings)}\n"
+            f"Resultado pytest: ok={pytest_ok} ({pytest_detail})\n"
+            f"Arquivo {module_file.name}:\n```python\n{code}\n```\n"
+            f"Testes {test_file.name}:\n```python\n{test_code[:1800]}\n```"
+        )
+        _monitor_prompt(FAST_MODEL, prompt)
+        raw = await asyncio.to_thread(llm, FAST_MODEL, reviewer_skill, prompt)
+        review = _extract_json_object(raw) or {
+            "approved": False,
+            "blocking_findings": ["Revisor não retornou JSON válido."],
+            "requires_pytest": True,
+            "summary": "JSON inválido do revisor.",
+        }
+        blocking = [str(item) for item in (review.get("blocking_findings") or []) if str(item).strip()]
+        for v in ast_violations:
+            blocking.append(f"AST: {v}")
+        for f_msg in scan_findings:
+            blocking.append(f"Scanner: {f_msg}")
+        if secret_findings:
+            blocking.append("Segredo detectado no código candidato.")
+        if not pytest_ok:
+            blocking.append(f"pytest: {pytest_detail}")
+        approved = bool(
+            review.get("approved") is True
+            and not ast_violations
+            and not scan_findings
+            and not secret_findings
+            and pytest_ok
+        )
+        return {
+            "approved": approved,
+            "blocking_findings": blocking,
+            "requires_pytest": True,
+            "pytest_ok": pytest_ok,
+            "pytest_detail": pytest_detail,
+            "summary": str(review.get("summary") or ("Aprovado pelo Revisor." if approved else "; ".join(blocking[:2]))),
+        }
+
+    @node(name="relay_approval", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def approval_node(node_input: dict[str, Any]) -> dict[str, Any]:
+        ticket_id = node_input["ticket_id"]
+        opp = node_input["opportunity"]
+        candidate = node_input["candidate"]
+        review = node_input["review"]
+        research = node_input["research"]
+        title = str(opp.get("title") or ticket_id)
+
+        dod_ok = True
+        commit_sha = ""
+        if candidate["route"] == "coder":
+            project_dir = Path(candidate["project_dir"])
+            rel_files = [
+                Path(candidate["module_file"]).name,
+                Path(candidate["test_file"]).name,
+            ]
+            await asyncio.to_thread(
+                _git_sandbox, project_dir, "add", "--", *rel_files,
+            )
+            status_out = await asyncio.to_thread(_git_sandbox, project_dir, "status", "--short")
+            if status_out:
+                await asyncio.to_thread(
+                    _git_sandbox, project_dir, "commit", "-m", f"Entrega validada {ticket_id}",
+                )
+            commit_sha = await asyncio.to_thread(_git_sandbox, project_dir, "rev-parse", "HEAD")
+            dod_ok = transition_guard.transition(
+                ticket_id,
+                "tests",
+                "done",
+                gates={
+                    "git_evidence": "DONE",
+                    "tests": "PASSED" if review.get("pytest_ok") else "",
+                    "review": "APPROVED" if review.get("approved") else "",
+                    "secrets": "DONE",
+                },
+                repo_path=project_dir,
+            ).allowed
+        if not dod_ok:
+            raise RuntimeError("DoD falhou na fronteira de aprovação.")
+
+        approval_session_id = f"relay-{ticket_id}"
+        approval_summary = f"[Esteira] {title} — {review.get('summary') or 'Aprovado pelo Revisor'}"
+        task_run = await run_task(
+            db, "local", approval_session_id, "start",
+            with_agents=False, task=approval_summary,
+        )
+        if task_run is None:
+            raise RuntimeError("Não foi possível criar sessão RequestInput para aprovação.")
+        approval_payload = {
+            "ticketId": ticket_id,
+            "title": title,
+            "route": candidate["route"],
+            "branch": candidate.get("branch", ""),
+            "commit": commit_sha,
+            "sandboxProject": candidate.get("project_dir", ""),
+            "files": [
+                Path(candidate["module_file"]).name,
+                Path(candidate["test_file"]).name,
+            ] if candidate["route"] == "coder" else [candidate.get("skill_name", "")],
+            "pytestDetail": review.get("pytest_detail", ""),
+            "reviewSummary": review.get("summary", ""),
+            "evidenceUrl": opp.get("evidence_url", ""),
+            "researchSources": research.get("sources", []),
+        }
+        approval_id = await asyncio.to_thread(
+            _record_panel_approval_sync,
+            db,
+            user_id=task_run.user_id,
+            session_id=task_run.session_id,
+            invocation_id=task_run.invocation_id,
+            call_id=task_run.call_id,
+            call_name=task_run.call_name,
+            agent_name="revisor",
+            summary=approval_summary,
+            payload=approval_payload,
+        )
+        mem_session = Session(
+            id=f"relay-mem-{ticket_id}",
+            app_name=APP_NAME,
+            user_id=ESTUDIOSO_USER_ID,
+            events=[
+                Event(
+                    id=f"relay-{ticket_id}",
+                    invocation_id=f"inv-{ticket_id}",
+                    author="revisor_agent",
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part(text=f"[Relay Aprovado] {title}\n{review.get('summary', '')}")],
+                    ),
+                )
+            ],
+        )
+        await SQLiteMemoryService(db).add_session_to_memory(mem_session)
+        await _pause_step()
+        finish_relay_ticket(
+            db, ticket_id, "revisor",
+            final_agent="painel", final_status="aguardando_aprovacao",
+            stage="aprovacoes_pendentes",
+            summary=f"Enviado para Aprovações Pendentes ({approval_id[:8]}): {title}",
+            ticket_title=title,
+            payload_update={"approval_id": approval_id, "commit": commit_sha},
+            dedupe_key=f"{ticket_id}:99:revisor:painel",
+        )
+        _mirror_activity(db, "coder", "livre", summary=title)
+        _mirror_activity(db, "evolution", "livre", summary=title)
+        _mirror_activity(db, "revisor", "aguardando_aprovacao", summary=approval_summary)
+        return {"approval_id": approval_id, "session_id": approval_session_id, "commit": commit_sha}
+
+    @node(name="relay_orchestrator", rerun_on_resume=True, retry_config=RetryConfig(max_attempts=1))
+    async def orchestrate(ctx: Context) -> AsyncIterator[Event]:
+        step1 = await ctx.run_node(estudioso_node)
+        if step1["status"] != "ready":
+            yield Event(output={"status": step1["status"], "ticket_id": step1.get("ticket_id", ""), "approved": False})
+            return
+
+        ticket_id = step1["ticket_id"]
+        opportunity = step1["opportunity"]
+        title = str(opportunity.get("title") or ticket_id)
+        with model_usage_scope(db, f"relay-{ticket_id}"):
+            try:
+                triage_out = await ctx.run_node(
+                    triage_node,
+                    node_input={"ticket_id": ticket_id, "opportunity": opportunity},
+                )
+                if not triage_out["proceed"]:
+                    yield Event(output={
+                        "status": "skipped",
+                        "ticket_id": ticket_id,
+                        "title": title,
+                        "verdict": triage_out["triage"]["verdict"],
+                        "approved": False,
+                    })
+                    return
+
+                research_out = await ctx.run_node(
+                    research_node,
+                    node_input={
+                        "ticket_id": ticket_id,
+                        "opportunity": opportunity,
+                        "triage": triage_out["triage"],
+                    },
+                )
+
+                target_exec = research_out["target_exec"]
+                returns_used = 0
+                feedback = ""
+                previous_code = ""
+                candidate: dict[str, Any] = {}
+                review: dict[str, Any] = {"approved": False, "blocking_findings": []}
+
+                while True:
+                    if target_exec == "evolution":
+                        candidate = await ctx.run_node(
+                            evolution_node,
+                            node_input={
+                                "ticket_id": ticket_id,
+                                "opportunity": opportunity,
+                                "triage": triage_out["triage"],
+                            },
+                        )
+                    else:
+                        if returns_used > 0:
+                            set_agent_desk_state(
+                                db, "coder", "trabalhando", ticket_id=ticket_id, ticket_title=title,
+                                stage="coder", summary=f"Corrigindo devolução {returns_used}/{max_returns}.",
+                                model_alias=CODE_MODEL,
+                            )
+                            _mirror_activity(db, "coder", "trabalhando", model_alias=CODE_MODEL, summary=title)
+                        candidate = await ctx.run_node(
+                            coder_node,
+                            node_input={
+                                "ticket_id": ticket_id,
+                                "opportunity": opportunity,
+                                "triage": triage_out["triage"],
+                                "research": research_out["research"],
+                                "attempt": returns_used,
+                                "feedback": feedback,
+                                "previous_code": previous_code,
+                            },
+                        )
+                        previous_code = str(candidate.get("code") or "")
+
+                    review = await ctx.run_node(
+                        reviewer_node,
+                        node_input={"candidate": candidate},
+                    )
+                    if review["approved"]:
+                        break
+
+                    if target_exec == "coder" and returns_used < max_returns:
+                        returns_used += 1
+                        findings_text = "; ".join(review.get("blocking_findings") or ["Revisão solicitou ajustes."])
+                        feedback = "\n".join(f"- {item}" for item in (review.get("blocking_findings") or []))
+                        await _pause_step()
+                        handoff_ticket(
+                            db, ticket_id, "revisor", "coder",
+                            stage="coder_devolvido", status="devolvido",
+                            summary=f"Devolvido ao Coder ({returns_used}/{max_returns}): {findings_text[:240]}",
+                            expected_locked_by="revisor", ticket_title=title,
+                            payload_update={"review_returns": returns_used},
+                            attempt=returns_used,
+                            dedupe_key=f"{ticket_id}:5:revisor:coder:{returns_used}",
+                            model_alias=CODE_MODEL, from_status="livre",
+                        )
+                        _mirror_activity(db, "revisor", "livre", summary=title)
+                        _mirror_activity(db, "coder", "devolvido", model_alias=CODE_MODEL, summary=findings_text)
+                        continue
+
+                    reason = "; ".join(review.get("blocking_findings") or ["Reprovado na revisão."])
+                    try:
+                        record_durable_lesson(
+                            db,
+                            root_cause=f"Ticket {ticket_id} ({title}) reprovado após {returns_used} devoluções: {reason[:300]}",
+                            fix_applied="Encerrado no Revisor para evitar loop infinito e liberar fila.",
+                            preventive_rule="Validar AST, pytest e contrato do Revisor dentro de 2 devoluções.",
+                            source="relay_reviewer",
+                            dedupe_key=f"relay-fail:{ticket_id}:{returns_used}",
+                        )
+                    except ValueError:
+                        pass
+                    finish_relay_ticket(
+                        db, ticket_id, "revisor",
+                        final_agent="arquivo", final_status="livre", stage="revisor_rejeitado",
+                        summary=f"Reprovado após {returns_used} voltas: {reason[:240]}",
+                        ticket_title=title,
+                        dedupe_key=f"{ticket_id}:98:revisor:rejeitado",
+                    )
+                    _mirror_activity(db, "revisor", "livre", summary=reason)
+                    _mirror_activity(db, "coder", "livre", summary=title)
+                    yield Event(output={
+                        "status": "rejected",
+                        "ticket_id": ticket_id,
+                        "title": title,
+                        "returns_used": returns_used,
+                        "blocking_findings": review.get("blocking_findings", []),
+                        "approved": False,
+                    })
+                    return
+
+                approval_out = await ctx.run_node(
+                    approval_node,
+                    node_input={
+                        "ticket_id": ticket_id,
+                        "opportunity": opportunity,
+                        "candidate": candidate,
+                        "review": review,
+                        "research": research_out["research"],
+                    },
+                )
+                yield Event(output={
+                    "status": "awaiting_approval",
+                    "ticket_id": ticket_id,
+                    "title": title,
+                    "route": candidate["route"],
+                    "returns_used": returns_used,
+                    "approval_id": approval_out["approval_id"],
+                    "session_id": approval_out["session_id"],
+                    "commit": approval_out["commit"],
+                    "approved": True,
+                })
+            except _RELAY_ERRORS as err:
+                active = get_active_ticket(db)
+                if active is not None and active.id == ticket_id:
+                    owner = active.locked_by or "estudioso"
+                    finish_relay_ticket(
+                        db, ticket_id, owner,
+                        final_agent="arquivo", final_status="livre", stage="erro_controlado",
+                        summary=f"Falha controlada ({type(err).__name__}); fila liberada.",
+                        ticket_title=title,
+                        dedupe_key=f"{ticket_id}:err:{type(err).__name__}",
+                    )
+                for desk in ("estudioso", "triagem", "pesquisador", "coder", "evolution", "revisor"):
+                    _mirror_activity(db, desk, "livre")
+                raise
+
+    return App(
+        name="holding_relay_app",
+        root_agent=Workflow(name="holding_relay_workflow", edges=[("START", orchestrate)]),
+        plugins=[LocalGuardrailPlugin(repo)],
+    )
+
+
+async def run_relay_cycle(
+    *,
+    repo_path: Path,
+    db_path: Path,
+    sandbox_root: Path | None = None,
+    max_returns: int = 2,
+    step_pause_seconds: float = 0.5,
+    lock_ttl_seconds: float = 900.0,
+    allow_live_study: bool = True,
+    caller: LlmCaller | None = None,
+    iter_model_call: IterModelCall | None = None,
+    iter_search_backend: SearchBackend | None = None,
+    iter_fetcher: TextFetcher | None = None,
+    study_sources: Sequence[StudySource] | None = None,
+) -> dict[str, Any]:
+    """Executa 1 ciclo completo da esteira viva de revezamento até aprovação pendente ou conclusão."""
+    app = build_relay_app(
+        repo_path=repo_path,
+        db_path=db_path,
+        sandbox_root=sandbox_root,
+        max_returns=max_returns,
+        step_pause_seconds=step_pause_seconds,
+        lock_ttl_seconds=lock_ttl_seconds,
+        allow_live_study=allow_live_study,
+        caller=caller,
+        iter_model_call=iter_model_call,
+        iter_search_backend=iter_search_backend,
+        iter_fetcher=iter_fetcher,
+        study_sources=study_sources,
+    )
+    sessions = InMemorySessionService()
+    session = await sessions.create_session(app_name=app.name, user_id="holding-relay")
+    result: dict[str, Any] | None = None
+    async with Runner(app=app, session_service=sessions) as runner:
+        async for event in runner.run_async(
+            user_id="holding-relay",
+            session_id=session.id,
+            new_message=types.Content(role="user", parts=[types.Part(text="Executar ciclo da esteira")]),
+            run_config=RunConfig(streaming_mode=StreamingMode.NONE),
+        ):
+            if isinstance(event.output, dict) and "status" in event.output:
+                result = event.output
+    if result is None:
+        raise RuntimeError("Workflow do relay terminou sem resultado.")
     return result

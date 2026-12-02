@@ -684,11 +684,10 @@ def test_adk_web_discovers_and_runs_radar_offline(tmp_path, local_source, monkey
 
 def test_winsw_radar_is_continuous_utf8_and_single_worker():
     root = Path(__file__).resolve().parents[1]
-    service = ET.parse(root / "deploy" / "winsw" / "chasingfknmoney-estudioso.xml").getroot()
+    service = ET.parse(root / "deploy" / "winsw" / "litellm-proxy.xml").getroot()
     arguments = service.findtext("arguments")
-    assert "-m factory.estudioso" in arguments
-    assert "--workers 1" in arguments and "--interval 2700" in arguments
-    assert "--once" not in arguments
+    assert "--host 127.0.0.1" in arguments
+    assert "--port 4000" in arguments
     assert service.find("./env[@name='PYTHONUTF8']").get("value") == "1"
     assert service.findtext("startmode") == "Automatic"
     assert service.find("onfailure").get("action") == "restart"

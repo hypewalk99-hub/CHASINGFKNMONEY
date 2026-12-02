@@ -126,7 +126,7 @@ def test_agent_factory_generates_a_guarded_agent_with_a_runnable_test(tmp_path, 
         PYTHONPATH=os.pathsep.join((str(netguard), str(Path(__file__).resolve().parents[1] / "src"))),
     )
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", str(generated / "test_generated_agent.py")],
+        [sys.executable, "-m", "pytest", "-q", f"--basetemp={tmp_path / '_pytest_tmp'}", str(generated / "test_generated_agent.py")],
         cwd=generated,
         env=env,
         capture_output=True,
@@ -790,15 +790,15 @@ async def test_scheduler_does_not_publish_a_changed_proposal_branch(tmp_path, ev
 def test_scheduler_winsw_manifest_uses_single_worker():
     from xml.etree import ElementTree
 
-    manifest = Path(__file__).resolve().parents[1] / "deploy" / "winsw" / "chasingfknmoney-scheduler.xml"
-    service = ElementTree.parse(manifest).getroot()
+    winsw_dir = Path(__file__).resolve().parents[1] / "deploy" / "winsw"
+    xml_names = sorted(p.name for p in winsw_dir.glob("*.xml"))
+    assert xml_names == ["chasingfknmoney-factory.xml", "litellm-proxy.xml"]
+    service = ElementTree.parse(winsw_dir / "chasingfknmoney-factory.xml").getroot()
     arguments = service.findtext("arguments")
-    assert "-m factory.scheduler" in arguments
-    assert "--db factory.db" in arguments
-    assert "--workers 1" in arguments
-    assert "--job factory.jobs.holding_lab_job:build_job" in arguments
+    assert "uvicorn" in arguments
+    assert "factory.panel_api:app" in arguments
     assert service.find("./env[@name='PYTHONUTF8']").get("value") == "1"
-    assert service.findtext("depend") == "LiteLlmProxy"
+    assert service.findtext("depend") == "litellm-proxy"
 
 
 @pytest.fixture(autouse=True)

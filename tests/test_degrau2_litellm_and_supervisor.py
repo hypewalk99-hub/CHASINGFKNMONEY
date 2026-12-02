@@ -266,16 +266,27 @@ async def test_adk_session_connection_pragmas(tmp_path):
 
 
 def test_winsw_manifest():
-    manifest = ROOT / "deploy" / "winsw" / "chasingfknmoney-factory.xml"
-    service = ElementTree.parse(manifest).getroot()
+    factory_manifest = ROOT / "deploy" / "winsw" / "chasingfknmoney-factory.xml"
+    proxy_manifest = ROOT / "deploy" / "winsw" / "litellm-proxy.xml"
+    factory_service = ElementTree.parse(factory_manifest).getroot()
+    proxy_service = ElementTree.parse(proxy_manifest).getroot()
 
-    assert service.tag == "service"
-    assert service.find("./env[@name='PYTHONUTF8']").get("value") == "1"
-    assert "LiteLlmProxy" in [node.text for node in service.findall("./depend")]
-    args = service.findtext("./arguments")
-    assert "-m factory.supervisor" in args
-    assert "--workers 1" in args
-    assert service.find("./log").get("mode").startswith("roll")
+    assert factory_service.tag == "service"
+    assert factory_service.find("./env[@name='PYTHONUTF8']").get("value") == "1"
+    assert "litellm-proxy" in [node.text for node in factory_service.findall("./depend")]
+    factory_args = factory_service.findtext("./arguments")
+    assert "uvicorn" in factory_args
+    assert "factory.panel_api:app" in factory_args
+    assert "--host 127.0.0.1" in factory_args
+    assert "--port 8080" in factory_args
+    assert factory_service.find("./log").get("mode").startswith("roll")
+
+    assert proxy_service.tag == "service"
+    assert proxy_service.findtext("./id") == "litellm-proxy"
+    assert proxy_service.find("./env[@name='PYTHONUTF8']").get("value") == "1"
+    proxy_args = proxy_service.findtext("./arguments")
+    assert "--host 127.0.0.1" in proxy_args
+    assert "--port 4000" in proxy_args
 
 
 def test_supervisor_recovers_workflow_through_local_proxy(tmp_path, local_proxy):

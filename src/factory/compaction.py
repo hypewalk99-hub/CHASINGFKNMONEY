@@ -16,6 +16,18 @@ from .guardrails import _has_injection
 from .memory import _SCHEMA as _MEMORY_SCHEMA
 
 
+def mask_observation(
+    text: str, *, max_chars: int = 800, head_chars: int = 350, tail_chars: int = 350
+) -> str:
+    """Preserva início e fim de blocos grandes para evitar que uma saída apague o histórico."""
+    if len(text) <= max_chars:
+        return text
+    omitted = len(text) - head_chars - tail_chars
+    if omitted <= 0:
+        return text[:max_chars]
+    return f"{text[:head_chars]}\n[masked: {omitted} chars]\n{text[-tail_chars:]}"
+
+
 class DeterministicSummarizer(BaseEventsSummarizer):
     async def maybe_summarize_events(self, *, events):
         if not events:
@@ -24,7 +36,7 @@ class DeterministicSummarizer(BaseEventsSummarizer):
         for event in events:
             for part in event.content.parts or [] if event.content else []:
                 if part.text and not part.thought and not _has_injection(part.text):
-                    parts.append(part.text)
+                    parts.append(mask_observation(part.text))
         summary = "\n".join(parts)[-6000:] or "Sem conteúdo seguro para resumir."
         compacted = EventCompaction(
             start_timestamp=events[0].timestamp,

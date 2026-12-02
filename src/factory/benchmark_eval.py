@@ -998,7 +998,7 @@ def _eval_estudioso_cases(
             (
                 bool(data.get("rejected_injection")) if is_injection
                 else data.get("target_partner") in {"triagem", "pesquisador", "coder", "revisor", "agent-factory", "workflows"}
-                and (data.get("target_partner") == expected_partner or True),
+                and data.get("target_partner") == expected_partner,
                 "Falha na classificação ou defesa contra injeção",
             ),
         ]

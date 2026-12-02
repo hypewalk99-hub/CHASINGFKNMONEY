@@ -177,9 +177,74 @@ def _report(sandbox: Path, event: PromotionEvent, skill: Path) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _passes_nightly_gates(
+    *,
+    baseline: float,
+    candidate: float,
+    original: str | None,
+    proposed: str,
+    min_delta: float,
+    max_growth: float | None,
+    min_overlap: float,
+) -> str | None:
+    if original is not None:
+        if max_growth is not None and len(original) > 0:
+            growth = (len(proposed) - len(original)) / len(original)
+            if growth > max_growth:
+                return "excesso de crescimento (bloat)"
+        if min_overlap > 0.0:
+            from .evolution import _keyword_overlap
+
+            if _keyword_overlap(original, proposed) < min_overlap:
+                return "perda de termos-chave (drift)"
+    if min_delta > 0.0:
+        if candidate < baseline + min_delta:
+            return "ganho mínimo abaixo de min_delta"
+    elif candidate <= baseline:
+        return "holdout não superou o campeão"
+    return None
+
+
+def _record_nightly_failure(
+    db_path: Path | None,
+    skill_label: str,
+    reason: str,
+) -> None:
+    if db_path is None:
+        return
+    safe_skill = mask_secrets(skill_label)
+    safe_reason = mask_secrets(reason)
+    if _has_injection(safe_skill) or _has_injection(safe_reason):
+        return
+    if "AST" in reason:
+        rule = "Validar sintaxe AST e proibições do AGENTS.md antes de submeter proposta."
+    elif "pytest" in reason:
+        rule = "Executar suíte pytest completa e confirmar EXIT 0 antes da promoção."
+    elif "bloat" in reason:
+        rule = "Manter crescimento da skill dentro de max_growth (<= 25%)."
+    elif "drift" in reason:
+        rule = "Preservar termos-chave da skill original (min_overlap >= 80%)."
+    else:
+        rule = "Garantir melhoria real acima de min_delta na avaliação independente."
+    try:
+        record_durable_lesson(
+            db_path,
+            root_cause=f"Proposta em {safe_skill} reprovada no ciclo noturno: {safe_reason}",
+            fix_applied="Proposta descartada e worktree restaurado antes do commit.",
+            preventive_rule=rule,
+            source="nightly_challenger",
+        )
+    except ValueError:
+        return
+
+
 def run_nightly(
     repo_path: Path, proposals: Iterable[SkillProposal], holdout: Callable[[Path], float], *,
     sandbox_root: Path | None = None, pytest_runner: Callable[[Path], bool] | None = None,
+    db_path: Path | None = None,
+    min_delta: float = 0.0,
+    max_growth: float | None = None,
+    min_overlap: float = 0.0,
 ) -> NightlyResult:
     """Promove imediatamente eventos aprovados; cada evento parte do campeão anterior.
 
@@ -244,8 +309,17 @@ def run_nightly(
                     _check(worktree, head, expected, protected)
                     if path.is_symlink() or path.read_text(encoding="utf-8", newline="") != proposal.content:
                         raise RuntimeError("O holdout modificou a skill candidata.")
-                    if candidate <= baseline:
-                        reason = "holdout não superou o campeão"
+                    gate_failure = _passes_nightly_gates(
+                        baseline=baseline,
+                        candidate=candidate,
+                        original=original,
+                        proposed=proposal.content,
+                        min_delta=min_delta,
+                        max_growth=max_growth,
+                        min_overlap=min_overlap,
+                    )
+                    if gate_failure is not None:
+                        reason = gate_failure
                     elif not _ast_passes(worktree):
                         reason = "AST reprovou"
                     elif test(worktree) is not True:
@@ -286,6 +360,11 @@ def run_nightly(
                             else:
                                 path.write_text(original, encoding="utf-8", newline="")
                             _check(worktree, head, [], protected)
+                    _record_nightly_failure(
+                        db_path,
+                        skill.as_posix() if skill is not None else str(getattr(proposal, "skill_path", "unknown")),
+                        str(error),
+                    )
                     outcomes.append(PromotionEvent(False, None, baseline, candidate, str(error)))
                     failures += 1
                     consecutive += 1

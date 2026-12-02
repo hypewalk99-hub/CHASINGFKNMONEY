@@ -53,6 +53,8 @@ _COMMAND_TOOLS = {"shell", "execute_shell", "run_shell", "run_command", "execute
                   "terminal", "exec", "execute", "python", "run_python", "execute_code"}
 _FILE_TOOL = re.compile(r"(?i)(?:file|filesystem|directory|folder|path)")
 _EXEC_TOOL = re.compile(r"(?i)(?:shell|terminal|execute|exec|command|script|python)")
+_WRITE_TOOL = re.compile(r"(?i)(?:write|edit|save|delete|remove|rename|create|patch|append|replace|copy|move)")
+_WRITE_TOOLS = frozenset({"write_file", "copy_file", "move_file"})
 _SAFE_TOOLS = {
     "load_skill", "load_memory", "preload_memory", "adk_request_input",
     "adk_request_confirmation", "read_file", "write_file", "copy_file",
@@ -171,6 +173,54 @@ class LocalGuardrailPlugin(BasePlugin):
         candidate = unresolved.resolve()
         return candidate.is_relative_to(self.workspace)
 
+    def _in_isolated_evolution_worktree(self) -> bool:
+        name = self.workspace.name
+        parent_name = self.workspace.parent.name
+        return (
+            name.startswith("nightly-")
+            or (name == "worktree" and parent_name.startswith("factory-evolution-"))
+        )
+
+    def _is_instruction_surface(self, value: str) -> bool:
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+            return False
+        raw = value.replace("\\", os.sep)
+        path = Path(raw).expanduser()
+        candidates: list[tuple[str, ...]] = []
+        if not path.is_absolute():
+            parts = tuple(p.casefold() for p in Path(raw).parts if p not in {"", "."})
+            if parts:
+                candidates.append(parts)
+        try:
+            rel = (path if path.is_absolute() else (self.workspace / path)).resolve().relative_to(self.workspace)
+            candidates.append(tuple(p.casefold() for p in rel.parts))
+        except (OSError, ValueError):
+            pass
+        for parts in candidates:
+            if parts == ("agents.md",) or (parts and parts[-1] == "agents.md"):
+                return True
+            if len(parts) >= 2 and parts[:2] == (".agents", "skills"):
+                return True
+        return False
+
+    def _targets_instruction_surface(self, value, key: str = "") -> bool:
+        if isinstance(value, str):
+            is_path = (
+                key in _PATH_KEYS
+                or key.endswith(("_path", "_file", "_dir"))
+                or "agents.md" in value.casefold()
+                or ".agents" in value.casefold()
+            )
+            return is_path and self._is_instruction_surface(value)
+        if isinstance(value, dict):
+            return any(
+                isinstance(k, str) and self._targets_instruction_surface(v, k.lower())
+                for k, v in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return any(self._targets_instruction_surface(item, key) for item in value)
+        return False
+
     def _arguments_allowed(self, value, key: str = "") -> bool:
         is_path = key in _PATH_KEYS or key.endswith(("_path", "_file", "_dir"))
         if is_path:
@@ -285,6 +335,10 @@ class LocalGuardrailPlugin(BasePlugin):
                         and _redact(tool_args) == tool_args):
                     return None
                 return {"error": _BLOCKED_MESSAGE, "code": "GIT_COMMAND_BLOCKED"}
+            if (name in _WRITE_TOOLS or _WRITE_TOOL.search(name)) and not self._in_isolated_evolution_worktree():
+                if self._targets_instruction_surface(tool_args):
+                    logger.warning("Escrita em superfície de instrução bloqueada para %s.", name)
+                    return {"error": _BLOCKED_MESSAGE, "code": "INSTRUCTION_SURFACE_PROTECTED"}
             if (
                 not name
                 or name not in _SAFE_TOOLS | self.allowed_tools

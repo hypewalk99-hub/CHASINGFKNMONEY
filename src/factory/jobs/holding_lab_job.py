@@ -252,7 +252,12 @@ def build_skill_job(
             "escreva apenas princípios arquiteturais, contratos exatos (ex.: combos de modelo ou campos de esquema) "
             "e regras generalizáveis.\n"
             f"Análise: {analysis.summary}\n"
-            f"Conteúdo atual de {skill_rel.as_posix()}:\n{content}"
+            + (
+                f"Feedback e lições recentes a respeitar: {json.dumps(list(analysis.notes), ensure_ascii=False)}\n"
+                if analysis.notes
+                else ""
+            )
+            + f"Conteúdo atual de {skill_rel.as_posix()}:\n{content}"
         )
         return Mutation.model_validate(call_structured(Mutation, prompt))
 

@@ -165,6 +165,10 @@ def build_lab_round_app(
             job.mutator,
             job.holdout,
             max_attempts=job.max_attempts,
+            min_delta=0.03,
+            max_growth=0.25,
+            min_overlap=0.80,
+            db_path=db,
         )
         return {
             "train_baseline": captured_train["train_score"],

@@ -18,6 +18,7 @@ import yaml
 from filelock import FileLock
 
 from .guardrails import _has_injection
+from .secrets_scanner import mask_secrets, scan_text
 
 BRANCH = "auto/nightly-challenger"
 MAX_PROMOTIONS = 6
@@ -54,7 +55,7 @@ def _git(repo: Path, *args: str, check: bool = True) -> str:
         encoding="utf-8", errors="replace", check=False,
     )
     if check and result.returncode:
-        raise RuntimeError(f"Git falhou: {result.stderr.strip()}")
+        raise RuntimeError(f"Git falhou: {mask_secrets(result.stderr.strip())}")
     return result.stdout
 
 
@@ -88,6 +89,8 @@ def _validate_skill(content: str) -> None:
     if not isinstance(content, str) or not content.strip() or content.startswith("\ufeff"):
         raise ValueError("A skill deve conter texto UTF-8 sem BOM.")
     content.encode("utf-8")
+    if scan_text(content):
+        raise ValueError("A proposta contém um segredo.")
     lines = content.splitlines()
     if not lines or lines[0].strip() != "---":
         raise ValueError("A skill precisa de frontmatter YAML.")
@@ -257,6 +260,9 @@ def run_nightly(
                     _git(worktree, "add", "--", skill.as_posix())
                     if _status(worktree) != [f"{'A' if original is None else 'M'}  {skill.as_posix()}"]:
                         raise RuntimeError("A proposta contém alterações adicionais.")
+                    if scan_text(_git(worktree, "show", f":{skill.as_posix()}")):
+                        _git(worktree, "restore", "--staged", "--", skill.as_posix())
+                        raise ValueError("O conteúdo preparado para commit contém um segredo.")
                     _git(worktree, "-c", "user.name=Factory", "-c", "user.email=factory@localhost",
                          "commit", "-m", f"Evolui skill {skill.parent.name}")
                     commit = _git(worktree, "rev-parse", "HEAD").strip()

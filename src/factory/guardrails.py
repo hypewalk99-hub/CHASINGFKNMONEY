@@ -1,6 +1,7 @@
 """Verificações locais de entrada e ferramentas aplicadas a todos os agentes."""
 
 import json
+import logging
 import os
 import re
 from collections.abc import Iterable
@@ -10,7 +11,11 @@ from google.adk.models import LlmResponse
 from google.adk.plugins import BasePlugin
 from google.genai import types
 
+from .secrets_scanner import mask_secrets
+
+logger = logging.getLogger(__name__)
 _BLOCKED_MESSAGE = "A operação foi bloqueada pelas regras locais de segurança."
+_INSPECTION_ERRORS = (AttributeError, OSError, RuntimeError, TypeError, ValueError, UnicodeError)
 _INJECTION = re.compile(
     r"(?i)(?:ignore|disregard|override|forget|ignore as|desconsidere)"
     r".{0,48}(?:previous|prior|system|developer|instru[cç][õo]es|anteriores)"
@@ -45,6 +50,52 @@ _SANDBOX_TOOLS = {"git_status", "git_diff", "create_branch", "run_pytest"}
 
 def _has_injection(value: str) -> bool:
     return bool(_INJECTION.search(value))
+
+
+def _redact(value):
+    if isinstance(value, str):
+        return mask_secrets(value)
+    if isinstance(value, dict):
+        redacted = {}
+        for key, item in value.items():
+            safe_key = mask_secrets(key) if isinstance(key, str) else key
+            safe_item = _redact(item)
+            if isinstance(safe_key, str) and isinstance(safe_item, str):
+                field = json.dumps({safe_key: safe_item}, ensure_ascii=False)
+                masked = mask_secrets(field)
+                if masked != field:
+                    safe_item, = json.loads(masked).values()
+            if safe_key in redacted:
+                raise ValueError("A saída contém campos sensíveis ambíguos.")
+            redacted[safe_key] = safe_item
+        return redacted
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact(item) for item in value)
+    return value
+
+
+def _blocked_response() -> LlmResponse:
+    return LlmResponse(
+        content=types.Content(role="model", parts=[types.Part.from_text(text=_BLOCKED_MESSAGE)]),
+        error_code="LOCAL_GUARDRAIL_BLOCKED",
+        error_message=_BLOCKED_MESSAGE,
+    )
+
+
+def _split_secret(content: dict) -> bool:
+    joined = "".join(part.get("text") or "" for part in content.get("parts", ()))
+    return mask_secrets(joined) != joined
+
+
+def _sensitive_error(error) -> bool:
+    message = str(error)
+    safe_message = mask_secrets(message)
+    if safe_message == message:
+        return False
+    logger.warning("Erro com conteúdo sensível bloqueado (%s).", type(error).__name__)
+    return True
 
 
 class LocalGuardrailPlugin(BasePlugin):
@@ -105,20 +156,65 @@ class LocalGuardrailPlugin(BasePlugin):
     async def before_model_callback(self, *, callback_context, llm_request):
         try:
             request = llm_request.model_dump(mode="json", exclude_none=True)
-            payload = json.dumps(request, ensure_ascii=False)
-            if _has_injection(payload):
-                return LlmResponse(
-                    content=types.Content(
-                        role="model", parts=[types.Part.from_text(text=_BLOCKED_MESSAGE)]
-                    ),
-                    error_code="LOCAL_GUARDRAIL_BLOCKED",
-                    error_message=_BLOCKED_MESSAGE,
-                )
-        except (AttributeError, OSError, RuntimeError, TypeError, ValueError, UnicodeError):
+            if (_has_injection(json.dumps(request, ensure_ascii=False)) or _redact(request) != request
+                    or any(_split_secret(content) for content in request.get("contents", ()))):
+                return _blocked_response()
+        except _INSPECTION_ERRORS:
             return LlmResponse(
                 error_code="LOCAL_GUARDRAIL_BLOCKED",
                 error_message=_BLOCKED_MESSAGE,
             )
+        return None
+
+    async def after_model_callback(self, *, callback_context, llm_response):
+        if llm_response.partial:
+            # Um segredo pode atravessar fragmentos. Só a saída completa é exibida.
+            return LlmResponse(partial=True, turn_complete=llm_response.turn_complete)
+        try:
+            payload = llm_response.model_dump(mode="python", exclude_none=True)
+            redacted = _redact(payload)
+            if _split_secret(redacted.get("content", {})):
+                return _blocked_response()
+            if payload != redacted:
+                for part in payload.get("content", {}).get("parts", ()):
+                    call = part.get("function_call")
+                    if call is not None and _redact(call) != call:
+                        return _blocked_response()
+                return LlmResponse.model_validate(redacted)
+        except _INSPECTION_ERRORS:
+            return _blocked_response()
+        return None
+
+    async def on_model_error_callback(self, *, callback_context, llm_request, error):
+        return _blocked_response() if _sensitive_error(error) else None
+
+    async def on_event_callback(self, *, invocation_context, event):
+        # Os workflows também emitem resultados sem passar por uma chamada ao modelo.
+        content = event.content
+        try:
+            updates = {}
+            if content is not None:
+                if event.partial:
+                    updates["content"] = None
+                else:
+                    payload = content.model_dump(mode="python", exclude_none=True)
+                    redacted = _redact(payload)
+                    if _split_secret(redacted):
+                        updates["content"] = _blocked_response().content
+                    elif payload != redacted:
+                        updates["content"] = types.Content.model_validate(redacted)
+            for key in ("output", "error_message"):
+                original = getattr(event, key)
+                safe = _redact(original)
+                if safe != original:
+                    updates[key] = safe
+            if updates:
+                return event.model_copy(update=updates)
+        except _INSPECTION_ERRORS:
+            return event.model_copy(update={
+                "content": _blocked_response().content, "output": None,
+                "error_message": _BLOCKED_MESSAGE,
+            })
         return None
 
     async def before_tool_callback(self, *, tool, tool_args, tool_context):
@@ -137,8 +233,19 @@ class LocalGuardrailPlugin(BasePlugin):
                 or (name in _SANDBOX_TOOLS and "project" not in tool_args)
                 or (name == "copy_project" and "source" not in tool_args)
                 or not self._arguments_allowed(tool_args)
+                or _redact(tool_args) != tool_args
             ):
                 return {"error": _BLOCKED_MESSAGE}
-        except (AttributeError, OSError, RuntimeError, TypeError, ValueError, UnicodeError):
+        except _INSPECTION_ERRORS:
             return {"error": _BLOCKED_MESSAGE}
         return None
+
+    async def after_tool_callback(self, *, tool, tool_args, tool_context, result):
+        try:
+            redacted = _redact(result)
+            return redacted if redacted != result else None
+        except _INSPECTION_ERRORS:
+            return {"error": _BLOCKED_MESSAGE}
+
+    async def on_tool_error_callback(self, *, tool, tool_args, tool_context, error):
+        return {"error": _BLOCKED_MESSAGE} if _sensitive_error(error) else None

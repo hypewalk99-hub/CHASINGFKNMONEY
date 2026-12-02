@@ -13,6 +13,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
+from .secrets_scanner import mask_secrets, scan_text
+
 
 class Analysis(BaseModel):
     summary: str = Field(min_length=1)
@@ -73,7 +75,7 @@ def _git(path: Path, *args: str) -> str:
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
     )
     if process.returncode:
-        raise RuntimeError(f"Git falhou: {process.stderr.strip()}")
+        raise RuntimeError(f"Git falhou: {mask_secrets(process.stderr.strip())}")
     return process.stdout
 
 
@@ -151,6 +153,8 @@ def run_evolution(
                 if initial.count(mutation.old) != 1:
                     continue
                 updated = initial.replace(mutation.old, mutation.new, 1)
+                if scan_text(updated):
+                    continue
                 if skill.is_symlink() or not skill.resolve().is_relative_to(worktree):
                     raise RuntimeError("A skill mudou de localização durante a evolução.")
                 skill.write_text(updated, encoding="utf-8", newline="")
@@ -164,6 +168,8 @@ def run_evolution(
                     raise RuntimeError("O holdout alterou arquivos fora da mudança proposta.")
                 if candidate_score > baseline:
                     _git(worktree, "add", "--", relative_skill.as_posix())
+                    if scan_text(_git(worktree, "show", f":{relative_skill.as_posix()}")):
+                        raise ValueError("O conteúdo preparado para commit contém um segredo.")
                     _git(worktree, "-c", "user.name=Factory", "-c",
                          "user.email=factory@localhost", "commit", "-m",
                          "Proposta de melhoria da skill")

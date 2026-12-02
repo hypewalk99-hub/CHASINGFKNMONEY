@@ -3,6 +3,7 @@
 import asyncio
 import re
 import sqlite3
+from concurrent.futures import ProcessPoolExecutor
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
@@ -17,6 +18,33 @@ from google.adk.sessions import Session
 from google.genai import types
 
 from .db import SQLITE_TIMEOUT
+
+
+_LOCAL_MODELS: dict[str, object] = {}
+_UNAVAILABLE_LOCAL_MODELS: set[str] = set()
+
+
+def _encode_local_embedding(model_name: str, text: str) -> list[float] | None:
+    """Executa o modelo local dentro do worker, sem carregar pesos no processo web."""
+    if model_name in _UNAVAILABLE_LOCAL_MODELS:
+        return None
+    model = _LOCAL_MODELS.get(model_name)
+    if model is None:
+        try:
+            from sentence_transformers import SentenceTransformer
+
+            model = SentenceTransformer(model_name, device="cpu", local_files_only=True)
+        except (ImportError, OSError, RuntimeError):
+            # O extra de vetores e os pesos são opcionais; FTS5 continua disponível.
+            _UNAVAILABLE_LOCAL_MODELS.add(model_name)
+            return None
+        _LOCAL_MODELS[model_name] = model
+    try:
+        return model.encode(text).tolist()
+    except (OSError, RuntimeError):
+        _LOCAL_MODELS.pop(model_name, None)
+        _UNAVAILABLE_LOCAL_MODELS.add(model_name)
+        return None
 
 
 class VectorBackend(Protocol):
@@ -152,26 +180,54 @@ class SQLiteMemoryService(BaseMemoryService):
 
 
 class CPUEmbedder:
-    """Carrega pesos locais, sempre em CPU, quando o extra de vetores está instalado."""
+    """Executa embeddings CPU num processo dedicado e criado somente no primeiro uso."""
 
-    def __init__(self, model: str = "all-MiniLM-L6-v2"):
-        from sentence_transformers import SentenceTransformer
-        self.model = SentenceTransformer(model, device="cpu", local_files_only=True)
+    def __init__(self, model: str = "all-MiniLM-L6-v2", *, max_workers: int = 1):
+        if max_workers < 1:
+            raise ValueError("O número de workers deve ser positivo.")
+        self.model_name = model
+        self.max_workers = max_workers
+        self._executor: ProcessPoolExecutor | None = None
 
-    def __call__(self, text: str) -> Sequence[float]:
-        return self.model.encode(text).tolist()
+    def _get_executor(self) -> ProcessPoolExecutor:
+        if self._executor is None:
+            self._executor = ProcessPoolExecutor(max_workers=self.max_workers)
+        return self._executor
+
+    async def encode_async(self, text: str) -> Sequence[float] | None:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._get_executor(), _encode_local_embedding, self.model_name, text
+        )
+
+    def close(self) -> None:
+        """Encerra o pool, se ele chegou a ser inicializado."""
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
+
+    async def aclose(self) -> None:
+        """Fecha o pool sem bloquear o event loop que atende o painel."""
+        await asyncio.to_thread(self.close)
 
 
 class SQLiteVecBackend:
     """Camada opcional sqlite-vec; o embedder pode ser trocado por um determinístico."""
 
-    def __init__(self, db_path: Path, embedder: Callable[[str], Sequence[float]],
+    def __init__(self, db_path: Path, embedder: Callable[[str], Sequence[float]] | None = None,
                  dimensions: int = 384):
         if dimensions < 1:
             raise ValueError("A dimensão do vetor deve ser positiva.")
         self.db_path = Path(db_path)
-        self.embedder = embedder
+        self.embedder = embedder if embedder is not None else CPUEmbedder()
         self.dimensions = dimensions
+
+    async def _encode(self, text: str) -> Sequence[float] | None:
+        async_encoder = getattr(self.embedder, "encode_async", None)
+        if async_encoder is not None:
+            return await async_encoder(text)
+        assert callable(self.embedder)
+        return await asyncio.to_thread(self.embedder, text)
 
     def _connection(self) -> sqlite3.Connection:
         import sqlite_vec
@@ -197,13 +253,18 @@ class SQLiteVecBackend:
 
     async def upsert(self, *, app_name: str, user_id: str, session_id: str,
                      event_id: str, text: str) -> None:
-        await asyncio.to_thread(self._upsert, app_name, user_id, session_id, event_id, text)
+        vector = await self._encode(text)
+        if vector is None:
+            return
+        await asyncio.to_thread(
+            self._upsert, app_name, user_id, session_id, event_id, vector
+        )
 
     def _upsert(self, app_name: str, user_id: str, session_id: str,
-                event_id: str, text: str) -> None:
+                event_id: str, vector: Sequence[float]) -> None:
         import sqlite_vec
 
-        vector = list(self.embedder(text))
+        vector = list(vector)
         if len(vector) != self.dimensions:
             raise ValueError("Dimensão inesperada do embedding.")
         with closing(self._connection()) as db, db:
@@ -219,12 +280,16 @@ class SQLiteVecBackend:
 
     async def search(self, *, app_name: str, user_id: str,
                      query: str) -> list[tuple[str, str]]:
-        return await asyncio.to_thread(self._search, app_name, user_id, query)
+        vector = await self._encode(query)
+        if vector is None:
+            return []
+        return await asyncio.to_thread(self._search, app_name, user_id, vector)
 
-    def _search(self, app_name: str, user_id: str, query: str) -> list[tuple[str, str]]:
+    def _search(self, app_name: str, user_id: str,
+                vector: Sequence[float]) -> list[tuple[str, str]]:
         import sqlite_vec
 
-        vector = list(self.embedder(query))
+        vector = list(vector)
         if len(vector) != self.dimensions:
             raise ValueError("Dimensão inesperada do embedding.")
         with closing(self._connection()) as db, db:

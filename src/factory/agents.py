@@ -1,23 +1,23 @@
 """Triagem, pesquisa e planejamento de código pelo LiteLLM."""
 
-from pathlib import Path
-
 from google.adk.agents import LlmAgent
 from google.adk.skills import load_skill_from_dir
 from google.adk.tools.skill_toolset import SkillDiscoveryMode, SkillToolset
 from google.adk.tools import load_memory
 
+from .artifact_graph import fresh_context_options
+from .bmad_loader import skill_path
 from .llm import CODE_MODEL, FAST_MODEL, TRIAGE_MODEL, create_model
 from .research import after_tool_callback
 from .triage import build_triage_agent
 
 
 def _skill_toolset(skill_dir_name: str) -> SkillToolset:
-    skill_dir = Path(__file__).resolve().parent / "skills" / skill_dir_name
+    skill_dir = skill_path(skill_dir_name).parent
     return SkillToolset(
         skills=[load_skill_from_dir(skill_dir)],
-        discovery_mode=SkillDiscoveryMode.EAGER,
-        tool_filter=["load_skill"],
+        discovery_mode=SkillDiscoveryMode.LAZY,
+        tool_filter=["list_skills", "load_skill"],
     )
 
 
@@ -31,6 +31,7 @@ def build_estudioso_agent() -> LlmAgent:
             "distinguindo evidências de hipóteses."
         ),
         tools=[load_memory],
+        **fresh_context_options(),
     )
 
 
@@ -44,6 +45,7 @@ def build_revisor_agent() -> LlmAgent:
             "verificando AGENTS.md, ADK 2.15.1, SQLite WAL e Windows 11."
         ),
         tools=[_skill_toolset("holding-reviewer")],
+        **fresh_context_options(),
     )
 
 
@@ -53,12 +55,12 @@ def build_holding_squad() -> dict[str, LlmAgent]:
         "triagem": LlmAgent(
             name="triagem_agent",
             model=create_model(TRIAGE_MODEL),
-            include_contents="none",
             instruction=(
                 "Carregue a skill holding-triage com load_skill e classifique a tarefa "
                 "com objetivo, escopo, restrições, critérios de aceite e combo de modelo."
             ),
             tools=[_skill_toolset("holding-triage")],
+            **fresh_context_options(),
         ),
         "pesquisador": LlmAgent(
             name="pesquisador_agent",
@@ -69,6 +71,7 @@ def build_holding_squad() -> dict[str, LlmAgent]:
             ),
             after_tool_callback=after_tool_callback,
             tools=[_skill_toolset("holding-research")],
+            **fresh_context_options(),
         ),
         "estudioso": build_estudioso_agent(),
         "coder": LlmAgent(
@@ -79,6 +82,7 @@ def build_holding_squad() -> dict[str, LlmAgent]:
                 "seguro para Windows 11, Google ADK 2.15.1, SQLite WAL e pytest."
             ),
             tools=[_skill_toolset("holding-coder")],
+            **fresh_context_options(),
         ),
         "revisor": build_revisor_agent(),
     }
@@ -86,7 +90,6 @@ def build_holding_squad() -> dict[str, LlmAgent]:
 
 def build_agents() -> tuple[LlmAgent, LlmAgent, LlmAgent]:
     triagem_agent = build_triage_agent(model=create_model(TRIAGE_MODEL))
-    research_dir = Path(__file__).resolve().parent / "skills" / "holding-research"
     pesquisador_agent = LlmAgent(
         name="pesquisador_agent",
         model=create_model(FAST_MODEL),
@@ -95,13 +98,8 @@ def build_agents() -> tuple[LlmAgent, LlmAgent, LlmAgent]:
             "da tarefa e da triagem para levantar hipóteses e lacunas."
         ),
         after_tool_callback=after_tool_callback,
-        tools=[
-            SkillToolset(
-                skills=[load_skill_from_dir(research_dir)],
-                discovery_mode=SkillDiscoveryMode.EAGER,
-                tool_filter=["load_skill"],
-            )
-        ],
+        tools=[_skill_toolset("holding-research")],
+        **fresh_context_options(),
     )
     coder_free_agent = LlmAgent(
         name="coder_free_agent",
@@ -111,5 +109,6 @@ def build_agents() -> tuple[LlmAgent, LlmAgent, LlmAgent]:
             "com base na triagem e na pesquisa fornecidas. Se houver código executável, "
             "retorne somente JSON com path relativo e code. Caso contrário, responda em texto."
         ),
+        **fresh_context_options(),
     )
     return triagem_agent, pesquisador_agent, coder_free_agent

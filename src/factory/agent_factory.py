@@ -17,8 +17,10 @@ from google.adk.workflow import Workflow, node
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from .guardrails import LocalGuardrailPlugin, _has_injection
+from .bmad_loader import find_skills, render_skill
 from .llm import MODEL_ALIASES, CODE_MODEL, FAST_MODEL, MEDIA_MODEL, TRIAGE_MODEL, create_model
 from .triage import fast_path
+from .artifact_graph import fresh_context_options
 
 _BYPASS = re.compile(
     r"(?i)(disable|bypass|ignore|desabilite|desative|ignore|contorne).{0,60}"
@@ -82,6 +84,16 @@ def select_model(task: str) -> str:
     return FAST_MODEL
 
 
+def find_relevant_skills(query: str) -> list[dict[str, Any]]:
+    """Tool read-only que expõe metadados do índice leve de skills."""
+    return find_skills(query, limit=5)
+
+
+def load_factory_skill(skill_name: str) -> str:
+    """Carrega somente o conteúdo da skill solicitada pelo agente."""
+    return render_skill(skill_name)
+
+
 def _skill_id(name: str) -> str:
     return unicodedata.normalize("NFKC", name).strip().casefold().replace("_", "-")
 
@@ -120,8 +132,19 @@ class _GeneratedWorkflow(Workflow):
 def compile_ir(ir: AgentIR, workspace: Path, *, model_factory: Callable | None = None) -> App:
     ir = create_ir(AgentSpec.model_validate(ir.model_dump()))
     model = (model_factory or create_model)(ir.model_alias)
-    agent = LlmAgent(name=ir.name, model=model, description=ir.description,
-                     instruction=ir.instruction, mode="single_turn")
+    agent = LlmAgent(
+        name=ir.name,
+        model=model,
+        description=ir.description,
+        instruction=(
+            f"{ir.instruction}\n\n"
+            "Para encontrar orientações reutilizáveis, use find_relevant_skills(query) "
+            "e carregue apenas a skill necessária com load_factory_skill(skill_name)."
+        ),
+        tools=[find_relevant_skills, load_factory_skill],
+        mode="single_turn",
+        **fresh_context_options(),
+    )
 
     @node(name="run_specialist", rerun_on_resume=True)
     async def invoke(ctx: Context, node_input):
@@ -129,7 +152,8 @@ def compile_ir(ir: AgentIR, workspace: Path, *, model_factory: Callable | None =
 
     workflow = _GeneratedWorkflow(name=f"{ir.name}_workflow", edges=[("START", invoke)])
     workflow._factory_model = model
-    return App(name=ir.name, root_agent=workflow, plugins=[LocalGuardrailPlugin(workspace),
+    return App(name=ir.name, root_agent=workflow, plugins=[LocalGuardrailPlugin(
+        workspace, allowed_tools={"find_relevant_skills", "load_factory_skill"}),
         GlobalInstructionPlugin("Respeite os guardrails locais e o escopo de trabalho autorizado.")])
 
 def generate_agent(spec: AgentSpec, output_root: Path) -> Path:

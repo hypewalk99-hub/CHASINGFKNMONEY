@@ -1,6 +1,7 @@
 """Workflow dinâmico do ADK com aprovação humana local."""
 
 import json
+import logging
 import os
 import re
 from collections.abc import AsyncIterator
@@ -16,11 +17,13 @@ from google.adk.workflow import Workflow, node
 from google.genai import types
 from sqlalchemy.engine import URL
 
+from .artifact_graph import ContextRotMonitor, fresh_context_options
 from .db import SQLITE_TIMEOUT, configure_session_engine, initialize_db
 from .compaction import DeterministicSummarizer
 from .memory import SQLiteMemoryService
 from .notifier import send_notification
 from .triage import SchemaSafeGuardrailPlugin
+from .llm import CODE_MODEL
 
 APP_NAME = "factory"
 WORKFLOW_NAME = "approval_workflow"
@@ -29,6 +32,7 @@ WITH_ESTUDIOSO_STATE_KEY = "factory_with_estudioso"
 APPROVAL_MESSAGE = "Aprove a execução da tarefa para continuar."
 COMPLETED_OUTPUT = "completed"
 REJECTED_OUTPUT = "rejected"
+logger = logging.getLogger(__name__)
 
 
 @node(rerun_on_resume=False)
@@ -61,6 +65,13 @@ def build_app(
             from .triage import fast_path
 
             task = "".join(part.text or "" for part in node_input.parts or [])
+            context_signal = ContextRotMonitor(CODE_MODEL).evaluate(task)
+            if context_signal.exceeded:
+                logger.warning(
+                    "Tarefa excede o limiar de contexto estimado (%s tokens; sinal em %s).",
+                    context_signal.estimated_tokens,
+                    context_signal.threshold_tokens,
+                )
             direct = fast_path(task)
             if direct is not None:
                 yield Event(output=COMPLETED_OUTPUT, route=direct.route,
@@ -69,6 +80,10 @@ def build_app(
                                 text=f"Solicitação roteada para {direct.route}; a ação ainda precisa ser executada.")]))
                 return
             triagem, pesquisador, coder = build_agents()
+            fresh_options = fresh_context_options()
+            for agent in (triagem, pesquisador, coder):
+                if hasattr(agent, "include_contents"):
+                    agent.include_contents = fresh_options["include_contents"]
             memory = SQLiteMemoryService(db_path)
             recalled = await memory.search_memory(
                 app_name=app_name, user_id=ctx.session.user_id, query=task

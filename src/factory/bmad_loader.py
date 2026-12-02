@@ -93,37 +93,87 @@ def _fallback_entries(root: Path, index_path: Path | None = None) -> list[dict[s
     return entries
 
 
-def _entries(index_path: Path | None = None) -> tuple[Path, list[dict[str, Any]]]:
-    root = _root_for_index(index_path)
+def _overlay_skill_entries(root: Path) -> list[dict[str, Any]]:
+    overlay_dir = root / "sandbox" / "self_build_overlay" / "skills"
+    if not overlay_dir.is_dir() or overlay_dir.is_symlink():
+        return []
+    entries: list[dict[str, Any]] = []
+    for skill_file in sorted(overlay_dir.glob("*/SKILL.md")):
+        if skill_file.is_symlink() or skill_file.parent.is_symlink():
+            continue
+        try:
+            content = skill_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        name = skill_file.parent.name
+        description = ""
+        if content.startswith("---\n"):
+            frontmatter = content.split("---", 2)
+            if len(frontmatter) == 3:
+                for line in frontmatter[1].splitlines():
+                    key, separator, value = line.partition(":")
+                    if separator and key.strip() == "name" and value.strip():
+                        name = value.strip().strip("\"'")
+                    elif separator and key.strip() == "description":
+                        description = value.strip().strip("\"'")
+        entries.append({
+            "name": name,
+            "source": "factory",
+            "path": skill_file.relative_to(root).as_posix(),
+            "description": description,
+            "hasReferences": (skill_file.parent / "references").is_dir(),
+            "hasCompact": (skill_file.parent / "SKILL.compact.md").is_file(),
+        })
+    return entries
+
+
+def _entries(
+    index_path: Path | None = None, *, workspace_root: Path | None = None,
+) -> tuple[Path, list[dict[str, Any]]]:
+    root = Path(workspace_root).resolve() if (index_path is None and workspace_root is not None) else _root_for_index(index_path)
     catalog = (Path(index_path).resolve() if index_path is not None
                else root / "src" / "factory" / "skills" / "index.json")
     if not catalog.is_file():
-        return root, _fallback_entries(root, index_path)
-    try:
-        data = json.loads(catalog.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise ValueError("O índice de skills está inválido ou inacessível.") from error
-    if not isinstance(data, dict) or not isinstance(data.get("skills"), list):
-        raise ValueError("O índice de skills precisa conter uma lista 'skills'.")
-    result = []
-    for entry in data["skills"]:
-        if not isinstance(entry, dict):
-            continue
-        name, path = entry.get("name"), entry.get("path")
-        if not isinstance(name, str) or not name.strip() or not isinstance(path, str):
-            continue
-        candidate = (root / path).resolve()
-        if not candidate.is_relative_to(root.resolve()) or candidate.name != "SKILL.md":
-            continue
-        result.append({**entry, "name": name.strip(), "path": path})
-    return root, result
+        base_entries: list[dict[str, Any]] = list(_fallback_entries(root, index_path))
+    else:
+        try:
+            data = json.loads(catalog.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise ValueError("O índice de skills está inválido ou inacessível.") from error
+        if not isinstance(data, dict) or not isinstance(data.get("skills"), list):
+            raise ValueError("O índice de skills precisa conter uma lista 'skills'.")
+        base_entries = []
+        for entry in data["skills"]:
+            if not isinstance(entry, dict):
+                continue
+            name, path = entry.get("name"), entry.get("path")
+            if not isinstance(name, str) or not name.strip() or not isinstance(path, str):
+                continue
+            candidate = (root / path).resolve()
+            if not candidate.is_relative_to(root.resolve()) or candidate.name != "SKILL.md":
+                continue
+            base_entries.append({**entry, "name": name.strip(), "path": path})
+
+    if index_path is not None:
+        return root, base_entries
+
+    merged = {_normal(str(item["name"])): item for item in base_entries}
+    for ov_item in _overlay_skill_entries(root):
+        merged[_normal(str(ov_item["name"]))] = ov_item
+    return root, list(merged.values())
 
 
-def find_skills(query: str, index_path: Path | None = None, limit: int = 5) -> list[dict[str, Any]]:
+def find_skills(
+    query: str,
+    index_path: Path | None = None,
+    limit: int = 5,
+    *,
+    workspace_root: Path | None = None,
+) -> list[dict[str, Any]]:
     """Retorna os resultados mais relevantes do índice leve, sem carregar skill bodies."""
     if limit < 1:
         raise ValueError("limit precisa ser maior que zero.")
-    _, entries = _entries(index_path)
+    _, entries = _entries(index_path, workspace_root=workspace_root)
     terms = {_normal(term) for term in query.split() if _normal(term)}
     ranked = []
     for entry in entries:
@@ -143,9 +193,14 @@ def find_skills(query: str, index_path: Path | None = None, limit: int = 5) -> l
     return [dict(entry) for _, _, entry in ranked[:limit]]
 
 
-def skill_path(skill_name: str, *, index_path: Path | None = None) -> Path:
+def skill_path(
+    skill_name: str,
+    *,
+    index_path: Path | None = None,
+    workspace_root: Path | None = None,
+) -> Path:
     """Resolve o caminho de uma skill pelo índice ou pela descoberta de fallback."""
-    root, entries = _entries(index_path)
+    root, entries = _entries(index_path, workspace_root=workspace_root)
     key = _normal(skill_name)
     for entry in entries:
         if _normal(str(entry["name"])) == key:
@@ -226,6 +281,7 @@ def render_skill(
     compact: bool = False,
     customize_path: Path | None = None,
     index_path: Path | None = None,
+    workspace_root: Path | None = None,
     max_tokens: int | None = None,
     model: str = "cl100k_base",
     model_alias: str | None = None,
@@ -236,7 +292,7 @@ def render_skill(
         _uses_compact_ollama(candidate)
         for candidate in (resolved_model, model_alias, model)
     )
-    path = skill_path(skill_name, index_path=index_path)
+    path = skill_path(skill_name, index_path=index_path, workspace_root=workspace_root)
     skill_dir = path.parent
     customize_file = Path(customize_path) if customize_path is not None else skill_dir / "customize.toml"
     customization = _customization(customize_file)

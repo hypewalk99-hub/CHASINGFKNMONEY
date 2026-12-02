@@ -5,12 +5,14 @@
 
 mode: self_build
 allow_sandbox_targets: false
+max_pending_approvals: 5
 blocked_sandbox_projects:
   - clips-studio
   - dark-studio
   - room1-clipper
 priorities:
   - evolution
+  - new_skill
   - agent_proposals
   - office_tools
   - durable_memory

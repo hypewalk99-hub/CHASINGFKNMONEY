@@ -66,7 +66,19 @@ from .memory import SQLiteMemoryService, canonicalize_url_for_dedup
 from .nightly_challenger import record_durable_lesson
 from .reviewer import review_diff, scan_source
 from .runner import run_task
-from .secrets_scanner import mask_secrets, scan_paths
+from .secrets_scanner import mask_secrets, scan_paths, scan_text
+from .self_build import (
+    configured_max_pending_approvals,
+    consult_promoted_specialists,
+    count_pending_approvals,
+    dequeue_manual_panel_task,
+    diagnose_office_opportunities,
+    normalize_skill_slug,
+    overlay_root,
+    search_external_knowledge,
+    stage_agent_proposal,
+    stage_new_skill,
+)
 from .state_gates import ReviewFreeze, StateTransitionGuard
 from .telemetry_budget import model_usage_scope, record_agent_activity
 from .ticket_inbox import (
@@ -96,7 +108,19 @@ def _monitor_prompt(model_alias: str, prompt: str) -> None:
 
 
 def _load_skill_body(repo_path: Path, skill_name: str) -> str:
-    rel_path, _ = SKILL_TARGETS[skill_name]
+    try:
+        ov_candidate = overlay_root(repo_path) / "skills" / skill_name / "SKILL.md"
+        if ov_candidate.is_file():
+            _, _, ov_body = parse_skill_document(ov_candidate)
+            if ov_body.strip():
+                return ov_body.strip()
+    except ValueError:
+        pass
+    rel_path = (
+        SKILL_TARGETS[skill_name][0]
+        if skill_name in SKILL_TARGETS
+        else Path("src/factory/skills") / skill_name / "SKILL.md"
+    )
     candidate = repo_path / rel_path
     if not candidate.is_file():
         candidate = Path(__file__).resolve().parents[2] / rel_path
@@ -1028,6 +1052,8 @@ def build_relay_app(
     else:
         sandbox_targets_enabled = bool(office_soul.get("allow_sandbox_targets", False))
     blocked_sandbox = tuple(str(x) for x in (office_soul.get("blocked_sandbox_projects") or ()))
+    office_priorities = tuple(str(x) for x in (office_soul.get("priorities") or ()))
+    max_pending_approvals = configured_max_pending_approvals(office_soul)
     llm = caller if caller is not None else default_llm_caller
     locks_dir = db.parent / ".factory-locks"
     locks_dir.mkdir(parents=True, exist_ok=True)
@@ -1038,6 +1064,7 @@ def build_relay_app(
     research_skill = _load_skill_body(repo, "holding-research")
     coder_skill = _load_skill_body(repo, "holding-coder")
     reviewer_skill = _load_skill_body(repo, "holding-reviewer")
+    agent_factory_skill = _load_skill_body(repo, "agent-factory")
 
     async def _pause_step() -> None:
         if step_pause_seconds > 0:
@@ -1179,20 +1206,46 @@ def build_relay_app(
                 raise
             return {"status": "ready", "ticket_id": queued.id, "opportunity": payload}
 
+        manual_opp = await asyncio.to_thread(dequeue_manual_panel_task, db)
+        if manual_opp is None:
+            pending_count = await asyncio.to_thread(count_pending_approvals, db)
+            if pending_count >= max_pending_approvals:
+                await _desk_state(
+                    "estudioso",
+                    "livre",
+                    stage="estudioso",
+                    summary=f"Fila de aprovação atingiu o limite ({pending_count}/{max_pending_approvals}); aguardando decisão humana.",
+                )
+                return {
+                    "status": "awaiting_human_queue",
+                    "reason": "max_pending_approvals",
+                    "pending_approvals": pending_count,
+                }
+
         await _desk_state(
             "estudioso", "trabalhando", stage="estudioso",
-            summary="Garimpando 1 oportunidade real no radar, memória e sandbox.",
+            summary="Auto-analisando a fábrica, fila manual e radar de evolução.",
             model_alias=FAST_MODEL,
         )
 
-        opportunity = await asyncio.to_thread(_pick_db_opportunity, db)
+        opportunity = manual_opp
+        if opportunity is None:
+            opportunity = await asyncio.to_thread(_pick_db_opportunity, db)
+        if opportunity is None and office_priorities:
+            opportunity = await asyncio.to_thread(
+                diagnose_office_opportunities, repo, db, priorities=office_priorities,
+            )
         if opportunity is None and allow_live_study:
             try:
                 await asyncio.wait_for(
                     run_study_cycle(
-                        db, sandbox, sources=study_sources, max_items_per_cycle=2, interval_seconds=0,
+                        db,
+                        sandbox,
+                        sources=study_sources,
+                        max_items_per_cycle=1,
+                        interval_seconds=0 if study_sources is not None else 2700,
                     ),
-                    timeout=35.0,
+                    timeout=25.0,
                 )
             except _RELAY_ERRORS as err:
                 logger.warning("Radar ao vivo falhou durante garimpo (%s).", type(err).__name__)
@@ -1261,15 +1314,20 @@ def build_relay_app(
             if part.text
         ]
         evolvable_skill, baseline = await asyncio.to_thread(_skill_needs_evolution, db)
+        if evolvable_skill is None and opp.get("skill_name") in SKILL_TARGETS:
+            evolvable_skill = str(opp["skill_name"])
+        preferred_route = str(opp.get("preferred_route") or "").strip().lower()
         prompt = (
             "Retorne APENAS um JSON com: `verdict` ('SALVAR' | 'PULAR' | 'SÓ REFERÊNCIA'), "
-            "`route` ('coder' | 'evolution'), `objective` (str), `module_name` (snake_case str), "
+            "`route` ('coder' | 'office_tool' | 'evolution' | 'new_skill' | 'agent_proposal'), "
+            "`objective` (str), `module_name` (snake_case str), "
             "`out_of_scope` (list[str]), `constraints` (list[str]), "
             "`acceptance_criteria` (list[str]), `risks` (list[str]), `reason` (str).\n"
+            f"Prioridades self_build: {list(office_priorities)}\n"
             f"Regra Scout: {scout_skill[:900]}\n"
             f"Oportunidade: {json.dumps(opp, ensure_ascii=False)}\n"
             f"Já implementado no relay anteriormente: {dup_in_memory}\n"
-            f"Skill candidata para evolution (<0.97): {evolvable_skill} (baseline={baseline})\n"
+            f"Skill candidata para evolution (<0.97 ou auto-auditoria): {evolvable_skill} (baseline={baseline})\n"
             f"Memórias relacionadas: {json.dumps(hints, ensure_ascii=False)}"
         )
         _monitor_prompt(TRIAGE_MODEL, prompt)
@@ -1280,11 +1338,16 @@ def build_relay_app(
             verdict = "SALVAR"
         if dup_in_memory and verdict == "SALVAR":
             verdict = "PULAR"
-        route = str(parsed.get("route") or "coder").strip().lower()
-        if route not in {"coder", "evolution"}:
+        valid_routes = {"coder", "office_tool", "evolution", "new_skill", "agent_proposal"}
+        raw_route = str(parsed.get("route") or "").strip().lower()
+        route = raw_route if raw_route in valid_routes else ""
+        if (not route or route == "coder") and preferred_route in {"new_skill", "agent_proposal", "office_tool", "evolution"}:
+            if opp.get("source_kind") in {"self_audit", "manual_task"}:
+                route = preferred_route
+        if not route:
             route = "coder"
         if route == "evolution" and evolvable_skill is None:
-            route = "coder"
+            route = "office_tool" if opp.get("source_kind") in {"self_audit", "manual_task"} else "coder"
         objective = str(parsed.get("objective") or opp.get("problem") or title).strip()
         module_name = _safe_module_slug(
             str(parsed.get("module_name") or opp.get("module_name") or "relay_solution"),
@@ -1293,7 +1356,9 @@ def build_relay_app(
         triage_data = {
             "verdict": verdict,
             "route": route,
-            "skill_name": evolvable_skill,
+            "skill_name": evolvable_skill or opp.get("proposed_skill_name"),
+            "proposed_agent_name": str(parsed.get("proposed_agent_name") or opp.get("proposed_agent_name") or ""),
+            "proposed_agent_alias": str(parsed.get("proposed_agent_alias") or opp.get("proposed_agent_alias") or FAST_MODEL),
             "objective": objective,
             "module_name": module_name,
             "out_of_scope": list(parsed.get("out_of_scope") or ["Não alterar branch main nem AGENTS.md"]),
@@ -1361,19 +1426,28 @@ def build_relay_app(
                 "verdict": verdict,
             }
 
-        async def _empty_search(_query: str, _limit: int) -> list[str]:
-            return []
+        async def _active_search(query_str: str, limit_count: int) -> list[str]:
+            if not allow_live_study:
+                return []
+            return await search_external_knowledge(query_str, limit_count, db_path=db)
 
         async def _safe_fetch(url: str) -> str:
             if iter_fetcher is not None:
                 return await iter_fetcher(url)
             try:
-                async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                async with httpx.AsyncClient(
+                    timeout=10.0,
+                    follow_redirects=False,
+                    headers={"User-Agent": "ChasingFknMoney-Research/1.0"},
+                ) as client:
                     resp = await client.get(url)
                     resp.raise_for_status()
                     return resp.text[:12000]
             except (httpx.HTTPError, OSError, TimeoutError):
                 return f"<article>{opp.get('problem', title)}</article>"
+
+        if not seed_urls and allow_live_study and opp.get("search_query"):
+            seed_urls = await _active_search(str(opp["search_query"]), 2)
 
         has_custom_research = any(cb is not None for cb in (iter_model_call, iter_search_backend, iter_fetcher))
         all_known, cached_sources, local_synthesis = await asyncio.to_thread(
@@ -1393,13 +1467,16 @@ def build_relay_app(
             for part in (entry.content.parts or [])
             if part.text
         ]
+        specialist_hints = await asyncio.to_thread(consult_promoted_specialists, repo, db, topic)
         if not has_custom_research and all_known:
             hint_suffix = f"\nMemórias relacionadas: {'; '.join(mem_hints)}" if mem_hints else ""
+            spec_suffix = f"\nEspecialistas internos: {'; '.join(specialist_hints)}" if specialist_hints else ""
             research_data = {
-                "synthesis": f"{local_synthesis}{hint_suffix}"[:1500],
+                "synthesis": f"{local_synthesis}{hint_suffix}{spec_suffix}"[:1500],
                 "sources": cached_sources,
+                "specialists_consulted": specialist_hints,
                 "rounds_completed": 0,
-                "facts_count": len(cached_sources) + len(mem_hints),
+                "facts_count": len(cached_sources) + len(mem_hints) + len(specialist_hints),
             }
         else:
             try:
@@ -1411,7 +1488,7 @@ def build_relay_app(
                     depth=2,
                     max_parallel_fetches=2,
                     model_call=_relay_iter_model,
-                    search_backend=iter_search_backend or _empty_search,
+                    search_backend=iter_search_backend or _active_search,
                     fetcher=_safe_fetch,
                 )
                 synthesis = iter_result.synthesis
@@ -1422,26 +1499,32 @@ def build_relay_app(
                     or "não há fatos verificados" in lowered
                 ):
                     synthesis = local_synthesis
+                if specialist_hints:
+                    synthesis = f"{synthesis}\nEspecialistas internos: {'; '.join(specialist_hints)}"
                 research_data = {
                     "synthesis": synthesis[:1500],
                     "sources": list(iter_result.sources or cached_sources),
+                    "specialists_consulted": specialist_hints,
                     "rounds_completed": iter_result.rounds_completed,
-                    "facts_count": len(iter_result.distilled_facts),
+                    "facts_count": len(iter_result.distilled_facts) + len(specialist_hints),
                 }
             except _RELAY_ERRORS as err:
                 logger.warning("IterResearch usou resumo contextual após falha (%s).", type(err).__name__)
                 research_data = {
                     "synthesis": local_synthesis[:1200],
                     "sources": cached_sources,
+                    "specialists_consulted": specialist_hints,
                     "rounds_completed": 0,
-                    "facts_count": 0,
+                    "facts_count": len(specialist_hints),
                 }
 
-        target_exec = "evolution" if triage.get("route") == "evolution" else "coder"
-        target_alias = FAST_MODEL if target_exec == "evolution" else CODE_MODEL
+        chosen_route = str(triage.get("route") or "coder")
+        target_exec = chosen_route if chosen_route in {"evolution", "new_skill", "agent_proposal", "office_tool"} else "coder"
+        desk_owner = "evolution" if target_exec == "evolution" else "coder"
+        target_alias = FAST_MODEL if target_exec in {"evolution", "agent_proposal"} else CODE_MODEL
         await _pause_step()
         await _publish_handoff(
-            ticket_id, "pesquisador", target_exec,
+            ticket_id, "pesquisador", desk_owner,
             stage=target_exec, status="trabalhando",
             summary=f"IterResearch concluído ({research_data['facts_count']} fatos) -> {target_exec}.",
             expected_locked_by="pesquisador", ticket_title=title,
@@ -1521,8 +1604,9 @@ def build_relay_app(
             dedupe_key=f"{ticket_id}:4:coder:{attempt}:revisor",
             model_alias=FAST_MODEL, from_status="aguardando_revisao",
         )
+        effective_route = "office_tool" if triage.get("route") == "office_tool" else "coder"
         return {
-            "route": "coder",
+            "route": effective_route,
             "project_dir": str(project_dir),
             "branch": branch,
             "module_name": module_name,
@@ -1534,13 +1618,131 @@ def build_relay_app(
             "pytest_detail": pytest_detail,
         }
 
+    @node(name="relay_new_skill", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def new_skill_node(node_input: dict[str, Any]) -> dict[str, Any]:
+        ticket_id = node_input["ticket_id"]
+        opp = node_input["opportunity"]
+        triage = node_input["triage"]
+        research = node_input["research"]
+        attempt = int(node_input["attempt"])
+        feedback = str(node_input.get("feedback") or "")
+        title = str(opp.get("title") or ticket_id)
+        desired_slug = normalize_skill_slug(
+            str(triage.get("skill_name") or opp.get("proposed_skill_name") or triage.get("module_name") or "office-custom-skill")
+        )
+        project_dir = await asyncio.to_thread(_ensure_sandbox_project, sandbox, ticket_id, title)
+        feedback_block = f"\nCORRIJA ESTES BLOQUEIOS ANTERIORES:\n{feedback}\n" if feedback else ""
+        prompt = (
+            "Retorne APENAS um JSON válido com as chaves `skill_name` (kebab-case), "
+            "`description` (str até 200 chars), `body` (markdown conciso com 3-5 regras operacionais práticas, "
+            "100..2000 chars, sem bypass/segredos) e `compact_body` (resumo em 3 linhas para fallback 4B).\n"
+            f"Skill alvo: {desired_slug}\n"
+            f"Objetivo: {triage.get('objective') or opp.get('problem') or title}\n"
+            f"Pesquisa: {str(research.get('synthesis') or '')[:1000]}\n"
+            f"{feedback_block}"
+        )
+        _monitor_prompt(CODE_MODEL, prompt)
+        raw = await asyncio.to_thread(llm, CODE_MODEL, coder_skill, prompt)
+        parsed = _extract_json_object(raw) or {}
+        try:
+            staged = await asyncio.to_thread(
+                stage_new_skill,
+                project_dir,
+                repo,
+                skill_name=str(parsed.get("skill_name") or desired_slug),
+                description=str(parsed.get("description") or opp.get("proposed_skill_description") or title),
+                body=str(parsed.get("body") or ""),
+                compact_body=str(parsed.get("compact_body") or ""),
+            )
+        except ValueError as err:
+            staged = {
+                "route": "new_skill",
+                "skill_name": desired_slug,
+                "description": str(opp.get("proposed_skill_description") or title),
+                "skill_file": "",
+                "compact_file": "",
+                "skill_content": "",
+                "compact_content": "",
+                "pytest_ok": False,
+                "pytest_detail": f"Validação de skill falhou: {err}",
+            }
+        await _pause_step()
+        await _publish_handoff(
+            ticket_id, "coder", "revisor",
+            stage="revisor", status="trabalhando",
+            summary=f"Nova skill {staged['skill_name']} enviada para revisão ({staged['pytest_detail']}).",
+            expected_locked_by="coder", ticket_title=title,
+            attempt=attempt,
+            dedupe_key=f"{ticket_id}:4:new_skill:{attempt}:revisor",
+            model_alias=FAST_MODEL, from_status="aguardando_revisao",
+        )
+        return {**staged, "project_dir": str(project_dir)}
+
+    @node(name="relay_agent_proposal", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
+    async def agent_proposal_node(node_input: dict[str, Any]) -> dict[str, Any]:
+        ticket_id = node_input["ticket_id"]
+        opp = node_input["opportunity"]
+        triage = node_input["triage"]
+        research = node_input["research"]
+        attempt = int(node_input["attempt"])
+        feedback = str(node_input.get("feedback") or "")
+        title = str(opp.get("title") or ticket_id)
+        desired_name = str(triage.get("proposed_agent_name") or opp.get("proposed_agent_name") or triage.get("module_name") or "especialista_holding")
+        desired_alias = str(triage.get("proposed_agent_alias") or opp.get("proposed_agent_alias") or FAST_MODEL)
+        project_dir = await asyncio.to_thread(_ensure_sandbox_project, sandbox, ticket_id, title)
+        feedback_block = f"\nCORRIJA ESTES BLOQUEIOS ANTERIORES:\n{feedback}\n" if feedback else ""
+        prompt = (
+            "Retorne APENAS um JSON válido com as chaves `name` (snake_case a-z0-9_), "
+            "`model_alias` ('holding-triage-free' | 'holding-fast-free' | 'holding-code-free' | 'holding-media-free'), "
+            "`description` (1 frase clara do papel do especialista) e `instruction` (regras objetivas, entradas/saídas "
+            "e limites estritos respeitando guardrails, sem mencionar comandos fast_path isolados como pytest puro).\n"
+            f"Especialista sugerido: {desired_name} (alias={desired_alias})\n"
+            f"Objetivo: {triage.get('objective') or opp.get('problem') or title}\n"
+            f"Pesquisa: {str(research.get('synthesis') or '')[:1000]}\n"
+            f"{feedback_block}"
+        )
+        _monitor_prompt(FAST_MODEL, prompt)
+        raw = await asyncio.to_thread(llm, FAST_MODEL, agent_factory_skill, prompt)
+        parsed = _extract_json_object(raw) or {}
+        try:
+            staged = await asyncio.to_thread(
+                stage_agent_proposal,
+                project_dir,
+                repo,
+                db,
+                name=str(parsed.get("name") or desired_name),
+                model_alias=str(parsed.get("model_alias") or desired_alias),
+                description=str(parsed.get("description") or opp.get("proposed_agent_description") or title),
+                instruction=str(parsed.get("instruction") or opp.get("proposed_agent_instruction") or ""),
+            )
+        except ValueError as err:
+            staged = {
+                "route": "agent_proposal",
+                "agent_spec": {},
+                "generated_dir": "",
+                "pytest_ok": False,
+                "pytest_detail": f"Validação AgentSpec falhou: {err}",
+            }
+        await _pause_step()
+        await _publish_handoff(
+            ticket_id, "coder", "revisor",
+            stage="revisor", status="trabalhando",
+            summary=f"Proposta de especialista enviada para revisão ({staged['pytest_detail']}).",
+            expected_locked_by="coder", ticket_title=title,
+            attempt=attempt,
+            dedupe_key=f"{ticket_id}:4:agent_proposal:{attempt}:revisor",
+            model_alias=FAST_MODEL, from_status="aguardando_revisao",
+        )
+        return {**staged, "project_dir": str(project_dir)}
+
     @node(name="relay_evolution", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
     async def evolution_node(node_input: dict[str, Any]) -> dict[str, Any]:
         ticket_id = node_input["ticket_id"]
         opp = node_input["opportunity"]
         triage = node_input["triage"]
         title = str(opp.get("title") or ticket_id)
-        skill_name = str(triage.get("skill_name") or SKILL_ORDER[0])
+        raw_skill = str(triage.get("skill_name") or SKILL_ORDER[0])
+        skill_name = raw_skill if raw_skill in SKILL_TARGETS else SKILL_ORDER[0]
         structured_client = None
         if caller is not None:
             def _caller_structured(schema, prompt_text: str):
@@ -1570,6 +1772,14 @@ def build_relay_app(
             min_overlap=0.80,
             db_path=db,
         )
+        evolved_content = ""
+        if evo.accepted and evo.branch:
+            try:
+                evolved_content = await asyncio.to_thread(
+                    _git_sandbox, repo, "show", f"{evo.branch}:{job.skill_path.as_posix()}"
+                )
+            except RuntimeError:
+                evolved_content = ""
         await _pause_step()
         await _publish_handoff(
             ticket_id, "evolution", "revisor",
@@ -1582,6 +1792,7 @@ def build_relay_app(
         return {
             "route": "evolution",
             "skill_name": skill_name,
+            "skill_content": evolved_content,
             "accepted": evo.accepted,
             "branch": evo.branch,
             "baseline": evo.baseline,
@@ -1608,7 +1819,70 @@ def build_relay_app(
                 "approved": report.verdict == "approved",
                 "blocking_findings": [f"{f.filename}:{f.line} {f.code}: {f.message}" for f in report.findings],
                 "requires_pytest": True,
+                "pytest_ok": True,
+                "pytest_detail": candidate.get("pytest_detail", ""),
                 "summary": report.summary,
+            }
+
+        if route == "new_skill":
+            pytest_ok = bool(candidate.get("pytest_ok"))
+            pytest_detail = str(candidate.get("pytest_detail") or "")
+            skill_doc = str(candidate.get("skill_content") or "")
+            secret_hits = scan_text(skill_doc)
+            prompt = (
+                "Retorne APENAS um JSON com: `approved` (bool), `blocking_findings` (list[str]), "
+                "`requires_pytest` (bool), `summary` (str).\n"
+                f"Resultado pytest: ok={pytest_ok} ({pytest_detail})\n"
+                f"Segredos: {len(secret_hits)}\n"
+                f"Nova SKILL.md ({candidate.get('skill_name')}):\n```markdown\n{skill_doc[:2400]}\n```"
+            )
+            _monitor_prompt(FAST_MODEL, prompt)
+            raw = await asyncio.to_thread(llm, FAST_MODEL, reviewer_skill, prompt)
+            rev = _extract_json_object(raw) or {"approved": False, "blocking_findings": ["JSON inválido."], "summary": "JSON inválido."}
+            blocking = [str(x) for x in (rev.get("blocking_findings") or []) if str(x).strip()]
+            if secret_hits:
+                blocking.append("Segredo detectado na SKILL.md.")
+            if not pytest_ok:
+                blocking.append(f"pytest: {pytest_detail}")
+            approved = bool(rev.get("approved") is True and pytest_ok and not secret_hits and skill_doc.strip())
+            return {
+                "approved": approved,
+                "blocking_findings": blocking,
+                "requires_pytest": True,
+                "pytest_ok": pytest_ok,
+                "pytest_detail": pytest_detail,
+                "summary": str(rev.get("summary") or ("Nova skill aprovada." if approved else "; ".join(blocking[:2]))),
+            }
+
+        if route == "agent_proposal":
+            pytest_ok = bool(candidate.get("pytest_ok"))
+            pytest_detail = str(candidate.get("pytest_detail") or "")
+            spec_obj = candidate.get("agent_spec") or {}
+            spec_json = json.dumps(spec_obj, ensure_ascii=False, indent=2)
+            secret_hits = scan_text(spec_json)
+            prompt = (
+                "Retorne APENAS um JSON com: `approved` (bool), `blocking_findings` (list[str]), "
+                "`requires_pytest` (bool), `summary` (str).\n"
+                f"Resultado smoke pytest: ok={pytest_ok} ({pytest_detail})\n"
+                f"Segredos: {len(secret_hits)}\n"
+                f"AgentSpec proposto:\n```json\n{spec_json[:2400]}\n```"
+            )
+            _monitor_prompt(FAST_MODEL, prompt)
+            raw = await asyncio.to_thread(llm, FAST_MODEL, reviewer_skill, prompt)
+            rev = _extract_json_object(raw) or {"approved": False, "blocking_findings": ["JSON inválido."], "summary": "JSON inválido."}
+            blocking = [str(x) for x in (rev.get("blocking_findings") or []) if str(x).strip()]
+            if secret_hits:
+                blocking.append("Segredo detectado no AgentSpec.")
+            if not pytest_ok or not spec_obj:
+                blocking.append(f"pytest/spec: {pytest_detail}")
+            approved = bool(rev.get("approved") is True and pytest_ok and not secret_hits and bool(spec_obj))
+            return {
+                "approved": approved,
+                "blocking_findings": blocking,
+                "requires_pytest": True,
+                "pytest_ok": pytest_ok,
+                "pytest_detail": pytest_detail,
+                "summary": str(rev.get("summary") or ("Especialista aprovado." if approved else "; ".join(blocking[:2]))),
             }
 
         project_dir = Path(candidate["project_dir"])
@@ -1683,7 +1957,7 @@ def build_relay_app(
 
         dod_ok = True
         commit_sha = ""
-        if candidate["route"] == "coder":
+        if candidate["route"] in {"coder", "office_tool"}:
             project_dir = Path(candidate["project_dir"])
             rel_files = [
                 Path(candidate["module_file"]).name,
@@ -1721,22 +1995,38 @@ def build_relay_app(
         )
         if task_run is None:
             raise RuntimeError("Não foi possível criar sessão RequestInput para aprovação.")
-        approval_payload = {
+        if candidate["route"] in {"coder", "office_tool"}:
+            file_list = [
+                Path(candidate["module_file"]).name,
+                Path(candidate["test_file"]).name,
+            ]
+        elif candidate["route"] in {"new_skill", "evolution"}:
+            file_list = [f"src/factory/skills/{candidate.get('skill_name', '')}/SKILL.md"]
+        else:
+            spec_name = str((candidate.get("agent_spec") or {}).get("name") or "")
+            file_list = [f"agents/{spec_name}/agent.py"]
+
+        approval_payload: dict[str, Any] = {
             "ticketId": ticket_id,
             "title": title,
             "route": candidate["route"],
             "branch": candidate.get("branch", ""),
             "commit": commit_sha,
             "sandboxProject": candidate.get("project_dir", ""),
-            "files": [
-                Path(candidate["module_file"]).name,
-                Path(candidate["test_file"]).name,
-            ] if candidate["route"] == "coder" else [candidate.get("skill_name", "")],
+            "files": file_list,
             "pytestDetail": review.get("pytest_detail", ""),
             "reviewSummary": review.get("summary", ""),
             "evidenceUrl": opp.get("evidence_url", ""),
             "researchSources": research.get("sources", []),
         }
+        if candidate["route"] in {"new_skill", "evolution"}:
+            approval_payload["skillName"] = candidate.get("skill_name", "")
+            approval_payload["skillDescription"] = candidate.get("description", "")
+            approval_payload["skillContent"] = candidate.get("skill_content", "")
+            approval_payload["compactContent"] = candidate.get("compact_content", "")
+        elif candidate["route"] == "agent_proposal":
+            approval_payload["agentSpec"] = candidate.get("agent_spec") or {}
+
         approval_id = await asyncio.to_thread(
             _record_panel_approval_sync,
             db,
@@ -1785,9 +2075,15 @@ def build_relay_app(
     async def orchestrate(ctx: Context) -> AsyncIterator[Event]:
         step1 = await ctx.run_node(estudioso_node)
         if step1["status"] != "ready":
-            payload_out = {"status": step1["status"], "ticket_id": step1.get("ticket_id", ""), "approved": False}
+            payload_out: dict[str, Any] = {
+                "status": step1["status"],
+                "ticket_id": step1.get("ticket_id", ""),
+                "approved": False,
+            }
             if step1.get("reason"):
                 payload_out["reason"] = step1["reason"]
+            if "pending_approvals" in step1:
+                payload_out["pending_approvals"] = step1["pending_approvals"]
             yield Event(output=payload_out)
             return
 
@@ -1836,11 +2132,47 @@ def build_relay_app(
                                 "triage": triage_out["triage"],
                             },
                         )
+                    elif target_exec == "new_skill":
+                        if returns_used > 0:
+                            await _desk_state(
+                                "coder", "trabalhando", ticket_id=ticket_id, ticket_title=title,
+                                stage="new_skill", summary=f"Ajustando nova skill ({returns_used}/{max_returns}).",
+                                model_alias=CODE_MODEL,
+                            )
+                        candidate = await ctx.run_node(
+                            new_skill_node,
+                            node_input={
+                                "ticket_id": ticket_id,
+                                "opportunity": opportunity,
+                                "triage": triage_out["triage"],
+                                "research": research_out["research"],
+                                "attempt": returns_used,
+                                "feedback": feedback,
+                            },
+                        )
+                    elif target_exec == "agent_proposal":
+                        if returns_used > 0:
+                            await _desk_state(
+                                "coder", "trabalhando", ticket_id=ticket_id, ticket_title=title,
+                                stage="agent_proposal", summary=f"Ajustando AgentSpec ({returns_used}/{max_returns}).",
+                                model_alias=FAST_MODEL,
+                            )
+                        candidate = await ctx.run_node(
+                            agent_proposal_node,
+                            node_input={
+                                "ticket_id": ticket_id,
+                                "opportunity": opportunity,
+                                "triage": triage_out["triage"],
+                                "research": research_out["research"],
+                                "attempt": returns_used,
+                                "feedback": feedback,
+                            },
+                        )
                     else:
                         if returns_used > 0:
                             await _desk_state(
                                 "coder", "trabalhando", ticket_id=ticket_id, ticket_title=title,
-                                stage="coder", summary=f"Corrigindo devolução {returns_used}/{max_returns}.",
+                                stage=target_exec, summary=f"Corrigindo devolução {returns_used}/{max_returns}.",
                                 model_alias=CODE_MODEL,
                             )
                         candidate = await ctx.run_node(
@@ -1864,7 +2196,7 @@ def build_relay_app(
                     if review["approved"]:
                         break
 
-                    if target_exec == "coder" and returns_used < max_returns:
+                    if target_exec in {"coder", "office_tool", "new_skill", "agent_proposal"} and returns_used < max_returns:
                         returns_used += 1
                         findings_text = "; ".join(review.get("blocking_findings") or ["Revisão solicitou ajustes."])
                         feedback = "\n".join(f"- {item}" for item in (review.get("blocking_findings") or []))

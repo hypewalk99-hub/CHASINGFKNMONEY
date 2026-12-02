@@ -169,6 +169,99 @@ export interface WorkspaceFileResponse {
   size: number
 }
 
+// ---- Onda 2: chat SSE, aprovações, tasks e heartbeats ----
+
+export type ChatStreamEvent =
+  | { type: 'session'; sessionId: string }
+  | { type: 'tool_call'; callId: string; toolName: string; args: unknown }
+  | { type: 'tool_result'; callId: string; toolName: string; result: unknown }
+  | { type: 'message'; role: string; text: string; partial?: boolean }
+  | {
+      type: 'needs_approval'
+      approvalId: string
+      toolName: string
+      summary: string
+      payload: unknown
+    }
+  | { type: 'done'; sessionId: string; status: string }
+  | { type: 'error'; code: string; detail: string }
+
+export interface ChatStreamRequest {
+  sessionId?: string
+  agentName: string
+  message: string
+}
+
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
+
+export interface Approval {
+  id: string
+  sessionId: string
+  agentName: string
+  toolName: string
+  summary: string
+  payload: unknown
+  status: ApprovalStatus
+  createdAt: string
+  decidedAt: string | null
+}
+
+export interface ApprovalDecisionResponse {
+  id: string
+  sessionId: string
+  status: ApprovalStatus
+  resumed: boolean
+  result: unknown
+}
+
+export type TaskStatus = 'todo' | 'in_progress' | 'blocked' | 'done'
+export type TaskPriority = 'low' | 'medium' | 'high'
+
+export interface Task {
+  id: string
+  title: string
+  description: string | null
+  status: TaskStatus
+  priority: TaskPriority
+  assignedAgent: string | null
+  lockedBy: string | null
+  lockedAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface TaskCreateInput {
+  title: string
+  description?: string
+  priority?: TaskPriority
+  assignedAgent?: string
+}
+
+export type TaskUpdateInput = Partial<
+  Pick<Task, 'title' | 'description' | 'status' | 'priority' | 'assignedAgent'>
+>
+
+export type HeartbeatTrigger = 'interval' | 'new_task' | 'mention' | 'manual' | 'approval_decision'
+
+export interface Heartbeat {
+  name: string
+  trigger: HeartbeatTrigger
+  schedule: string
+  agentName: string
+  enabled: boolean
+  maxTurns: number
+  timeoutSeconds: number
+  lastRunAt: string | null
+  lastStatus: string | null
+}
+
+export interface HeartbeatTriggerResponse {
+  name: string
+  triggered: boolean
+  status: string
+  triggeredAt: string
+}
+
 export class ApiError extends Error {
   status: number
   code: string
@@ -342,4 +435,126 @@ export const apiClient = {
       body: JSON.stringify({ fromPath, toPath }),
     })
   },
+
+  getApprovals(status: ApprovalStatus | 'all' = 'pending'): Promise<{ approvals: Approval[] }> {
+    return request<{ approvals: Approval[] }>(`/api/approvals?status=${status}`)
+  },
+
+  decideApproval(
+    approvalId: string,
+    decision: 'approve' | 'reject',
+    comment?: string,
+  ): Promise<ApprovalDecisionResponse> {
+    return request<ApprovalDecisionResponse>(`/api/approvals/${encodeURIComponent(approvalId)}`, {
+      method: 'POST',
+      requireToken: true,
+      body: JSON.stringify(comment ? { decision, comment } : { decision }),
+    })
+  },
+
+  getTasks(status?: TaskStatus): Promise<{ tasks: Task[] }> {
+    const query = status ? `?status=${status}` : ''
+    return request<{ tasks: Task[] }>(`/api/tasks${query}`)
+  },
+
+  createTask(input: TaskCreateInput): Promise<Task> {
+    return request<Task>('/api/tasks', {
+      method: 'POST',
+      requireToken: true,
+      body: JSON.stringify(input),
+    })
+  },
+
+  getTask(taskId: string): Promise<Task> {
+    return request<Task>(`/api/tasks/${encodeURIComponent(taskId)}`)
+  },
+
+  updateTask(taskId: string, patch: TaskUpdateInput): Promise<Task> {
+    return request<Task>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      requireToken: true,
+      body: JSON.stringify(patch),
+    })
+  },
+
+  getHeartbeats(): Promise<{ heartbeats: Heartbeat[] }> {
+    return request<{ heartbeats: Heartbeat[] }>('/api/heartbeats')
+  },
+
+  triggerHeartbeat(name: string): Promise<HeartbeatTriggerResponse> {
+    return request<HeartbeatTriggerResponse>(`/api/heartbeats/${encodeURIComponent(name)}/trigger`, {
+      method: 'POST',
+      requireToken: true,
+    })
+  },
+}
+
+/**
+ * Consome `POST /api/chat/stream` (SSE) via fetch + ReadableStream.
+ * Chama `onEvent` para cada frame `data: {...}`; encerra ao fim do stream ou ao abortar.
+ */
+export async function streamChat(
+  req: ChatStreamRequest,
+  onEvent: (event: ChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  })
+  if (inMemorySessionToken) headers.set('X-Factory-Token', inMemorySessionToken)
+
+  const response = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(req),
+    signal,
+  })
+
+  if (!response.ok || !response.body) {
+    let detail = `Erro HTTP ${response.status}`
+    let code = 'HTTP_ERROR'
+    try {
+      const payload = (await response.json()) as { detail?: string; code?: string }
+      if (payload.detail) detail = payload.detail
+      if (payload.code) code = payload.code
+    } catch {
+      // mantém mensagem padrão
+    }
+    throw new ApiError(response.status, code, detail)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  const flushLine = (rawLine: string) => {
+    const line = rawLine.replace(/\r$/, '')
+    if (!line.startsWith('data:')) return
+    const data = line.slice(5).trim()
+    if (!data) return
+    try {
+      onEvent(JSON.parse(data) as ChatStreamEvent)
+    } catch {
+      // ignora frame malformado
+    }
+  }
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newline = buffer.indexOf('\n')
+      while (newline >= 0) {
+        flushLine(buffer.slice(0, newline))
+        buffer = buffer.slice(newline + 1)
+        newline = buffer.indexOf('\n')
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer) flushLine(buffer)
+  } finally {
+    reader.releaseLock()
+  }
 }

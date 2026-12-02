@@ -1,0 +1,51 @@
+# Gatilhos (heartbeats) da fábrica CHASINGFKNMONEY.
+# trigger: interval | new_task | mention | manual | approval_decision
+# schedule: intervalo em segundos para "interval" (ex.: "86400s"); descritivo para os demais.
+heartbeats:
+  - name: backup-diario
+    trigger: interval
+    schedule: "86400s"
+    agentName: scheduler
+    enabled: true
+    maxTurns: 3
+    timeoutSeconds: 600
+
+  - name: estudioso-radar
+    trigger: interval
+    schedule: "2700s"
+    agentName: estudioso
+    enabled: true
+    maxTurns: 8
+    timeoutSeconds: 1800
+
+  - name: triage-inbox
+    trigger: new_task
+    schedule: "ao criar tarefa"
+    agentName: triage
+    enabled: true
+    maxTurns: 4
+    timeoutSeconds: 300
+
+  - name: mention-reviewer
+    trigger: mention
+    schedule: "ao ser mencionado"
+    agentName: reviewer
+    enabled: false
+    maxTurns: 6
+    timeoutSeconds: 900
+
+  - name: approval-resume
+    trigger: approval_decision
+    schedule: "após decisão de aprovação"
+    agentName: scheduler
+    enabled: true
+    maxTurns: 5
+    timeoutSeconds: 600
+
+  - name: pesquisa-manual
+    trigger: manual
+    schedule: "sob demanda"
+    agentName: research
+    enabled: true
+    maxTurns: 10
+    timeoutSeconds: 1200

@@ -214,7 +214,15 @@ def _decode(row: sqlite3.Row | None) -> Ticket | None:
 
 
 def _begin(connection: sqlite3.Connection) -> None:
-    connection.execute("BEGIN IMMEDIATE")
+    for attempt in range(10):
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as error:
+            msg = str(error).casefold()
+            if ("locked" not in msg and "busy" not in msg) or attempt == 9:
+                raise
+            time.sleep(min(0.4, 0.05 * (attempt + 1)))
 
 
 def _read_one(connection: sqlite3.Connection, ticket_id: str) -> Ticket | None:

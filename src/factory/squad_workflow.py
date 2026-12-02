@@ -134,7 +134,9 @@ def build_squad_app(
     repo = Path(repo_path).resolve()
     db = Path(db_path).resolve()
     llm = caller if caller is not None else default_llm_caller
-    transition_guard = StateTransitionGuard(db.parent / "state-transitions.jsonl")
+    locks_dir = db.parent / ".factory-locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    transition_guard = StateTransitionGuard(locks_dir / "state-transitions.jsonl")
     mission_ticket = hashlib.sha256(task_prompt.encode("utf-8")).hexdigest()[:24]
 
     triage_skill = _load_skill_body(repo, "holding-triage")
@@ -835,7 +837,9 @@ def build_relay_app(
     db = Path(db_path).resolve()
     sandbox = Path(sandbox_root).resolve() if sandbox_root is not None else (repo / "sandbox")
     llm = caller if caller is not None else default_llm_caller
-    transition_guard = StateTransitionGuard(db.parent / "state-transitions.jsonl")
+    locks_dir = db.parent / ".factory-locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    transition_guard = StateTransitionGuard(locks_dir / "state-transitions.jsonl")
 
     scout_skill = _load_scout_body(repo)
     triage_skill = _load_skill_body(repo, "holding-triage")
@@ -847,45 +851,127 @@ def build_relay_app(
         if step_pause_seconds > 0:
             await asyncio.sleep(step_pause_seconds)
 
+    async def _desk_state(
+        agent_name: str,
+        status: str,
+        *,
+        ticket_id: str = "",
+        ticket_title: str = "",
+        stage: str = "",
+        summary: str = "",
+        model_alias: str = "",
+    ) -> None:
+        def _sync() -> None:
+            set_agent_desk_state(
+                db, agent_name, status, ticket_id=ticket_id, ticket_title=ticket_title,
+                stage=stage, summary=summary, model_alias=model_alias,
+            )
+            _mirror_activity(db, agent_name, status, model_alias=model_alias, summary=ticket_title or summary)
+
+        await asyncio.to_thread(_sync)
+
+    async def _publish_handoff(
+        ticket_id: str,
+        from_agent: str,
+        to_agent: str,
+        *,
+        stage: str,
+        status: str,
+        summary: str,
+        expected_locked_by: str | None = None,
+        ticket_title: str = "",
+        payload_update: Mapping[str, Any] | None = None,
+        dedupe_key: str | None = None,
+        attempt: int = 0,
+        model_alias: str = "",
+        from_status: str = "livre",
+    ) -> None:
+        def _sync() -> None:
+            handoff_ticket(
+                db, ticket_id, from_agent, to_agent,
+                stage=stage, status=status, summary=summary,
+                expected_locked_by=expected_locked_by, ticket_title=ticket_title,
+                payload_update=payload_update, dedupe_key=dedupe_key,
+                attempt=attempt, model_alias=model_alias, from_status=from_status,
+            )
+            _mirror_activity(db, from_agent, from_status, summary=ticket_title or summary)
+            if to_agent in {"estudioso", "triagem", "pesquisador", "coder", "evolution", "revisor"}:
+                _mirror_activity(db, to_agent, status, model_alias=model_alias, summary=ticket_title or summary)
+
+        await asyncio.to_thread(_sync)
+
+    async def _finish_ticket(
+        ticket_id: str,
+        owner_agent: str,
+        *,
+        final_agent: str,
+        final_status: str,
+        stage: str,
+        summary: str,
+        ticket_title: str = "",
+        payload_update: Mapping[str, Any] | None = None,
+        dedupe_key: str | None = None,
+    ) -> None:
+        await asyncio.to_thread(
+            finish_relay_ticket,
+            db,
+            ticket_id,
+            owner_agent,
+            final_agent=final_agent,
+            final_status=final_status,
+            stage=stage,
+            summary=summary,
+            ticket_title=ticket_title,
+            payload_update=payload_update,
+            dedupe_key=dedupe_key,
+        )
+
     @node(name="relay_estudioso", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
     async def estudioso_node() -> dict[str, Any]:
         await initialize_db(db)
-        reclaim_stale_locks(db, ttl_seconds=lock_ttl_seconds)
-        active = get_active_ticket(db)
+        await asyncio.to_thread(reclaim_stale_locks, db, ttl_seconds=lock_ttl_seconds)
+        active = await asyncio.to_thread(get_active_ticket, db)
         if active is not None:
             return {"status": "busy", "ticket_id": active.id}
 
-        queued = checkout_single_active(db, "estudioso", ttl_seconds=lock_ttl_seconds)
+        queued = await asyncio.to_thread(
+            checkout_single_active, db, "estudioso", ttl_seconds=lock_ttl_seconds,
+        )
         if queued is not None:
             payload = queued.payload if isinstance(queued.payload, dict) else {"title": str(queued.payload)}
             title = str(payload.get("title") or queued.id)
-            set_agent_desk_state(
-                db, "estudioso", "trabalhando", ticket_id=queued.id, ticket_title=title,
-                stage="estudioso", summary=f"Retomando oportunidade da fila: {title}",
-                model_alias=FAST_MODEL,
-            )
-            _mirror_activity(db, "estudioso", "trabalhando", model_alias=FAST_MODEL, summary=title)
-            await _pause_step()
-            handoff_ticket(
-                db, queued.id, "estudioso", "triagem",
-                stage="triagem", status="trabalhando",
-                summary=f"Oportunidade encaminhada para triagem scout: {title}",
-                expected_locked_by="estudioso", ticket_title=title,
-                dedupe_key=f"{queued.id}:1:estudioso:triagem",
-                model_alias=TRIAGE_MODEL, from_status="livre",
-            )
-            _mirror_activity(db, "estudioso", "livre", summary=title)
-            _mirror_activity(db, "triagem", "trabalhando", model_alias=TRIAGE_MODEL, summary=title)
+            try:
+                await _desk_state(
+                    "estudioso", "trabalhando", ticket_id=queued.id, ticket_title=title,
+                    stage="estudioso", summary=f"Retomando oportunidade da fila: {title}",
+                    model_alias=FAST_MODEL,
+                )
+                await _pause_step()
+                await _publish_handoff(
+                    queued.id, "estudioso", "triagem",
+                    stage="triagem", status="trabalhando",
+                    summary=f"Oportunidade encaminhada para triagem scout: {title}",
+                    expected_locked_by="estudioso", ticket_title=title,
+                    dedupe_key=f"{queued.id}:1:estudioso:triagem",
+                    model_alias=TRIAGE_MODEL, from_status="livre",
+                )
+            except _RELAY_ERRORS as err:
+                await _finish_ticket(
+                    queued.id, "estudioso",
+                    final_agent="arquivo", final_status="livre", stage="erro_controlado",
+                    summary=f"Falha no encaminhamento ({type(err).__name__}); fila liberada.",
+                    ticket_title=title, dedupe_key=f"{queued.id}:err:estudioso:{type(err).__name__}",
+                )
+                raise
             return {"status": "ready", "ticket_id": queued.id, "opportunity": payload}
 
-        set_agent_desk_state(
-            db, "estudioso", "trabalhando", stage="estudioso",
+        await _desk_state(
+            "estudioso", "trabalhando", stage="estudioso",
             summary="Garimpando 1 oportunidade real no radar, memória e sandbox.",
             model_alias=FAST_MODEL,
         )
-        _mirror_activity(db, "estudioso", "trabalhando", model_alias=FAST_MODEL, summary="Garimpando oportunidade")
 
-        opportunity = _pick_db_opportunity(db)
+        opportunity = await asyncio.to_thread(_pick_db_opportunity, db)
         if opportunity is None and allow_live_study:
             try:
                 await asyncio.wait_for(
@@ -896,40 +982,46 @@ def build_relay_app(
                 )
             except _RELAY_ERRORS as err:
                 logger.warning("Radar ao vivo falhou durante garimpo (%s).", type(err).__name__)
-            opportunity = _pick_db_opportunity(db)
+            opportunity = await asyncio.to_thread(_pick_db_opportunity, db)
         if opportunity is None:
-            opportunity = _pick_sandbox_opportunity(db, sandbox)
+            opportunity = await asyncio.to_thread(_pick_sandbox_opportunity, db, sandbox)
         if opportunity is None:
-            set_agent_desk_state(db, "estudioso", "livre", stage="estudioso", summary="Nenhuma oportunidade nova disponível.")
-            _mirror_activity(db, "estudioso", "livre", summary="Sem novas oportunidades")
+            await _desk_state("estudioso", "livre", stage="estudioso", summary="Nenhuma oportunidade nova disponível.")
             return {"status": "idle", "reason": "no_opportunity"}
 
         ticket_id = f"t-{hashlib.sha256(opportunity['dedupe_key'].encode('utf-8')).hexdigest()[:12]}"
-        ticket, locked = enqueue_and_checkout_active(
+        ticket, locked = await asyncio.to_thread(
+            enqueue_and_checkout_active,
             db, opportunity, "estudioso",
             ticket_id=ticket_id, dedupe_key=opportunity["dedupe_key"], ttl_seconds=lock_ttl_seconds,
         )
         if ticket is None or not locked:
-            set_agent_desk_state(db, "estudioso", "livre", stage="estudioso", summary="Outro ticket já está ativo.")
-            _mirror_activity(db, "estudioso", "livre", summary="Aguardando ticket ativo")
+            await _desk_state("estudioso", "livre", stage="estudioso", summary="Outro ticket já está ativo.")
             return {"status": "busy", "ticket_id": ticket.id if ticket else ""}
 
         title = str(opportunity.get("title") or ticket.id)
-        set_agent_desk_state(
-            db, "estudioso", "trabalhando", ticket_id=ticket.id, ticket_title=title,
-            stage="estudioso", summary=f"Oportunidade garimpada: {title}", model_alias=FAST_MODEL,
-        )
-        await _pause_step()
-        handoff_ticket(
-            db, ticket.id, "estudioso", "triagem",
-            stage="triagem", status="trabalhando",
-            summary=f"Bastão passado para Triagem (scout): {title}",
-            expected_locked_by="estudioso", ticket_title=title,
-            dedupe_key=f"{ticket.id}:1:estudioso:triagem",
-            model_alias=TRIAGE_MODEL, from_status="livre",
-        )
-        _mirror_activity(db, "estudioso", "livre", summary=title)
-        _mirror_activity(db, "triagem", "trabalhando", model_alias=TRIAGE_MODEL, summary=title)
+        try:
+            await _desk_state(
+                "estudioso", "trabalhando", ticket_id=ticket.id, ticket_title=title,
+                stage="estudioso", summary=f"Oportunidade garimpada: {title}", model_alias=FAST_MODEL,
+            )
+            await _pause_step()
+            await _publish_handoff(
+                ticket.id, "estudioso", "triagem",
+                stage="triagem", status="trabalhando",
+                summary=f"Bastão passado para Triagem (scout): {title}",
+                expected_locked_by="estudioso", ticket_title=title,
+                dedupe_key=f"{ticket.id}:1:estudioso:triagem",
+                model_alias=TRIAGE_MODEL, from_status="livre",
+            )
+        except _RELAY_ERRORS as err:
+            await _finish_ticket(
+                ticket.id, "estudioso",
+                final_agent="arquivo", final_status="livre", stage="erro_controlado",
+                summary=f"Falha no encaminhamento ({type(err).__name__}); fila liberada.",
+                ticket_title=title, dedupe_key=f"{ticket.id}:err:estudioso:{type(err).__name__}",
+            )
+            raise
         return {"status": "ready", "ticket_id": ticket.id, "opportunity": opportunity}
 
     @node(name="relay_triage", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
@@ -952,7 +1044,7 @@ def build_relay_app(
             for part in (entry.content.parts or [])
             if part.text
         ]
-        evolvable_skill, baseline = _skill_needs_evolution(db)
+        evolvable_skill, baseline = await asyncio.to_thread(_skill_needs_evolution, db)
         prompt = (
             "Retorne APENAS um JSON com: `verdict` ('SALVAR' | 'PULAR' | 'SÓ REFERÊNCIA'), "
             "`route` ('coder' | 'evolution'), `objective` (str), `module_name` (snake_case str), "
@@ -996,18 +1088,18 @@ def build_relay_app(
         }
         await _pause_step()
         if verdict == "PULAR":
-            finish_relay_ticket(
-                db, ticket_id, "triagem",
+            await _finish_ticket(
+                ticket_id, "triagem",
                 final_agent="arquivo", final_status="livre", stage="triagem_pular",
                 summary=f"Scout descartou (PULAR): {triage_data['reason']}",
                 ticket_title=title, payload_update={"triage": triage_data},
                 dedupe_key=f"{ticket_id}:2:triagem:pular",
             )
-            _mirror_activity(db, "triagem", "livre", summary=f"PULAR: {title}")
+            await asyncio.to_thread(_mirror_activity, db, "triagem", "livre", summary=f"PULAR: {title}")
             return {"proceed": False, "triage": triage_data}
 
-        handoff_ticket(
-            db, ticket_id, "triagem", "pesquisador",
+        await _publish_handoff(
+            ticket_id, "triagem", "pesquisador",
             stage="pesquisador", status="trabalhando",
             summary=f"Scout={verdict} -> Pesquisador (IterResearch) para rota {route}.",
             expected_locked_by="triagem", ticket_title=title,
@@ -1015,8 +1107,6 @@ def build_relay_app(
             dedupe_key=f"{ticket_id}:2:triagem:pesquisador",
             model_alias=FAST_MODEL, from_status="livre",
         )
-        _mirror_activity(db, "triagem", "livre", summary=title)
-        _mirror_activity(db, "pesquisador", "trabalhando", model_alias=FAST_MODEL, summary=title)
         return {"proceed": True, "triage": triage_data}
 
     @node(name="relay_research", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
@@ -1104,8 +1194,8 @@ def build_relay_app(
         target_exec = "evolution" if triage.get("route") == "evolution" else "coder"
         target_alias = FAST_MODEL if target_exec == "evolution" else CODE_MODEL
         await _pause_step()
-        handoff_ticket(
-            db, ticket_id, "pesquisador", target_exec,
+        await _publish_handoff(
+            ticket_id, "pesquisador", target_exec,
             stage=target_exec, status="trabalhando",
             summary=f"IterResearch concluído ({research_data['facts_count']} fatos) -> {target_exec}.",
             expected_locked_by="pesquisador", ticket_title=title,
@@ -1113,8 +1203,6 @@ def build_relay_app(
             dedupe_key=f"{ticket_id}:3:pesquisador:{target_exec}",
             model_alias=target_alias, from_status="livre",
         )
-        _mirror_activity(db, "pesquisador", "livre", summary=title)
-        _mirror_activity(db, target_exec, "trabalhando", model_alias=target_alias, summary=title)
         return {"target_exec": target_exec, "research": research_data}
 
     @node(name="relay_coder", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
@@ -1177,8 +1265,8 @@ def build_relay_app(
             _run_sandbox_verification, project_dir, module_file, test_file,
         )
         await _pause_step()
-        handoff_ticket(
-            db, ticket_id, "coder", "revisor",
+        await _publish_handoff(
+            ticket_id, "coder", "revisor",
             stage="revisor", status="trabalhando",
             summary=f"Coder tent. {attempt + 1} enviou {module_file.name} para revisão ({pytest_detail}).",
             expected_locked_by="coder", ticket_title=title,
@@ -1186,8 +1274,6 @@ def build_relay_app(
             dedupe_key=f"{ticket_id}:4:coder:{attempt}:revisor",
             model_alias=FAST_MODEL, from_status="aguardando_revisao",
         )
-        _mirror_activity(db, "coder", "aguardando_revisao", model_alias=CODE_MODEL, summary=title)
-        _mirror_activity(db, "revisor", "trabalhando", model_alias=FAST_MODEL, summary=title)
         return {
             "route": "coder",
             "project_dir": str(project_dir),
@@ -1238,16 +1324,14 @@ def build_relay_app(
             db_path=db,
         )
         await _pause_step()
-        handoff_ticket(
-            db, ticket_id, "evolution", "revisor",
+        await _publish_handoff(
+            ticket_id, "evolution", "revisor",
             stage="revisor", status="trabalhando",
             summary=f"Evolution avaliou {skill_name} (accepted={evo.accepted}, branch={evo.branch}).",
             expected_locked_by="evolution", ticket_title=title,
             dedupe_key=f"{ticket_id}:4:evolution:revisor",
             model_alias=FAST_MODEL, from_status="aguardando_revisao",
         )
-        _mirror_activity(db, "evolution", "aguardando_revisao", model_alias=FAST_MODEL, summary=title)
-        _mirror_activity(db, "revisor", "trabalhando", model_alias=FAST_MODEL, summary=title)
         return {
             "route": "evolution",
             "skill_name": skill_name,
@@ -1436,8 +1520,8 @@ def build_relay_app(
         )
         await SQLiteMemoryService(db).add_session_to_memory(mem_session)
         await _pause_step()
-        finish_relay_ticket(
-            db, ticket_id, "revisor",
+        await _finish_ticket(
+            ticket_id, "revisor",
             final_agent="painel", final_status="aguardando_aprovacao",
             stage="aprovacoes_pendentes",
             summary=f"Enviado para Aprovações Pendentes ({approval_id[:8]}): {title}",
@@ -1445,9 +1529,9 @@ def build_relay_app(
             payload_update={"approval_id": approval_id, "commit": commit_sha},
             dedupe_key=f"{ticket_id}:99:revisor:painel",
         )
-        _mirror_activity(db, "coder", "livre", summary=title)
-        _mirror_activity(db, "evolution", "livre", summary=title)
-        _mirror_activity(db, "revisor", "aguardando_aprovacao", summary=approval_summary)
+        await asyncio.to_thread(_mirror_activity, db, "coder", "livre", summary=title)
+        await asyncio.to_thread(_mirror_activity, db, "evolution", "livre", summary=title)
+        await asyncio.to_thread(_mirror_activity, db, "revisor", "aguardando_aprovacao", summary=approval_summary)
         return {"approval_id": approval_id, "session_id": approval_session_id, "commit": commit_sha}
 
     @node(name="relay_orchestrator", rerun_on_resume=True, retry_config=RetryConfig(max_attempts=1))
@@ -1504,12 +1588,11 @@ def build_relay_app(
                         )
                     else:
                         if returns_used > 0:
-                            set_agent_desk_state(
-                                db, "coder", "trabalhando", ticket_id=ticket_id, ticket_title=title,
+                            await _desk_state(
+                                "coder", "trabalhando", ticket_id=ticket_id, ticket_title=title,
                                 stage="coder", summary=f"Corrigindo devolução {returns_used}/{max_returns}.",
                                 model_alias=CODE_MODEL,
                             )
-                            _mirror_activity(db, "coder", "trabalhando", model_alias=CODE_MODEL, summary=title)
                         candidate = await ctx.run_node(
                             coder_node,
                             node_input={
@@ -1536,8 +1619,8 @@ def build_relay_app(
                         findings_text = "; ".join(review.get("blocking_findings") or ["Revisão solicitou ajustes."])
                         feedback = "\n".join(f"- {item}" for item in (review.get("blocking_findings") or []))
                         await _pause_step()
-                        handoff_ticket(
-                            db, ticket_id, "revisor", "coder",
+                        await _publish_handoff(
+                            ticket_id, "revisor", "coder",
                             stage="coder_devolvido", status="devolvido",
                             summary=f"Devolvido ao Coder ({returns_used}/{max_returns}): {findings_text[:240]}",
                             expected_locked_by="revisor", ticket_title=title,
@@ -1546,13 +1629,12 @@ def build_relay_app(
                             dedupe_key=f"{ticket_id}:5:revisor:coder:{returns_used}",
                             model_alias=CODE_MODEL, from_status="livre",
                         )
-                        _mirror_activity(db, "revisor", "livre", summary=title)
-                        _mirror_activity(db, "coder", "devolvido", model_alias=CODE_MODEL, summary=findings_text)
                         continue
 
                     reason = "; ".join(review.get("blocking_findings") or ["Reprovado na revisão."])
                     try:
-                        record_durable_lesson(
+                        await asyncio.to_thread(
+                            record_durable_lesson,
                             db,
                             root_cause=f"Ticket {ticket_id} ({title}) reprovado após {returns_used} devoluções: {reason[:300]}",
                             fix_applied="Encerrado no Revisor para evitar loop infinito e liberar fila.",
@@ -1562,15 +1644,15 @@ def build_relay_app(
                         )
                     except ValueError:
                         pass
-                    finish_relay_ticket(
-                        db, ticket_id, "revisor",
+                    await _finish_ticket(
+                        ticket_id, "revisor",
                         final_agent="arquivo", final_status="livre", stage="revisor_rejeitado",
                         summary=f"Reprovado após {returns_used} voltas: {reason[:240]}",
                         ticket_title=title,
                         dedupe_key=f"{ticket_id}:98:revisor:rejeitado",
                     )
-                    _mirror_activity(db, "revisor", "livre", summary=reason)
-                    _mirror_activity(db, "coder", "livre", summary=title)
+                    await asyncio.to_thread(_mirror_activity, db, "revisor", "livre", summary=reason)
+                    await asyncio.to_thread(_mirror_activity, db, "coder", "livre", summary=title)
                     yield Event(output={
                         "status": "rejected",
                         "ticket_id": ticket_id,
@@ -1603,18 +1685,18 @@ def build_relay_app(
                     "approved": True,
                 })
             except _RELAY_ERRORS as err:
-                active = get_active_ticket(db)
+                active = await asyncio.to_thread(get_active_ticket, db)
                 if active is not None and active.id == ticket_id:
                     owner = active.locked_by or "estudioso"
-                    finish_relay_ticket(
-                        db, ticket_id, owner,
+                    await _finish_ticket(
+                        ticket_id, owner,
                         final_agent="arquivo", final_status="livre", stage="erro_controlado",
                         summary=f"Falha controlada ({type(err).__name__}); fila liberada.",
                         ticket_title=title,
                         dedupe_key=f"{ticket_id}:err:{type(err).__name__}",
                     )
                 for desk in ("estudioso", "triagem", "pesquisador", "coder", "evolution", "revisor"):
-                    _mirror_activity(db, desk, "livre")
+                    await asyncio.to_thread(_mirror_activity, db, desk, "livre")
                 raise
 
     return App(

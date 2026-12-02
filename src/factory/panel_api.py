@@ -434,13 +434,24 @@ def _public_session(row: sqlite3.Row, status: str) -> dict:
 
 
 async def _pending_sessions(db_path: Path, rows: list[sqlite3.Row]) -> set[tuple[str, str]]:
-    pending = {(item["user_id"], item["session_id"]) for item in await list_pending(db_path)} \
-        if any(row["task_status"] == "paused" for row in rows) else set()
+    paused_rows = [row for row in rows if row["task_status"] == "paused"]
+    pending: set[tuple[str, str]] = set()
+    known: set[tuple[str, str]] = set()
+    has_approvals_table = False
     if db_path.is_file():
         with _read_db(db_path) as conn:
             if "panel_approvals" in _tables(conn):
-                pending.update((row["user_id"], row["session_id"]) for row in conn.execute(
-                    "SELECT user_id,session_id FROM panel_approvals WHERE status='pending'"))
+                has_approvals_table = True
+                for row in conn.execute("SELECT user_id,session_id,status FROM panel_approvals"):
+                    key = (row["user_id"], row["session_id"])
+                    known.add(key)
+                    if row["status"] == "pending":
+                        pending.add(key)
+    if paused_rows and (
+        not has_approvals_table
+        or any((row["user_id"], row["id"]) not in known for row in paused_rows)
+    ):
+        pending.update((item["user_id"], item["session_id"]) for item in await list_pending(db_path))
     return pending
 
 

@@ -329,7 +329,7 @@ async def run_relay_once(
     try:
         with FileLock(locks / "relay.lock", timeout=0):
             now = time.time()
-            control = get_relay_control(db_path)
+            control = await asyncio.to_thread(get_relay_control, db_path)
             if not force and control.next_allowed_at > now:
                 remaining = round(control.next_allowed_at - now, 2)
                 return {
@@ -337,11 +337,12 @@ async def run_relay_once(
                     "cooldown_remaining": remaining,
                     "cycles_completed": control.cycles_completed,
                 }
-            active = get_active_ticket(db_path)
+            active = await asyncio.to_thread(get_active_ticket, db_path)
             if active is not None and active.locked_at and (now - active.locked_at) < 900.0:
                 return {"status": "busy", "ticket_id": active.id}
 
-            update_relay_control(
+            await asyncio.to_thread(
+                update_relay_control,
                 db_path,
                 last_cycle_started_at=now,
                 last_status="running",
@@ -364,7 +365,8 @@ async def run_relay_once(
                 backoff = max(cooldown, 60.0) if (
                     "429" in safe_err or "503" in safe_err or isinstance(error, CircuitOpenError)
                 ) else cooldown
-                update_relay_control(
+                await asyncio.to_thread(
+                    update_relay_control,
                     db_path,
                     last_cycle_finished_at=finished,
                     next_allowed_at=finished + backoff,
@@ -378,7 +380,8 @@ async def run_relay_once(
             status = str(outcome.get("status") or "completed")
             ticket_id = str(outcome.get("ticket_id") or "")
             effective_pause = cooldown if status != "busy" else min(cooldown, 5.0)
-            update_relay_control(
+            await asyncio.to_thread(
+                update_relay_control,
                 db_path,
                 last_cycle_finished_at=finished,
                 next_allowed_at=finished + effective_pause,
@@ -411,10 +414,11 @@ async def run_factory_loop(
     effective_backup = backup_dir or (db_path.parent / ".factory-locks" / "backups")
     if db_path.is_file():
         try:
-            reclaimed = reclaim_stale_locks(db_path, ttl_seconds=0.0)
-            relay_state = get_relay_control(db_path)
+            reclaimed = await asyncio.to_thread(reclaim_stale_locks, db_path, ttl_seconds=0.0)
+            relay_state = await asyncio.to_thread(get_relay_control, db_path)
             if reclaimed or relay_state.last_status == "running":
-                update_relay_control(
+                await asyncio.to_thread(
+                    update_relay_control,
                     db_path,
                     last_status="recovered" if relay_state.last_status == "running" else relay_state.last_status,
                     last_error="",

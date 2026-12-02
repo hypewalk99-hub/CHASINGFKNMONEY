@@ -286,11 +286,11 @@ async def test_iter_research_enforces_depth_breadth_parallel_cap_and_models(tmp_
 
 def test_second_brain_skills_and_holding_research_cleanup():
     expected = ("scout", "url-dump", "auto-research", "memory-hygiene", "harvest", "knowledge-consolidation")
-    index_data = json.loads((ROOT / ".agents/skills/index.json").read_text(encoding="utf-8"))
+    index_data = json.loads((ROOT / "src/factory/skills/index.json").read_text(encoding="utf-8"))
     by_name = {entry["name"]: entry for entry in index_data["skills"]}
 
     for name in expected:
-        skill_dir = ROOT / ".agents/skills" / name
+        skill_dir = ROOT / "src/factory/skills" / name
         skill_md = skill_dir / "SKILL.md"
         compact_md = skill_dir / "SKILL.compact.md"
         assert skill_md.is_file()
@@ -300,7 +300,7 @@ def test_second_brain_skills_and_holding_research_cleanup():
         assert count_file_tokens(skill_md) < 1500
         assert count_file_tokens(compact_md) <= 450
         assert by_name[name]["hasCompact"] is True
-        assert by_name[name]["source"] == "agents"
+        assert by_name[name]["source"] == "factory"
 
     research_skill = (ROOT / "src/factory/skills/holding-research/SKILL.md").read_text(encoding="utf-8")
     numbered_lines = [line for line in research_skill.splitlines() if line[:2] in {"1.", "2.", "3.", "4.", "5."}]

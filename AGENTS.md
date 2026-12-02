@@ -1,6 +1,8 @@
 # AGENTS.md — Contrato Permanente do Projeto
 
-Este documento define as regras obrigatórias e permanentes para todos os agentes, subagentes e colaboradores neste repositório.
+Este documento define as regras obrigatórias e permanentes exclusivamente para os **engenheiros externos sob demanda** (Codex Cloud e Antigravity Desktop) quando acionados pelo operador neste repositório.
+
+> **Separação de Almas e Skills:** `AGENTS.md` e `.agents/skills/` pertencem apenas ao Codex/Antigravity (não fazem parte da esteira 24/7). A alma, o modo operacional (`self_build`) e as skills próprias dos agentes autônomos 24/7 vivem isolados em `config/office_soul.yaml` e `src/factory/skills/`.
 
 ## 1. Fluxo de Agentes
 - **Codex Cloud (Construtor Principal):** cria branch `feat/*`, usa subagentes para implementação + testes e abre Pull Request (PR).

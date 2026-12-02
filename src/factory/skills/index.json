@@ -1,0 +1,100 @@
+{
+  "skills": [
+    {
+      "name": "agent-factory",
+      "source": "factory",
+      "path": "src/factory/skills/agent-factory/SKILL.md",
+      "description": "Cria agentes especializados com modelos e controles obrigatórios da fábrica.",
+      "hasReferences": false,
+      "hasCompact": false
+    },
+    {
+      "name": "auto-research",
+      "source": "factory",
+      "path": "src/factory/skills/auto-research/SKILL.md",
+      "description": "Deep Research em até 2 rodadas limpas (breadth=3, depth=2) com fontes rastreáveis por URL.",
+      "hasReferences": false,
+      "hasCompact": true
+    },
+    {
+      "name": "harvest",
+      "source": "factory",
+      "path": "src/factory/skills/harvest/SKILL.md",
+      "description": "Captura lições duráveis em staging e promove para memória definitiva só via RequestInput.",
+      "hasReferences": false,
+      "hasCompact": true
+    },
+    {
+      "name": "holding-coder",
+      "source": "factory",
+      "path": "src/factory/skills/holding-coder/SKILL.md",
+      "description": "Implementa mudanças confinadas e as verifica antes da conclusão.",
+      "hasReferences": false,
+      "hasCompact": true
+    },
+    {
+      "name": "holding-estudioso",
+      "source": "factory",
+      "path": "src/factory/skills/holding-estudioso/SKILL.md",
+      "description": "Pesquisa contínua para evolução dos parceiros triagem, pesquisador, coder, revisor, agent-factory e workflows. Não at...",
+      "hasReferences": false,
+      "hasCompact": true
+    },
+    {
+      "name": "holding-research",
+      "source": "factory",
+      "path": "src/factory/skills/holding-research/SKILL.md",
+      "description": "Pesquisa tarefas aprovadas e fundamenta hipóteses com evidências verificáveis.",
+      "hasReferences": false,
+      "hasCompact": false
+    },
+    {
+      "name": "holding-reviewer",
+      "source": "factory",
+      "path": "src/factory/skills/holding-reviewer/SKILL.md",
+      "description": "Revisa mudanças de forma estritamente somente leitura antes de uma proposta.",
+      "hasReferences": false,
+      "hasCompact": true
+    },
+    {
+      "name": "holding-triage",
+      "source": "factory",
+      "path": "src/factory/skills/holding-triage/SKILL.md",
+      "description": "Triggers: classificação e roteamento de tarefas. Guards: comandos exatos pytest, git status e healthcheck seguem cami...",
+      "hasReferences": false,
+      "hasCompact": true
+    },
+    {
+      "name": "knowledge-consolidation",
+      "source": "factory",
+      "path": "src/factory/skills/knowledge-consolidation/SKILL.md",
+      "description": "Reescreve o topo Compiled Truth mantendo o histórico imutável abaixo de <!-- timeline -->.",
+      "hasReferences": false,
+      "hasCompact": true
+    },
+    {
+      "name": "memory-hygiene",
+      "source": "factory",
+      "path": "src/factory/skills/memory-hygiene/SKILL.md",
+      "description": "Auditoria semanal de fatos de ambiente marcando last_verified, stale e contradições.",
+      "hasReferences": false,
+      "hasCompact": true
+    },
+    {
+      "name": "scout",
+      "source": "factory",
+      "path": "src/factory/skills/scout/SKILL.md",
+      "description": "Triagem anti-hype (SALVAR | PULAR | SÓ REFERÊNCIA) consultando a memória local antes de extrair.",
+      "hasReferences": false,
+      "hasCompact": true
+    },
+    {
+      "name": "url-dump",
+      "source": "factory",
+      "path": "src/factory/skills/url-dump/SKILL.md",
+      "description": "Extração em 1 chamada ADD-only com deduplicação determinística por hash/URL em CPU.",
+      "hasReferences": false,
+      "hasCompact": true
+    }
+  ]
+}

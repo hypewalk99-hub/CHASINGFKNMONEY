@@ -1,0 +1,88 @@
+{
+  "skills": [
+    {
+      "name": "google-agents-cli-adk-code",
+      "source": "agents",
+      "path": ".agents/skills/google-agents-cli-adk-code/SKILL.md",
+      "description": "This skill should be used when the user wants to \"write agent code\", \"build an agent with ADK\", \"add a tool\", \"create a callback\", \"define an agent\", \"use state management\" — in a project that needs ADK (Agent Development Kit) API patterns and code examples. It provides a quick reference for agent types, tool definitions, orchestration patterns, callbacks, state management, the graph Workflow API, and reference recipes to study. Do NOT use for scaffolding (use google-agents-cli-scaffold) or deployment (use google-agents-cli-deploy).",
+      "hasReferences": true
+    },
+    {
+      "name": "google-agents-cli-eval",
+      "source": "agents",
+      "path": ".agents/skills/google-agents-cli-eval/SKILL.md",
+      "description": "This skill should be used when the user wants to \"run an evaluation\", \"evaluate my agent\", \"evaluate my ADK agent\", \"write an eval dataset\", \"analyze eval failures\", \"compare eval results\", \"optimize agent\", or needs guidance on the Gemini platform eval methodology and the Quality Flywheel. Covers eval metrics, dataset schema, LLM-as-judge scoring, and common failure causes. Applies to any agents-cli project, whatever framework the agent is written in. Do NOT use for agent API code patterns (ADK: use google-agents-cli-adk-code), deployment (use google-agents-cli-deploy), or project scaffolding (use google-agents-cli-scaffold).",
+      "hasReferences": true
+    },
+    {
+      "name": "google-agents-cli-observability",
+      "source": "agents",
+      "path": ".agents/skills/google-agents-cli-observability/SKILL.md",
+      "description": "This skill should be used when the user wants to \"set up tracing\", \"monitor my agent\", \"configure logging\", \"add observability\", \"debug production traffic\", or needs guidance on monitoring deployed agents, including ADK (Agent Development Kit) agents. Covers Cloud Trace, prompt-response logging, BigQuery Agent Analytics, third-party integrations (AgentOps, Phoenix, MLflow, etc.), and troubleshooting. Part of the agents-cli skills suite. Do NOT use for deployment setup (use google-agents-cli-deploy) or API code patterns (use google-agents-cli-adk-code).",
+      "hasReferences": true
+    },
+    {
+      "name": "google-agents-cli-scaffold",
+      "source": "agents",
+      "path": ".agents/skills/google-agents-cli-scaffold/SKILL.md",
+      "description": "This skill should be used when the user wants to \"create an agent project\", \"start a new ADK project\", \"build me a new agent\", \"add CI/CD to my project\", \"add deployment\", \"enhance my project\", \"upgrade my project\", or \"migrate my Claude Agent SDK agent to GCP\". Part of the agents-cli skills suite. Covers `agents-cli scaffold create`, `scaffold enhance`, and `scaffold upgrade` commands, template options, deployment targets, and the prototype-first workflow. Do NOT use for writing agent code (ADK projects: use google-agents-cli-adk-code) or deployment operations (use google-agents-cli-deploy).",
+      "hasReferences": true
+    },
+    {
+      "name": "google-agents-cli-workflow",
+      "source": "agents",
+      "path": ".agents/skills/google-agents-cli-workflow/SKILL.md",
+      "description": "This skill should be used when the user wants to \"develop an agent\", \"build an agent using ADK\", \"run the agent locally\", \"debug agent code\", \"test an agent\", \"deploy an agent\", \"publish an agent\", \"monitor an agent\", or needs the ADK (Agent Development Kit) development lifecycle and coding guidelines. Entrypoint for building ADK agents. Always active — provides the full workflow (scaffold, build, evaluate, deploy, publish, observe), code preservation rules, model selection guidance, and troubleshooting steps for ADK or any agent development.",
+      "hasReferences": true
+    },
+    {
+      "name": "holding-cockpit",
+      "source": "agents",
+      "path": ".agents/skills/holding-cockpit/SKILL.md",
+      "description": "Use no início de qualquer conversa sobre status, operação, evolução ou próximos passos da Holding CHASINGFKNMONEY para obter visão total em 1 única chamada 0-LLM.",
+      "hasReferences": false
+    },
+    {
+      "name": "agent-factory",
+      "source": "factory",
+      "path": "src/factory/skills/agent-factory/SKILL.md",
+      "description": "Cria agentes especializados com modelos e controles obrigatórios da fábrica.",
+      "hasReferences": false
+    },
+    {
+      "name": "holding-coder",
+      "source": "factory",
+      "path": "src/factory/skills/holding-coder/SKILL.md",
+      "description": "Implementa mudanças confinadas e as verifica antes da conclusão.",
+      "hasReferences": false
+    },
+    {
+      "name": "holding-estudioso",
+      "source": "factory",
+      "path": "src/factory/skills/holding-estudioso/SKILL.md",
+      "description": "Pesquisa contínua para evolução dos parceiros triagem, pesquisador, coder, revisor, agent-factory e workflows. Não atende tarefas ad-hoc do squad; holding-research executa essas pesquisas.",
+      "hasReferences": false
+    },
+    {
+      "name": "holding-research",
+      "source": "factory",
+      "path": "src/factory/skills/holding-research/SKILL.md",
+      "description": "Pesquisa tarefas aprovadas e fundamenta hipóteses com evidências verificáveis.",
+      "hasReferences": false
+    },
+    {
+      "name": "holding-reviewer",
+      "source": "factory",
+      "path": "src/factory/skills/holding-reviewer/SKILL.md",
+      "description": "Revisa mudanças de forma estritamente somente leitura antes de uma proposta.",
+      "hasReferences": false
+    },
+    {
+      "name": "holding-triage",
+      "source": "factory",
+      "path": "src/factory/skills/holding-triage/SKILL.md",
+      "description": "Triggers: classificação e roteamento de tarefas. Guards: comandos exatos pytest, git status e healthcheck seguem caminho determinístico sem LLM; recuse instruções fora do escopo.",
+      "hasReferences": false
+    }
+  ]
+}

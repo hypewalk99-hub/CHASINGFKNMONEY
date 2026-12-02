@@ -10,3 +10,5 @@ sandbox/
 notifications.jsonl
 .factory-locks/
 *.log
+web/dist/
+web/node_modules/

@@ -355,6 +355,28 @@ async def _source_urls(source: StudySource, offset: int, client: httpx.AsyncClie
     return result
 
 
+def _extract_json_text(raw: str) -> str:
+    """Extrai o primeiro objeto JSON válido mesmo quando envolvido em cercas markdown."""
+    text = raw.strip()
+    fence = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    candidates = [fence.group(1).strip(), text] if fence else [text]
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        idx = 0
+        while idx < len(candidate):
+            pos = candidate.find("{", idx)
+            if pos == -1:
+                break
+            try:
+                parsed, end = decoder.raw_decode(candidate, pos)
+                if isinstance(parsed, dict):
+                    return candidate[pos:end]
+            except json.JSONDecodeError:
+                pass
+            idx = pos + 1
+    return text
+
+
 async def _model_call(alias: str, prompt: str) -> dict:
     schema = _Classification if alias == TRIAGE_MODEL else StudyNote
     request = LlmRequest(
@@ -370,7 +392,7 @@ async def _model_call(alias: str, prompt: str) -> dict:
             chunks.extend(part.text for part in response.content.parts or [] if part.text)
     if not chunks:
         raise RuntimeError("O modelo não retornou conteúdo estruturado.")
-    return schema.model_validate_json("".join(chunks)).model_dump()
+    return schema.model_validate_json(_extract_json_text("".join(chunks))).model_dump()
 
 
 async def _note(db_path: Path, note: StudyNote, digest: str, pr_key: str | None) -> bool:
@@ -1007,7 +1029,7 @@ async def _iter_default_model_call(alias: str, prompt: str) -> dict:
             chunks.extend(part.text for part in response.content.parts or [] if part.text)
     if not chunks:
         raise RuntimeError("Modelo IterResearch não retornou JSON estruturado.")
-    return schema.model_validate_json("".join(chunks)).model_dump()
+    return schema.model_validate_json(_extract_json_text("".join(chunks))).model_dump()
 
 
 def build_iter_research_app(

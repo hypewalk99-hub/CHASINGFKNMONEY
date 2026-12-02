@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -25,7 +26,7 @@ from pydantic import ValidationError
 from .agent_factory import AgentSpec
 from .guardrails import _has_injection
 from .llm import CODE_MODEL, DEFAULT_LITELLM_BASE_URL, FAST_MODEL, TRIAGE_MODEL
-from .telemetry_budget import track_model_call
+from .telemetry_budget import CircuitOpenError, track_model_call
 
 LlmCaller = Callable[[str, str, str], str]
 
@@ -95,56 +96,71 @@ def validate_skill_integrity(skill_name: str, skill_file: Path) -> tuple[bool, s
 
 
 def default_llm_caller(model_alias: str, system_instruction: str, user_prompt: str) -> str:
-    """Chama o proxy LiteLLM local via HTTP síncrono com timeout acima da janela de retry do proxy."""
+    """Chama o proxy LiteLLM local via HTTP síncrono com fallback de aliases e respeito a 429/503."""
     api_key = os.getenv("LITELLM_API_KEY", "").strip()
     if not api_key:
         raise ValueError("Defina LITELLM_API_KEY para executar o benchmark ao vivo.")
     base_url = (os.getenv("LITELLM_BASE_URL") or DEFAULT_LITELLM_BASE_URL).rstrip("/")
-    aliases_to_try = [model_alias]
-    if model_alias == FAST_MODEL:
-        aliases_to_try.append(TRIAGE_MODEL)
+    if model_alias == CODE_MODEL:
+        aliases_to_try = [CODE_MODEL, FAST_MODEL, TRIAGE_MODEL]
+    elif model_alias == FAST_MODEL:
+        aliases_to_try = [FAST_MODEL, TRIAGE_MODEL]
+    elif model_alias == TRIAGE_MODEL:
+        aliases_to_try = [TRIAGE_MODEL, FAST_MODEL]
     else:
-        aliases_to_try.append(model_alias)
+        aliases_to_try = [model_alias]
 
-    last_error: Exception | None = None
+    last_error: BaseException | None = None
     wants_json = "Retorne APENAS um JSON" in user_prompt
     for candidate_alias in aliases_to_try:
-        body_dict: dict[str, Any] = {
-            "model": candidate_alias,
-            "messages": [
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.0,
-            "stream": False,
-            "max_tokens": 2048,
-        }
-        if wants_json:
-            body_dict["response_format"] = {"type": "json_object"}
-        payload = json.dumps(body_dict).encode("utf-8")
-        req = urllib.request.Request(
-            f"{base_url}/chat/completions",
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-            method="POST",
-        )
-        try:
-            with track_model_call(candidate_alias) as call:
-                with urllib.request.urlopen(req, timeout=65.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    call.observe(data.get("model"), getattr(resp, "headers", None), usage=data.get("usage"))
-            choices = data.get("choices") or []
-            content = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
-            if not content:
-                last_error = RuntimeError("Conteúdo vazio retornado pelo modelo.")
-                continue
-            return content
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
-            last_error = err
-            continue
+        for use_json_mode in ([True, False] if wants_json else [False]):
+            body_dict: dict[str, Any] = {
+                "model": candidate_alias,
+                "messages": [
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.0,
+                "stream": False,
+                "max_tokens": 2048,
+            }
+            if use_json_mode:
+                body_dict["response_format"] = {"type": "json_object"}
+            payload = json.dumps(body_dict).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/chat/completions",
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                },
+                method="POST",
+            )
+            try:
+                with track_model_call(candidate_alias) as call:
+                    with urllib.request.urlopen(req, timeout=65.0) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        call.observe(data.get("model"), getattr(resp, "headers", None), usage=data.get("usage"))
+                choices = data.get("choices") or []
+                content = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
+                if not content:
+                    last_error = RuntimeError("Conteúdo vazio retornado pelo modelo.")
+                    break
+                return content
+            except urllib.error.HTTPError as err:
+                last_error = err
+                if err.code == 400 and use_json_mode:
+                    continue
+                if err.code in {429, 503}:
+                    raw_retry = err.headers.get("retry-after") if err.headers else None
+                    delay = 1.5
+                    if isinstance(raw_retry, str) and raw_retry.strip().isdecimal():
+                        delay = min(max(0.5, float(raw_retry.strip())), 5.0)
+                    time.sleep(delay)
+                break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, CircuitOpenError, RuntimeError) as err:
+                last_error = err
+                break
     raise RuntimeError(
         f"Falha ao chamar LiteLLM ({model_alias}): {type(last_error).__name__}"
     ) from last_error

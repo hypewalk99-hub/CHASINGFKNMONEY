@@ -5,6 +5,7 @@ import {
   Bot,
   BookOpen,
   BrainCircuit,
+  Building2,
   Coins,
   FolderCode,
   HeartPulse,
@@ -21,6 +22,7 @@ interface LayoutProps {
 
 const navItems = [
   { to: '/', label: 'Visão Geral', icon: Activity },
+  { to: '/office', label: 'Escritório', icon: Building2 },
   { to: '/chat', label: 'Chat', icon: MessagesSquare },
   { to: '/agents', label: 'Agentes', icon: Bot },
   { to: '/tasks', label: 'Tarefas', icon: KanbanSquare },

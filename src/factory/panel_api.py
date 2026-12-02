@@ -15,11 +15,12 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -44,8 +45,17 @@ from .runner import (
     TaskAlreadyDecidedError, TaskNotFoundError, _read_workflow_progress,
     _task_lock, run_task,
 )
+from .scheduler import _load_dotenv_if_present, run_factory_loop, run_relay_once
 from .secrets_scanner import mask_secrets
 from .telemetry_budget import alias_cooldown_active, get_office_activity, open_model_usage
+from .ticket_inbox import (
+    OFFICE_DESK_ROLES,
+    get_active_ticket,
+    get_office_desks,
+    get_relay_control,
+    list_recent_handoffs,
+    mark_approval_resolved_in_office,
+)
 from .workflow import APP_NAME, WITH_AGENTS_STATE_KEY, WITH_ESTUDIOSO_STATE_KEY, build_app, open_session_service
 from google.adk.runners import Runner
 from google.adk.agents.run_config import RunConfig, StreamingMode
@@ -60,7 +70,9 @@ _AGENT_NAMES = {
     "triagem": "triage", "triagem_agent": "triage", "triage_agent": "triage",
     "pesquisador": "research", "pesquisador_agent": "research", "research_agent": "research",
     "revisor": "reviewer", "revisor_agent": "reviewer", "reviewer_agent": "reviewer",
-    "estudioso_agent": "estudioso", "coder_free_agent": "coder", "coder_agent": "coder",
+    "estudioso": "estudioso", "estudioso_agent": "estudioso",
+    "coder_free_agent": "coder", "coder_agent": "coder",
+    "evolution": "evolution",
     "agent_factory": "agent-factory", "approval_workflow": "factory",
 }
 _CORE_AGENTS = {
@@ -68,6 +80,7 @@ _CORE_AGENTS = {
     "research": ("Pesquisa e verificação de evidências", FAST_MODEL, "holding-research"),
     "estudioso": ("Estudo contínuo e memória", FAST_MODEL, "holding-estudioso"),
     "coder": ("Implementação controlada e testes", CODE_MODEL, "holding-coder"),
+    "evolution": ("Evolução de skills com holdout", FAST_MODEL, "evolution"),
     "reviewer": ("Revisão e portões de qualidade", FAST_MODEL, "holding-reviewer"),
     "agent-factory": ("Propostas de novos especialistas", "", "agent-factory"),
     "scheduler": ("Recuperação de sessões e agendamento", "", None),
@@ -112,6 +125,10 @@ class TaskPatch(BaseModel):
     status: Literal["todo", "in_progress", "blocked", "done"] | None = None
     priority: Literal["low", "medium", "high"] | None = None
     assignedAgent: str | None = Field(default=None, max_length=120)
+
+
+class OfficeCycleRequest(BaseModel):
+    force: bool = True
 
 
 def _open_wal(db_path: Path) -> sqlite3.Connection:
@@ -417,13 +434,24 @@ def _public_session(row: sqlite3.Row, status: str) -> dict:
 
 
 async def _pending_sessions(db_path: Path, rows: list[sqlite3.Row]) -> set[tuple[str, str]]:
-    pending = {(item["user_id"], item["session_id"]) for item in await list_pending(db_path)} \
-        if any(row["task_status"] == "paused" for row in rows) else set()
+    paused_rows = [row for row in rows if row["task_status"] == "paused"]
+    pending: set[tuple[str, str]] = set()
+    known: set[tuple[str, str]] = set()
+    has_approvals_table = False
     if db_path.is_file():
         with _read_db(db_path) as conn:
             if "panel_approvals" in _tables(conn):
-                pending.update((row["user_id"], row["session_id"]) for row in conn.execute(
-                    "SELECT user_id,session_id FROM panel_approvals WHERE status='pending'"))
+                has_approvals_table = True
+                for row in conn.execute("SELECT user_id,session_id,status FROM panel_approvals"):
+                    key = (row["user_id"], row["session_id"])
+                    known.add(key)
+                    if row["status"] == "pending":
+                        pending.add(key)
+    if paused_rows and (
+        not has_approvals_table
+        or any((row["user_id"], row["id"]) not in known for row in paused_rows)
+    ):
+        pending.update((item["user_id"], item["session_id"]) for item in await list_pending(db_path))
     return pending
 
 
@@ -566,6 +594,92 @@ def _origin_matches(value: str, origins: set[str], *, referer: bool = False) -> 
         return False
 
 
+def _office_snapshot(db_path: Path, *, handoff_limit: int = 30) -> dict:
+    """Agrega o estado ao vivo das mesas, passagens de bastão e cadência sem criar banco."""
+    now = time.time()
+    desks_raw = get_office_desks(db_path)
+    handoffs_raw = list_recent_handoffs(db_path, limit=handoff_limit)
+    active_ticket = get_active_ticket(db_path)
+    relay = get_relay_control(db_path)
+
+    desks = []
+    for desk in desks_raw:
+        role_desc, default_model = OFFICE_DESK_ROLES.get(
+            desk.agent_name, ("Agente do escritório", desk.model_alias),
+        )
+        desks.append({
+            "agentName": mask_secrets(desk.agent_name),
+            "role": mask_secrets(role_desc),
+            "status": desk.status,
+            "ticketId": mask_secrets(desk.ticket_id) or None,
+            "ticketTitle": mask_secrets(desk.ticket_title) or None,
+            "stage": mask_secrets(desk.stage) or None,
+            "lastHandoffId": desk.last_handoff_id,
+            "lastHandoffSummary": mask_secrets(desk.last_handoff_summary),
+            "modelAlias": mask_secrets(desk.model_alias or default_model),
+            "updatedAt": desk.updated_at_iso or None,
+        })
+
+    handoffs = [
+        {
+            "id": item.id,
+            "ticketId": mask_secrets(item.ticket_id),
+            "ticketTitle": mask_secrets(item.ticket_title),
+            "fromAgent": mask_secrets(item.from_agent),
+            "toAgent": mask_secrets(item.to_agent),
+            "stage": mask_secrets(item.stage),
+            "status": item.status,
+            "summary": mask_secrets(item.summary),
+            "attempt": item.attempt,
+            "createdAt": item.created_at_iso,
+        }
+        for item in handoffs_raw
+    ]
+
+    ticket_json = None
+    if active_ticket is not None:
+        payload = active_ticket.payload if isinstance(active_ticket.payload, dict) else {}
+        ticket_json = {
+            "id": mask_secrets(active_ticket.id),
+            "title": mask_secrets(str(payload.get("title") or active_ticket.id)),
+            "stage": mask_secrets(str(payload.get("current_stage") or payload.get("stage") or "")),
+            "currentAgent": mask_secrets(str(payload.get("current_agent") or active_ticket.locked_by or "")),
+            "track": mask_secrets(str(payload.get("track") or "")),
+            "reviewReturns": int(payload.get("review_returns") or 0),
+            "status": active_ticket.status,
+            "updatedAt": _iso_time(active_ticket.updated_at),
+        }
+
+    cooldown_remaining = max(0, int(round(relay.next_allowed_at - now))) if relay.next_allowed_at > now else 0
+    return {
+        "desks": desks,
+        "handoffs": handoffs,
+        "activeTicket": ticket_json,
+        "relay": {
+            "lastStatus": relay.last_status,
+            "lastTicketId": mask_secrets(relay.last_ticket_id) or None,
+            "lastError": mask_secrets(relay.last_error) or None,
+            "cyclesCompleted": relay.cycles_completed,
+            "nextAllowedAt": _iso_time(relay.next_allowed_at) if relay.next_allowed_at > 0 else None,
+            "cooldownRemainingSeconds": cooldown_remaining,
+            "updatedAt": relay.updated_at_iso or None,
+        },
+    }
+
+
+def _office_digest(payload: Mapping) -> str:
+    relay = dict(payload.get("relay") or {})
+    relay.pop("cooldownRemainingSeconds", None)
+    stable = {
+        "active": payload.get("active", []),
+        "desks": payload.get("desks", []),
+        "handoffs": payload.get("handoffs", []),
+        "activeTicket": payload.get("activeTicket"),
+        "relay": relay,
+    }
+    return json.dumps(stable, ensure_ascii=False, sort_keys=True)
+
+
 def create_app(
     workspace_root: Path | str | None = None,
     *,
@@ -576,17 +690,68 @@ def create_app(
     port: int = 8080,
     health_transport: httpx.AsyncBaseTransport | None = None,
     chat_runner: Callable | None = None,
+    enable_background_relay: bool | None = None,
 ) -> FastAPI:
     """Cria o painel com workspace, banco e sondas injetáveis em testes."""
     root = Path(workspace_root or os.getenv("FACTORY_WORKSPACE_ROOT") or Path.cwd()).resolve()
+    running_under_pytest = "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules
+    if not running_under_pytest and not allow_test_host:
+        _load_dotenv_if_present(root)
     database = Path(db_path or os.getenv("FACTORY_DB_PATH") or "factory.db")
     database = (root / database).resolve()
     session_token = token if token is not None else os.getenv("FACTORY_PANEL_TOKEN") or secrets.token_urlsafe(32)
     if not session_token:
         raise ValueError("O token do painel não pode ser vazio.")
+    if enable_background_relay is not None:
+        should_run_relay = enable_background_relay
+    else:
+        should_run_relay = (
+            os.getenv("FACTORY_AUTO_RELAY", "1") == "1"
+            and not running_under_pytest
+            and not allow_test_host
+        )
     started = time.monotonic()
-    app = FastAPI(title="Factory Panel API", default_response_class=_JSON,
-                  docs_url=None, redoc_url=None, openapi_url=None)
+    manual_cycle_task: asyncio.Task[dict[str, object]] | None = None
+
+    @asynccontextmanager
+    async def lifespan(_fastapi_app: FastAPI) -> AsyncIterator[None]:
+        stop_event = asyncio.Event()
+        relay_task: asyncio.Task[None] | None = None
+        if should_run_relay:
+            _load_dotenv_if_present(root)
+            relay_task = asyncio.create_task(
+                run_factory_loop(
+                    database,
+                    office_root=root,
+                    sandbox_root=root / "sandbox",
+                    stop_event=stop_event,
+                ),
+                name="factory-living-office",
+            )
+        try:
+            yield
+        finally:
+            stop_event.set()
+            pending_tasks = [t for t in (relay_task, manual_cycle_task) if t is not None and not t.done()]
+            for pending_task in pending_tasks:
+                pending_task.cancel()
+            if pending_tasks:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*pending_tasks, return_exceptions=True),
+                        timeout=2.0,
+                    )
+                except TimeoutError:
+                    pass
+
+    app = FastAPI(
+        title="Factory Panel API",
+        default_response_class=_JSON,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     if port == 80:
         hosts |= {"127.0.0.1", "localhost"}
@@ -631,7 +796,7 @@ def create_app(
                 return _error(403, "INVALID_ORIGIN", "Invalid Origin")
             if (request.url.path.startswith("/api/workspace/")
                     or request.url.path == "/api/chat/stream"
-                    or request.url.path.startswith(("/api/approvals", "/api/tasks", "/api/heartbeats"))):
+                    or request.url.path.startswith(("/api/approvals", "/api/tasks", "/api/heartbeats", "/api/office"))):
                 supplied = request.headers.getlist("x-factory-token")
                 if len(supplied) != 1 or not hmac.compare_digest(supplied[0].encode(), session_token.encode()):
                     origin = request.headers.get("origin")
@@ -679,11 +844,72 @@ def create_app(
         return {"workspaceRoot": root.as_posix(), "sandboxDir": "sandbox", "protectedPaths": list(_PROTECTED_PATHS),
                 "blockSymlinksAndJunctions": True}
 
+    async def _active_snapshot() -> dict:
+        rows, office = await asyncio.gather(
+            asyncio.to_thread(_session_rows, database, active_only=True),
+            asyncio.to_thread(_office_snapshot, database),
+        )
+        pending = await _pending_sessions(database, rows)
+        active = await asyncio.to_thread(_active_runs, database, rows, pending)
+        return {"active": active, **office}
+
     @app.get("/api/agents/active")
     async def active_agents():
-        rows = await asyncio.to_thread(_session_rows, database, active_only=True)
-        pending = await _pending_sessions(database, rows)
-        return {"active": await asyncio.to_thread(_active_runs, database, rows, pending)}
+        return await _active_snapshot()
+
+    @app.get("/api/agents/active/stream")
+    async def active_agents_stream(request: Request, once: bool = False):
+        async def events() -> AsyncIterator[bytes]:
+            last_digest: str | None = None
+            last_keepalive = time.monotonic()
+            while True:
+                try:
+                    snapshot = await _active_snapshot()
+                except (OSError, sqlite3.Error, RuntimeError, ValueError, TimeoutError) as error:
+                    logger.warning("Falha ao consultar Escritório Vivo (%s).", mask_secrets(type(error).__name__))
+                    yield _sse({"type": "error", "code": "OFFICE_UNAVAILABLE", "detail": "Office stream unavailable"})
+                    return
+                digest = _office_digest(snapshot)
+                if digest != last_digest:
+                    last_digest = digest
+                    last_keepalive = time.monotonic()
+                    yield _sse({"type": "office_snapshot", **snapshot})
+                elif time.monotonic() - last_keepalive >= 15.0:
+                    last_keepalive = time.monotonic()
+                    yield b": keepalive\n\n"
+                if once or await request.is_disconnected():
+                    return
+                await asyncio.sleep(1.0)
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/api/office/cycle")
+    async def trigger_office_cycle(body: OfficeCycleRequest | None = None, force: bool = True):
+        nonlocal manual_cycle_task
+        effective_force = body.force if body is not None else force
+        if manual_cycle_task is not None and not manual_cycle_task.done():
+            return {"triggered": False, "status": "busy"}
+        if await asyncio.to_thread(get_active_ticket, database) is not None:
+            return {"triggered": False, "status": "busy"}
+
+        async def execute_cycle() -> dict[str, object]:
+            try:
+                return await run_relay_once(
+                    database,
+                    office_root=root,
+                    sandbox_root=root / "sandbox",
+                    force=effective_force,
+                )
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, TimeoutError) as error:
+                logger.warning("Disparo manual do Escritório falhou (%s).", mask_secrets(type(error).__name__))
+                return {"status": "error", "error": mask_secrets(type(error).__name__)}
+
+        manual_cycle_task = asyncio.create_task(execute_cycle(), name="office:manual-cycle")
+        return {"triggered": True, "status": "queued"}
 
     @app.get("/api/agents")
     def agents():
@@ -710,11 +936,12 @@ def create_app(
 
     @app.get("/api/overview")
     async def overview():
-        services, active_rows, recent_rows, activity, skills, count, cost = await asyncio.gather(
+        services, active_rows, recent_rows, activity, desks, skills, count, cost = await asyncio.gather(
             _service_health(health_transport),
             asyncio.to_thread(_session_rows, database, active_only=True),
             asyncio.to_thread(_session_rows, database),
             asyncio.to_thread(get_office_activity, database),
+            asyncio.to_thread(get_office_desks, database),
             asyncio.to_thread(_list_skills, root),
             asyncio.to_thread(_memory_count, database),
             asyncio.to_thread(_today_cost, database),
@@ -727,6 +954,7 @@ def create_app(
         )
         active_names = {row["agentName"] for row in active if row["status"] == "running"}
         active_names.update(_agent_name(row["agent_name"]) for row in activity if row["status"] == "working")
+        active_names.update(_agent_name(desk.agent_name) for desk in desks if desk.status == "trabalhando")
         recent = await asyncio.to_thread(
             lambda: [_public_session(row, _session_status(database, row, pending)) for row in recent_rows]
         )
@@ -824,6 +1052,13 @@ def create_app(
         if task_run is not None:
             with closing(_open_wal(database)) as conn, conn:
                 conn.execute("UPDATE panel_approvals SET result=? WHERE id=?", (result, approval_id))
+        await asyncio.to_thread(
+            mark_approval_resolved_in_office,
+            database,
+            row["session_id"],
+            decision,
+            f"Decisão humana ({decision}): {row['summary']}",
+        )
         return {"id": approval_id, "sessionId": mask_secrets(row["session_id"]),
                 "status": decision, "resumed": resumed, "result": result if resumed else None}
 

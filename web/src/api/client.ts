@@ -60,6 +60,73 @@ export interface ActiveAgentSession {
   updatedAt: string
 }
 
+export type OfficeDeskStatus =
+  | 'trabalhando'
+  | 'aguardando_revisao'
+  | 'devolvido'
+  | 'aguardando_aprovacao'
+  | 'livre'
+
+export interface OfficeDesk {
+  agentName: string
+  role: string
+  status: OfficeDeskStatus
+  ticketId: string | null
+  ticketTitle: string | null
+  stage: string | null
+  lastHandoffId: number | null
+  lastHandoffSummary: string
+  modelAlias: string
+  updatedAt: string | null
+}
+
+export interface OfficeHandoff {
+  id: number
+  ticketId: string
+  ticketTitle: string
+  fromAgent: string
+  toAgent: string
+  stage: string
+  status: OfficeDeskStatus
+  summary: string
+  attempt: number
+  createdAt: string
+}
+
+export interface OfficeActiveTicket {
+  id: string
+  title: string
+  stage: string
+  currentAgent: string
+  track: string
+  reviewReturns: number
+  status: string
+  updatedAt: string | null
+}
+
+export interface OfficeRelayStatus {
+  lastStatus: string
+  lastTicketId: string | null
+  lastError: string | null
+  cyclesCompleted: number
+  nextAllowedAt: string | null
+  cooldownRemainingSeconds: number
+  updatedAt: string | null
+}
+
+export interface ActiveAgentsResponse {
+  active: ActiveAgentSession[]
+  desks?: OfficeDesk[]
+  handoffs?: OfficeHandoff[]
+  activeTicket?: OfficeActiveTicket | null
+  relay?: OfficeRelayStatus
+}
+
+export interface OfficeStreamEvent extends ActiveAgentsResponse {
+  type: 'office_snapshot' | 'error'
+  detail?: string
+}
+
 export interface AgentSummary {
   name: string
   role: string
@@ -331,8 +398,16 @@ export const apiClient = {
     return request<WorkspaceSettingsResponse>('/api/settings/workspace')
   },
 
-  getActiveAgents(): Promise<{ active: ActiveAgentSession[] }> {
-    return request<{ active: ActiveAgentSession[] }>('/api/agents/active')
+  getActiveAgents(): Promise<ActiveAgentsResponse> {
+    return request<ActiveAgentsResponse>('/api/agents/active')
+  },
+
+  triggerOfficeCycle(force = true): Promise<{ triggered: boolean; status: string }> {
+    return request<{ triggered: boolean; status: string }>('/api/office/cycle', {
+      method: 'POST',
+      requireToken: true,
+      body: JSON.stringify({ force }),
+    })
   },
 
   getAgents(): Promise<{ agents: AgentSummary[] }> {
@@ -487,6 +562,36 @@ export const apiClient = {
       requireToken: true,
     })
   },
+}
+
+/**
+ * Inscreve no feed SSE ao vivo do Escritório (`/api/agents/active/stream`).
+ */
+export function subscribeOfficeStream(
+  onSnapshot: (event: OfficeStreamEvent) => void,
+  onConnectionChange?: (connected: boolean) => void,
+): () => void {
+  const source = new EventSource('/api/agents/active/stream')
+  source.onopen = () => {
+    onConnectionChange?.(true)
+  }
+  source.onmessage = (msg) => {
+    try {
+      const parsed = JSON.parse(msg.data) as OfficeStreamEvent
+      if (parsed.type === 'office_snapshot') {
+        onConnectionChange?.(true)
+        onSnapshot(parsed)
+      }
+    } catch {
+      // ignora frame malformado
+    }
+  }
+  source.onerror = () => {
+    onConnectionChange?.(false)
+  }
+  return () => {
+    source.close()
+  }
 }
 
 /**

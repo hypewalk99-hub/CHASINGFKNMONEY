@@ -548,7 +548,8 @@ def _skill_needs_evolution(db_path: Path) -> tuple[str | None, float]:
         if "lab_rounds" in tables:
             row = conn.execute(
                 """SELECT skill_name, holdout_baseline FROM lab_rounds
-                   WHERE accepted = 0 AND holdout_baseline < 0.97
+                   WHERE id IN (SELECT MAX(id) FROM lab_rounds GROUP BY skill_name)
+                     AND accepted = 0 AND holdout_baseline < 0.97
                    ORDER BY id DESC LIMIT 1"""
             ).fetchone()
             if row and row[0] in SKILL_TARGETS:

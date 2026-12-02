@@ -55,7 +55,7 @@ def _seed_radar_note(
             ),
         )
 from factory.scheduler import run_relay_once
-from factory.squad_workflow import run_relay_cycle
+from factory.squad_workflow import _skill_needs_evolution, run_relay_cycle
 from factory.ticket_inbox import (
     enqueue_and_checkout_active,
     finish_relay_ticket,
@@ -388,3 +388,26 @@ async def test_relay_cooldown_and_empty_db_safety(tmp_path: Path):
     assert outcome["status"] == "skipped"
     assert get_relay_control(db).cycles_completed >= 1
     assert all(d.status == "livre" for d in get_office_desks(db))
+
+
+def test_skill_needs_evolution_ignores_historical_low_baseline(tmp_path: Path):
+    db = _setup_workspace(tmp_path)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS lab_rounds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                skill_name TEXT NOT NULL,
+                holdout_baseline REAL NOT NULL,
+                accepted INTEGER NOT NULL
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO lab_rounds (skill_name, holdout_baseline, accepted) VALUES ('agent-factory', 0.65, 0)"
+        )
+        conn.execute(
+            "INSERT INTO lab_rounds (skill_name, holdout_baseline, accepted) VALUES ('agent-factory', 1.0, 0)"
+        )
+    skill, baseline = _skill_needs_evolution(db)
+    assert skill is None
+    assert baseline == 1.0
+

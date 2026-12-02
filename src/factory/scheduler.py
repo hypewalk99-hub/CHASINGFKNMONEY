@@ -8,19 +8,23 @@ import logging
 import math
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 
 import aiosqlite
 from filelock import FileLock, Timeout
 
+from .backup import create_backup
 from .db import SQLITE_TIMEOUT, initialize_db
 from .evolution import Analysis, EvolutionJob, EvolutionResult, Mutation, evolution_job_key, run_evolution
 from .runner import RUN_ERRORS
+from .secrets_scanner import mask_secrets, scan_text
 from .supervisor import recover_pending
 from .telemetry_budget import track_agent_cycle
 
@@ -45,7 +49,7 @@ def _git(repo: Path, *args: str) -> str:
         encoding="utf-8", errors="replace", timeout=30, check=False,
     )
     if process.returncode:
-        raise RuntimeError(f"Git falhou: {process.stderr.strip()}")
+        raise RuntimeError(f"Git falhou: {mask_secrets(process.stderr.strip())}")
     return process.stdout if "-z" in args else process.stdout.strip()
 
 
@@ -132,6 +136,20 @@ def _verify_proposal(job: EvolutionJob, result: EvolutionResult) -> None:
     changed = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", result.branch)
     if parent != head or changed.rstrip("\0") != skill.as_posix():
         raise ValueError("A branch da proposta foi alterada ou contém outras mudanças.")
+    if scan_text(_git(repo, "show", f"refs/heads/{result.branch}:{skill.as_posix()}")):
+        raise ValueError("A proposta contém um segredo.")
+
+
+def _daily_backup(
+    office: Path, db_path: Path, backup_dir: Path, *, keep_last: int, include_env: bool,
+) -> None:
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    # O nome só se torna visível após o manifesto e todos os arquivos serem publicados.
+    if any(snapshot.is_dir() and not snapshot.is_symlink() and not snapshot.is_junction()
+           and (snapshot / "manifest.json").is_file()
+           for snapshot in backup_dir.glob(f"factory-backup-{day}T*")):
+        return
+    create_backup(office, backup_dir, db_path=db_path, keep_last=keep_last, include_env=include_env)
 
 
 async def run_cycle(
@@ -141,6 +159,9 @@ async def run_cycle(
     office_root: Path,
     sandbox_root: Path | None = None,
     publisher: Publisher | None = None,
+    backup_dir: Path | None = None,
+    backup_keep_last: int = 7,
+    backup_include_env: bool = False,
 ) -> dict[str, int]:
     """Recupera sessões e avalia cada job uma vez por commit-base da skill."""
     db_path = Path(db_path).resolve()
@@ -193,6 +214,14 @@ async def run_cycle(
                     f"{summary['recovered']} recuperadas, {summary['evaluated']} avaliadas, "
                     f"{summary['published']} publicadas, {summary['skipped']} ignoradas, {summary['failed']} falhas."
                 )
+            if backup_dir is not None:
+                try:
+                    await asyncio.to_thread(
+                        _daily_backup, office, db_path, backup_dir,
+                        keep_last=backup_keep_last, include_env=backup_include_env,
+                    )
+                except (OSError, sqlite3.Error, ValueError) as error:
+                    logger.warning("Backup diário falhou (%s).", type(error).__name__)
     except Timeout:
         summary["skipped"] += len(jobs)
     return summary
@@ -214,7 +243,7 @@ def _publish_github(job: EvolutionJob, result: EvolutionResult) -> str:
         cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
     )
     if existing.returncode:
-        raise RuntimeError(f"Não foi possível consultar o PR: {existing.stderr.strip()}")
+        raise RuntimeError(f"Não foi possível consultar o PR: {mask_secrets(existing.stderr.strip())}")
     if existing.stdout.strip():
         return existing.stdout.strip()
     body = (f"Proposta para {job.skill_path.as_posix()}.\n\n"
@@ -228,7 +257,7 @@ def _publish_github(job: EvolutionJob, result: EvolutionResult) -> str:
             cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
         )
     if created.returncode:
-        raise RuntimeError(f"Não foi possível abrir o PR: {created.stderr.strip()}")
+        raise RuntimeError(f"Não foi possível abrir o PR: {mask_secrets(created.stderr.strip())}")
     return created.stdout.strip()
 
 
@@ -257,6 +286,9 @@ def _load_job(
 
 
 async def _serve(args: argparse.Namespace) -> int:
+    backup_dir = args.backup_dir
+    if backup_dir is None:
+        backup_dir = args.db.resolve().parent / ".factory-locks" / "backups"
     while True:
         job = _load_job(args.job, repo_path=args.office, db_path=args.db,
                         include_accepted=args.publish) if args.job else None
@@ -265,6 +297,9 @@ async def _serve(args: argparse.Namespace) -> int:
             summary = await run_cycle(
                 args.db, jobs, office_root=args.office, sandbox_root=args.sandbox,
                 publisher=publish_github if args.publish else None,
+                backup_dir=backup_dir,
+                backup_keep_last=args.backup_keep_last,
+                backup_include_env=args.backup_include_env,
             )
         if args.once:
             print(json.dumps(summary))
@@ -279,6 +314,9 @@ def main() -> None:
     parser.add_argument("--db", type=Path, default=Path("factory.db"))
     parser.add_argument("--office", type=Path, default=Path.cwd())
     parser.add_argument("--sandbox", type=Path)
+    parser.add_argument("--backup-dir", type=Path, help="Destino local dos snapshots diários.")
+    parser.add_argument("--backup-keep-last", type=int, default=7)
+    parser.add_argument("--backup-include-env", action="store_true")
     parser.add_argument(
         "--job", default=os.getenv("FACTORY_SCHEDULE_JOB"),
         help="Função modulo:funcao que retorna um EvolutionJob.",
@@ -296,6 +334,8 @@ def main() -> None:
         parser.error("--interval deve ser um número positivo de segundos.")
     if args.publish and not args.job:
         parser.error("--publish exige --job.")
+    if args.backup_keep_last < 1:
+        parser.error("--backup-keep-last deve ser pelo menos 1.")
     logging.basicConfig(level=logging.INFO)
     try:
         result = asyncio.run(_serve(args))

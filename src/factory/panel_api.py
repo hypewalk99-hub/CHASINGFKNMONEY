@@ -38,6 +38,7 @@ from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 from .benchmark_eval import parse_skill_document
 from .ceo_panel import list_pending
 from .db import SQLITE_TIMEOUT
+from .heartbeat_schema import HeartbeatsConfig, load_heartbeats_config
 from .llm import CODE_MODEL, DEFAULT_LITELLM_BASE_URL, FAST_MODEL, MEDIA_MODEL, TRIAGE_MODEL
 from .runner import (
     TaskAlreadyDecidedError, TaskNotFoundError, _read_workflow_progress,
@@ -301,37 +302,26 @@ def _heartbeat_defaults() -> list[dict]:
 
 def _read_heartbeats(root: Path, db_path: Path) -> list[dict]:
     path = root / "config" / "heartbeats.yaml"
-    entries = None
     if path.is_file():
-        value = yaml.safe_load(path.read_text(encoding="utf-8"))
-        if isinstance(value, dict):
-            entries = value.get("heartbeats")
-        elif isinstance(value, list):
-            entries = value
-    if not isinstance(entries, list):
-        entries = _heartbeat_defaults()
+        config = load_heartbeats_config(path)
+    else:
+        config = HeartbeatsConfig.model_validate({"heartbeats": _heartbeat_defaults()})
     result = []
     last = {}
     if db_path.is_file():
         with _read_db(db_path) as conn:
             if "panel_heartbeats" in _tables(conn):
                 last = {row["name"]: row for row in conn.execute("SELECT * FROM panel_heartbeats")}
-    triggers = {"interval", "new_task", "mention", "manual", "approval_decision"}
-    for item in entries:
-        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-            continue
-        name = item["name"]
-        trigger = item.get("trigger", "interval")
-        if trigger not in triggers:
-            continue
-        previous = last.get(name)
+    for item in config.heartbeats:
+        previous = last.get(item.name)
         result.append({
-            "name": mask_secrets(name), "trigger": trigger,
-            "schedule": item.get("schedule") if isinstance(item.get("schedule"), str) else None,
-            "agentName": mask_secrets(str(item.get("agentName", item.get("agent_name", "scheduler")))),
-            "enabled": item.get("enabled", True) is True,
-            "maxTurns": item.get("maxTurns", item.get("max_turns", 1)),
-            "timeoutSeconds": item.get("timeoutSeconds", item.get("timeout_seconds", 60)),
+            "name": mask_secrets(item.name),
+            "trigger": item.trigger,
+            "schedule": item.schedule,
+            "agentName": mask_secrets(item.agentName),
+            "enabled": item.enabled,
+            "maxTurns": item.maxTurns,
+            "timeoutSeconds": item.timeoutSeconds,
             "lastRunAt": previous["triggered_at"] if previous else None,
             "lastStatus": previous["last_status"] if previous else None,
         })

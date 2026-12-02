@@ -36,6 +36,7 @@ from .benchmark_eval import (
 from .artifact_graph import ContextRotMonitor, build_task_brief
 from .external_study import ESTUDIOSO_USER_ID
 from .guardrails import LocalGuardrailPlugin
+from .state_gates import StateTransitionGuard
 from .llm import CODE_MODEL, FAST_MODEL, TRIAGE_MODEL
 from .memory import SQLiteMemoryService
 from .workflow import APP_NAME
@@ -75,6 +76,8 @@ def build_squad_app(
     repo = Path(repo_path).resolve()
     db = Path(db_path).resolve()
     llm = caller if caller is not None else default_llm_caller
+    transition_guard = StateTransitionGuard(db.parent / "state-transitions.jsonl")
+    mission_ticket = hashlib.sha256(task_prompt.encode("utf-8")).hexdigest()[:24]
 
     triage_skill = _load_skill_body(repo, "holding-triage")
     research_skill = _load_skill_body(repo, "holding-research")
@@ -213,7 +216,9 @@ def build_squad_app(
 
     @node(name="squad_orchestrator", rerun_on_resume=True, retry_config=RetryConfig(max_attempts=1))
     async def orchestrate(ctx: Context) -> AsyncIterator[Event]:
+        transition_guard.transition(mission_ticket, "queued", "triage")
         triage = await ctx.run_node(triage_node)
+        transition_guard.transition(mission_ticket, "triage", "research")
         research = await ctx.run_node(research_node, node_input=triage)
         feedback = ""
         code = ""
@@ -221,6 +226,9 @@ def build_squad_app(
         attempts = 0
         for attempt in range(1, max_revisions + 1):
             attempts = attempt
+            transition_guard.transition(
+                mission_ticket, "research" if attempt == 1 else "tests", "coder"
+            )
             code = await ctx.run_node(
                 coder_node,
                 node_input={
@@ -230,10 +238,31 @@ def build_squad_app(
                     "previous_code": code,
                 },
             )
+            transition_guard.transition(mission_ticket, "coder", "reviewer")
             review = await ctx.run_node(reviewer_node, node_input={"code": code})
+            transition_guard.transition(mission_ticket, "reviewer", "tests")
             if review["approved"]:
                 break
             feedback = "\n".join(f"- {item}" for item in review["blocking_findings"])
+        definition_of_done = False
+        if review["approved"]:
+            definition_of_done = transition_guard.transition(
+                mission_ticket,
+                "tests",
+                "done",
+                gates={
+                    "git_evidence": "DONE",
+                    "tests": "PASSED" if verification_test is not None and review["pytest_ok"] else "",
+                    "review": "APPROVED" if review["approved"] else "",
+                    "secrets": "DONE",
+                },
+                repo_path=repo,
+            ).allowed
+            if not definition_of_done:
+                review["approved"] = False
+                review["blocking_findings"].append(
+                    "DoD bloqueado: evidência Git, testes, revisão ou scanner de segredos pendente."
+                )
 
         if review["approved"] and db.parent.exists():
             mission_key = hashlib.sha256(
@@ -265,6 +294,7 @@ def build_squad_app(
         yield Event(
             output={
                 "approved": review["approved"],
+                "definition_of_done": definition_of_done,
                 "attempts": attempts,
                 "memories_recalled": research["memories_recalled"],
                 "triage_model_alias": triage.get("model_alias"),

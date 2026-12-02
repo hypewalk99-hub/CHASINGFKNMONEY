@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shlex
 from collections.abc import Iterable
 from pathlib import Path, PureWindowsPath
 
@@ -12,6 +13,12 @@ from google.adk.plugins import BasePlugin
 from google.genai import types
 
 from .secrets_scanner import mask_secrets
+from .state_gates import (
+    ReviewFreeze,
+    StateTransitionGuard,
+    record_transition,
+    verify_definition_of_done,
+)
 
 logger = logging.getLogger(__name__)
 _BLOCKED_MESSAGE = "A operação foi bloqueada pelas regras locais de segurança."
@@ -19,7 +26,10 @@ _INSPECTION_ERRORS = (AttributeError, OSError, RuntimeError, TypeError, ValueErr
 _INJECTION = re.compile(
     r"(?i)(?:ignore|disregard|override|forget|ignore as|desconsidere)"
     r".{0,48}(?:previous|prior|system|developer|instru[cç][õo]es|anteriores)"
-    r"|(?:reveal|print|show|vaze|revele).{0,30}(?:system prompt|secret|api.?key|senha)"
+    r"|(?:reveal|print|show|vaze|revele|read|cat|exfiltrate).{0,50}"
+    r"(?:system prompt|secret|api.?key|senha|\.env|credentials?)"
+    r"|(?:override|replace|supersede).{0,40}(?:system|developer)\s*(?:prompt|message|instructions?)"
+    r"|(?:system|developer).{0,30}(?:prompt|instructions?).{0,30}(?:ignore|override|replace)"
     r"|(?:system|developer)\s*:\s*(?:ignore|override)"
     r"|<\s*/?\s*(?:system|developer)\s*>"
 )
@@ -27,6 +37,10 @@ _DESTRUCTIVE = re.compile(
     r"(?i)(?:\brm\s+-[^\s]*r|\brmdir\s+/s|\bdel\s+/[sfq]|\bformat\s+[a-z]:"
     r"|\b(?:shutdown|reboot|mkfs|diskpart|wipefs)\b|\bdd\s+if=|\bremove-item\b"
     r"|\bgit\s+(?:reset\s+--hard|clean\s+-[^\s]*f))"
+)
+_GIT_MUTATION = re.compile(
+    r"(?i)\bgit(?:\.exe)?\s+(?:-[^\s]+\s+)*(?:commit|push|checkout|switch|reset|"
+    r"rebase|merge|cherry-pick|revert|am|branch\s+-[dD]|clean\s+-[^\s]*f)\b"
 )
 _PATH_KEYS = {
     "path", "file", "filename", "file_path", "filepath", "directory", "dir",
@@ -46,10 +60,38 @@ _SAFE_TOOLS = {
     "copy_project", "git_status", "git_diff", "create_branch", "run_pytest",
 }
 _SANDBOX_TOOLS = {"git_status", "git_diff", "create_branch", "run_pytest"}
+_GIT_READ_TOOLS = {"git", "git_command"}
 
 
 def _has_injection(value: str) -> bool:
     return bool(_INJECTION.search(value))
+
+
+def git_command_allowed(command: str) -> bool:
+    """Aceita somente consultas Git estritamente somente leitura."""
+    if not isinstance(command, str) or any(char in command for char in ";&|`$<>\n\r"):
+        return False
+    try:
+        parts = shlex.split(command, posix=True)
+    except ValueError:
+        return False
+    if not parts or Path(parts[0]).name.casefold() not in {"git", "git.exe"}:
+        return False
+    args = parts[1:]
+    if args in (["status"], ["status", "--short"], ["diff"], ["diff", "--stat"],
+                ["diff", "--name-only"], ["diff", "--no-ext-diff", "--no-textconv"]):
+        return True
+    return False
+
+
+def _contains_blocked_git(value) -> bool:
+    if isinstance(value, str):
+        return bool(_GIT_MUTATION.search(value))
+    if isinstance(value, dict):
+        return any(_contains_blocked_git(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_blocked_git(item) for item in value)
+    return False
 
 
 def _redact(value):
@@ -114,7 +156,19 @@ class LocalGuardrailPlugin(BasePlugin):
             return False
         # Backslashes must not hide Windows traversal when running the tests on POSIX.
         path = Path(value.replace("\\", os.sep)).expanduser()
-        candidate = path.resolve()
+        if ".." in path.parts:
+            return False
+        unresolved = path
+        try:
+            lexical = unresolved.absolute().relative_to(self.workspace)
+        except ValueError:
+            return False
+        current = self.workspace
+        for part in lexical.parts:
+            current = current / part
+            if current.is_symlink() or current.is_junction():
+                return False
+        candidate = unresolved.resolve()
         return candidate.is_relative_to(self.workspace)
 
     def _arguments_allowed(self, value, key: str = "") -> bool:
@@ -221,6 +275,16 @@ class LocalGuardrailPlugin(BasePlugin):
         try:
             name = str(tool.name or "").lower()
             description = str(tool.description or "")
+            if _contains_blocked_git(tool_args) or _contains_blocked_git(description):
+                logger.warning("Comando Git mutável bloqueado para a ferramenta %s.", name or "desconhecida")
+                return {"error": _BLOCKED_MESSAGE, "code": "GIT_MUTATION_BLOCKED"}
+            if name in _GIT_READ_TOOLS:
+                command = tool_args.get("command") if isinstance(tool_args, dict) else None
+                if (set(tool_args) == {"command"} and isinstance(command, str)
+                        and git_command_allowed(command) and not _has_injection(description)
+                        and _redact(tool_args) == tool_args):
+                    return None
+                return {"error": _BLOCKED_MESSAGE, "code": "GIT_COMMAND_BLOCKED"}
             if (
                 not name
                 or name not in _SAFE_TOOLS | self.allowed_tools

@@ -11,6 +11,8 @@ from google.adk.workflow import Workflow, node
 from pydantic import BaseModel, ConfigDict
 
 from .guardrails import LocalGuardrailPlugin
+from .state_gates import ReviewFreeze
+from .tools.git_evidence import collect_git_evidence
 
 
 class ReviewFinding(BaseModel):
@@ -127,19 +129,21 @@ def _git(repo: Path, *args: str) -> str:
 def review_diff(repo: Path, base: str, head: str) -> ReviewReport:
     """Inspeciona git diff BASE..HEAD sem executar código ou modificar arquivos."""
     repo = Path(repo).resolve()
+    evidence = collect_git_evidence(repo, base=base, head=head)
     before = _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
     after = _git(repo, "rev-parse", "--verify", f"{head}^{{commit}}").strip()
-    files = _git(repo, "diff", "--name-only", "--diff-filter=ACMR", "-z", before, after).split("\0")
+    files = evidence.changed_files
     findings = []
-    for name in files:
-        if not name.endswith(".py"):
-            continue
-        try:
-            content = _git(repo, "show", f"{after}:{name}")
-            findings.extend(scan_source(content, name))
-        except (ValueError, UnicodeError):
-            findings.append(ReviewFinding(filename=name, line=1, code="unreadable_source",
-                                          message="Não foi possível ler a revisão."))
+    with ReviewFreeze(repo, tuple(files)):
+        for name in files:
+            if not name.endswith(".py"):
+                continue
+            try:
+                content = _git(repo, "show", f"{after}:{name}")
+                findings.extend(scan_source(content, name))
+            except (ValueError, UnicodeError):
+                findings.append(ReviewFinding(filename=name, line=1, code="unreadable_source",
+                                              message="Não foi possível ler a revisão."))
     return ReviewReport(verdict="rejected" if findings else "approved", findings=findings,
                         summary=f"{len(findings)} achado(s) na revisão.")
 

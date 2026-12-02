@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 from filelock import FileLock
 
+from .state_gates import write_permit
+
 _PROJECT_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 _MCP_PACKAGES = {
     "bytebase/dbhub": "@bytebase/dbhub",
@@ -100,6 +102,11 @@ class SandboxTools:
         if not original.is_dir() or self.root.is_relative_to(original):
             raise ValueError("Origem deve ser uma pasta distinta do sandbox.")
         target = self._path(name)
+        with write_permit(target):
+            return self._copy_project_locked(original, target, name)
+
+    def _copy_project_locked(self, original: Path, target: Path, name: str) -> Path:
+        """Copia e inicializa o projeto enquanto o destino está liberado para escrita."""
 
         def ignore(directory: str, names: list[str]) -> set[str]:
             base = Path(directory)
@@ -128,8 +135,9 @@ class SandboxTools:
 
     def write_file(self, path: str | Path, content: str) -> Path:
         target = self._path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8", newline="\n")
+        with write_permit(target):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8", newline="\n")
         return target
 
     def _project(self, project: str | Path) -> Path:
@@ -150,7 +158,8 @@ class SandboxTools:
             raise ValueError("Nome de branch inválido.")
         path = self._project(project)
         self._git(path, "check-ref-format", "--branch", name)
-        self._git(path, "switch", "--create", name)
+        with write_permit(path):
+            self._git(path, "switch", "--create", name)
         return name
 
     def run_pytest(self, project: str | Path, *, timeout: float = 60.0) -> subprocess.CompletedProcess:

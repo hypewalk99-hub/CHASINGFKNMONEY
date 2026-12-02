@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .guardrails import LocalGuardrailPlugin, _has_injection
 from .compaction import DeterministicSummarizer
 from .llm import CODE_MODEL, create_model
+from .state_gates import write_permit
 
 Proposal = dict[str, str]
 Generator = Callable[[str], Awaitable[Proposal]]
@@ -120,8 +121,9 @@ def build_coder_app(workspace: Path, generate: Generator, fix: Fixer,
         previous, consecutive = None, 0
         for _ in range(9):
             target = _file(workspace, proposal)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(proposal["code"], encoding="utf-8", newline="\n")
+            with write_permit(target):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(proposal["code"], encoding="utf-8", newline="\n")
             report = await verify(workspace, proposal)
             if _frozen(workspace) != baseline:
                 raise RuntimeError("Os testes de holdout foram alterados durante a verificação.")

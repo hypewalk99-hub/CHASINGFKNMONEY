@@ -14,10 +14,30 @@ from .tools.count_tokens import count_tokens
 _ALLOWED_CUSTOMIZE_KEYS = frozenset({"persona", "constraints", "extra_rules", "max_tokens"})
 _DEFAULT_COMPACT_BUDGET = 450
 _ROOT = Path(__file__).resolve().parents[2]
+_OLLAMA_FALLBACK_ALIASES = frozenset({
+    "holding-ollama-fallback",
+    "holding-ollama-media-fallback",
+})
+_SMALL_LOCAL_MODEL = re.compile(r"(?<![a-z0-9])(?:7b|4b)(?![a-z0-9])")
 
 
 def _normal(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.casefold()).strip("-")
+
+
+def _uses_compact_ollama(value: str | None) -> bool:
+    """Detecta os fallbacks locais pequenos sem confundir o alias gratuito pedido.
+
+    O alias do combo (`holding-code-free`, por exemplo) não revela qual rota o
+    proxy resolveu. A detecção acontece quando o chamador fornece o alias de
+    fallback ou o nome do modelo efetivamente resolvido.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return False
+    normalized = value.strip().casefold()
+    if normalized in _OLLAMA_FALLBACK_ALIASES:
+        return True
+    return "ollama" in normalized and bool(_SMALL_LOCAL_MODEL.search(normalized))
 
 
 def _root_for_index(index_path: Path | None) -> Path:
@@ -199,8 +219,14 @@ def render_skill(
     index_path: Path | None = None,
     max_tokens: int | None = None,
     model: str = "cl100k_base",
+    model_alias: str | None = None,
+    resolved_model: str | None = None,
 ) -> str:
     """Carrega uma skill individual e compõe apenas a personalização permitida."""
+    compact = compact or any(
+        _uses_compact_ollama(candidate)
+        for candidate in (resolved_model, model_alias, model)
+    )
     path = skill_path(skill_name, index_path=index_path)
     skill_dir = path.parent
     customize_file = Path(customize_path) if customize_path is not None else skill_dir / "customize.toml"

@@ -84,7 +84,13 @@ class StudySource:
 
 
 DEFAULT_SOURCES = (
-    StudySource("arxiv", "https://export.arxiv.org/api/query?search_query=all%3Aagents&start={offset}&max_results=10", "atom", 10, ("arxiv.org",)),
+    StudySource(
+        "arxiv",
+        "https://export.arxiv.org/api/query?search_query=cat%3Acs.AI+AND+%28llm+agent+OR+tool+use%29&start={offset}&max_results=10",
+        "atom",
+        10,
+        ("arxiv.org",),
+    ),
     StudySource("github_adk", "https://api.github.com/repos/google/adk-python/releases?per_page=10&page={page}", "github", 1, ("github.com",)),
     StudySource("github_litellm", "https://api.github.com/repos/BerriAI/litellm/releases?per_page=10&page={page}", "github", 1, ("github.com",)),
     StudySource("adk_docs", "https://google.github.io/adk-docs/", "links", 10),
@@ -295,18 +301,30 @@ async def _execute(db_path: Path, sql: str, params: tuple = ()) -> None:
 
 
 async def _fetch(client: httpx.AsyncClient, url: str) -> str:
-    async with client.stream("GET", url, follow_redirects=False) as response:
-        response.raise_for_status()
-        if 300 <= response.status_code < 400:
-            raise ValueError("Redirecionamentos de fontes não são seguidos.")
-        chunks = []
-        size = 0
-        async for chunk in response.aiter_bytes():
-            size += len(chunk)
-            if size > _MAX_BYTES:
-                raise ValueError("Fonte excedeu o limite de tamanho.")
-            chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8", errors="replace")
+    current = url
+    for _ in range(3):
+        async with client.stream(
+            "GET", current, follow_redirects=False, headers={"User-Agent": "ChasingFknMoney-Radar/1.0"}
+        ) as response:
+            if response.status_code in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location")
+                if not location:
+                    raise ValueError("Redirecionamento sem cabeçalho Location.")
+                next_url = canonical_url(urljoin(current, location))
+                if urlsplit(next_url).hostname != urlsplit(current).hostname:
+                    raise ValueError("Redirecionamento entre hosts diferentes bloqueado.")
+                current = next_url
+                continue
+            response.raise_for_status()
+            chunks = []
+            size = 0
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                if size > _MAX_BYTES:
+                    raise ValueError("Fonte excedeu o limite de tamanho.")
+                chunks.append(chunk)
+            return b"".join(chunks).decode("utf-8", errors="replace")
+    raise ValueError("Limite de redirecionamentos no mesmo host excedido.")
 
 
 def _allowed(source: StudySource, url: str) -> bool:

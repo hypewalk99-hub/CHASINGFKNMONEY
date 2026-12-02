@@ -527,6 +527,14 @@ export const apiClient = {
     })
   },
 
+  rejectAllPendingApprovals(comment?: string): Promise<{ rejected: number }> {
+    return request<{ rejected: number }>('/api/approvals/reject-pending', {
+      method: 'POST',
+      requireToken: true,
+      body: JSON.stringify(comment ? { comment } : {}),
+    })
+  },
+
   getTasks(status?: TaskStatus): Promise<{ tasks: Task[] }> {
     const query = status ? `?status=${status}` : ''
     return request<{ tasks: Task[] }>(`/api/tasks${query}`)

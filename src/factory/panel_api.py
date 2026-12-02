@@ -47,6 +47,7 @@ from .runner import (
 )
 from .scheduler import _load_dotenv_if_present, run_factory_loop, run_relay_once
 from .secrets_scanner import mask_secrets
+from .self_build import promote_approved_capability, reject_pending_approvals
 from .telemetry_budget import alias_cooldown_active, get_office_activity, open_model_usage
 from .ticket_inbox import (
     OFFICE_DESK_ROLES,
@@ -110,6 +111,10 @@ class ChatRequest(BaseModel):
 class ApprovalDecision(BaseModel):
     decision: Literal["approve", "reject"]
     comment: str | None = Field(default=None, max_length=10_000)
+
+
+class BatchRejectRequest(BaseModel):
+    comment: str | None = Field(default=None, max_length=2_000)
 
 
 class TaskCreate(BaseModel):
@@ -903,6 +908,7 @@ def create_app(
                     office_root=root,
                     sandbox_root=root / "sandbox",
                     force=effective_force,
+                    allow_live_study=not (running_under_pytest or allow_test_host),
                 )
             except (OSError, sqlite3.Error, RuntimeError, ValueError, TimeoutError) as error:
                 logger.warning("Disparo manual do Escritório falhou (%s).", mask_secrets(type(error).__name__))
@@ -1012,6 +1018,12 @@ def create_app(
             rows = conn.execute(query, params).fetchall()
         return {"approvals": [_public_approval(row) for row in rows]}
 
+    @app.post("/api/approvals/reject-pending")
+    async def reject_all_pending(body: BatchRejectRequest | None = None):
+        comment = (body.comment if body and body.comment else "Rejeitado em lote pelo operador.")
+        rejected = await asyncio.to_thread(reject_pending_approvals, database, comment=comment)
+        return {"rejected": rejected}
+
     @app.post("/api/approvals/{approval_id}")
     async def decide_approval(approval_id: str, body: ApprovalDecision):
         if not database.is_file():
@@ -1047,11 +1059,26 @@ def create_app(
                              "WHERE id=? AND status=?", (approval_id, decision))
             logger.warning("Falha ao retomar aprovação (%s).", mask_secrets(type(error).__name__))
             raise ApiError(503, "APPROVAL_RESUME_FAILED", "Approval could not be resumed") from error
+        promotion = None
+        if decision == "approved":
+            try:
+                parsed_payload = json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                parsed_payload = {}
+            if isinstance(parsed_payload, dict):
+                try:
+                    promotion = await asyncio.to_thread(
+                        promote_approved_capability, root, database, parsed_payload,
+                    )
+                except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+                    logger.warning("Promoção de capacidade falhou (%s).", mask_secrets(type(error).__name__))
+                    promotion = {"promoted": False, "error": mask_secrets(str(error))}
         result = decision
         resumed = task_run is not None
         if task_run is not None:
+            stored_result = json.dumps({"decision": decision, "promotion": promotion}, ensure_ascii=False) if promotion else result
             with closing(_open_wal(database)) as conn, conn:
-                conn.execute("UPDATE panel_approvals SET result=? WHERE id=?", (result, approval_id))
+                conn.execute("UPDATE panel_approvals SET result=? WHERE id=?", (stored_result, approval_id))
         await asyncio.to_thread(
             mark_approval_resolved_in_office,
             database,
@@ -1059,8 +1086,16 @@ def create_app(
             decision,
             f"Decisão humana ({decision}): {row['summary']}",
         )
-        return {"id": approval_id, "sessionId": mask_secrets(row["session_id"]),
-                "status": decision, "resumed": resumed, "result": result if resumed else None}
+        response_payload: dict[str, object] = {
+            "id": approval_id,
+            "sessionId": mask_secrets(row["session_id"]),
+            "status": decision,
+            "resumed": resumed,
+            "result": result if resumed else None,
+        }
+        if promotion is not None:
+            response_payload["promotion"] = promotion
+        return response_payload
 
     @app.get("/api/tasks")
     def tasks(status: Literal["todo", "in_progress", "blocked", "done"] | None = None):
@@ -1559,6 +1594,7 @@ def _indexed_agent_skills(root: Path, relative: Path) -> list[dict] | None:
 
 def _list_skills(root: Path, source: str | None = None) -> list[dict]:
     items = []
+    factory_by_name: dict[str, dict] = {}
     for origin, relative in _SKILL_ROOTS.items():
         if source is not None and source != origin:
             continue
@@ -1580,7 +1616,28 @@ def _list_skills(root: Path, source: str | None = None) -> list[dict]:
                     _, metadata, _ = parse_skill_document(skill)
                 except UnicodeDecodeError:
                     continue
-                items.append(_skill_item(root, origin, skill_path, metadata))
+                built = _skill_item(root, origin, skill_path, metadata)
+                if origin == "factory":
+                    factory_by_name[built["name"].casefold()] = built
+                else:
+                    items.append(built)
+    if source in {None, "factory"}:
+        ov_rel = Path("sandbox/self_build_overlay/skills")
+        ov_folder = _catalog_path(root, ov_rel)
+        if ov_folder is not None and ov_folder.is_dir():
+            for entry in ov_folder.iterdir():
+                if entry.name.startswith("."):
+                    continue
+                skill_path = ov_rel / entry.name / "SKILL.md"
+                skill = _catalog_path(root, skill_path)
+                if skill is not None and skill.is_file():
+                    try:
+                        _, metadata, _ = parse_skill_document(skill)
+                    except UnicodeDecodeError:
+                        continue
+                    built = _skill_item(root, "factory", skill_path, metadata)
+                    factory_by_name[built["name"].casefold()] = built
+        items.extend(factory_by_name.values())
     return sorted(items, key=lambda item: (item["name"].casefold(), item["source"], item["path"]))
 
 

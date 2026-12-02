@@ -188,9 +188,24 @@ export function AgentChatPage() {
 
       {showPendingPanel && pending.length > 0 && (
         <section className="space-y-2">
-          <h2 className="text-sm font-semibold text-amber-300">
-            Aprovações pendentes ({pending.length})
-          </h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-amber-300">
+              Aprovações pendentes ({pending.length})
+            </h2>
+            {pending.length > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  void apiClient
+                    .rejectAllPendingApprovals('Limpeza em lote pelo painel.')
+                    .then(() => loadPending())
+                }}
+                className="px-2.5 py-1 rounded-md bg-red-500/15 border border-red-500/40 text-red-300 text-xs hover:bg-red-500/25 cursor-pointer"
+              >
+                Rejeitar todas ({pending.length})
+              </button>
+            )}
+          </div>
           {pending.map((ap) => (
             <ApprovalCard key={ap.id} approval={ap} onDecided={() => void loadPending()} />
           ))}

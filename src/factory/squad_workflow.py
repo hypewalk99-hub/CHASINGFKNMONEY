@@ -6,6 +6,7 @@ com loop de autocorreção limitado quando o revisor ou pytest encontrar bloquei
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import json
@@ -559,6 +560,56 @@ def _skill_needs_evolution(db_path: Path) -> tuple[str | None, float]:
     return None, 1.0
 
 
+MAX_RELAY_TICKET_ATTEMPTS = 4
+
+
+def _load_local_research_context(
+    db_path: Path,
+    *,
+    title: str,
+    problem: str,
+    seed_urls: list[str],
+) -> tuple[bool, list[str], str]:
+    """Verifica cache local/radar para evitar rodadas IterResearch vazias na produção."""
+    if not db_path.is_file():
+        return False, [], ""
+    canonical_urls = [
+        canonicalize_url_for_dedup(u) if u.startswith(("http://", "https://")) else u
+        for u in seed_urls
+    ]
+    cached_excerpts: list[str] = []
+    cached_urls: list[str] = []
+    known_urls: set[str] = set()
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if canonical_urls and "url_fetch_cache" in tables:
+            placeholders = ", ".join("?" for _ in canonical_urls)
+            rows = conn.execute(
+                f"SELECT canonical_url, clean_markdown FROM url_fetch_cache WHERE canonical_url IN ({placeholders})",
+                canonical_urls,
+            ).fetchall()
+            for url_val, markdown in rows:
+                known_urls.add(str(url_val))
+                cached_urls.append(str(url_val))
+                if markdown:
+                    cached_excerpts.append(f"[{url_val}] {str(markdown)[:400]}")
+        if canonical_urls and "radar_notes" in tables:
+            placeholders = ", ".join("?" for _ in canonical_urls)
+            for (url_val,) in conn.execute(
+                f"SELECT canonical_url FROM radar_notes WHERE canonical_url IN ({placeholders})",
+                canonical_urls,
+            ).fetchall():
+                known_urls.add(str(url_val))
+
+    all_known = (not canonical_urls) or all(u in known_urls for u in canonical_urls)
+    details = "\n".join(cached_excerpts[:2]) if cached_excerpts else problem[:900]
+    synthesis = f"Contexto verificado para {title}: {details}"[:1500]
+    return all_known, cached_urls or list(seed_urls), synthesis
+
+
 def _url_already_delivered_in_relay(db_path: Path, url: str) -> bool:
     if not url or not db_path.is_file():
         return False
@@ -732,31 +783,124 @@ def _ensure_sandbox_project(sandbox_root: Path, ticket_id: str, title: str) -> P
     return project
 
 
+def _extract_json_string_field(raw: str, key: str) -> str | None:
+    """Extrai campo string de JSON mesmo se o payload estiver truncado ao final."""
+    match = re.search(rf'"{re.escape(key)}"\s*:\s*"', raw)
+    if match is None:
+        return None
+    pos = match.end()
+    chars: list[str] = []
+    escapes = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+    length = len(raw)
+    while pos < length:
+        ch = raw[pos]
+        if ch == '"':
+            break
+        if ch == "\\":
+            pos += 1
+            if pos >= length:
+                break
+            esc = raw[pos]
+            if esc == "u" and pos + 4 < length:
+                hex_part = raw[pos + 1: pos + 5]
+                try:
+                    chars.append(chr(int(hex_part, 16)))
+                    pos += 5
+                    continue
+                except ValueError:
+                    pass
+            chars.append(escapes.get(esc, esc))
+            pos += 1
+            continue
+        chars.append(ch)
+        pos += 1
+    result = "".join(chars)
+    return result if result.strip() else None
+
+
+def _unescape_literal_python(text: str) -> str:
+    cleaned = text.strip()
+    if not cleaned or "\n" in cleaned or "\\n" not in cleaned:
+        return cleaned
+    candidate = (
+        cleaned.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace('\\"', '"')
+    )
+    try:
+        ast.parse(candidate)
+        return candidate
+    except SyntaxError:
+        return cleaned
+
+
+def _default_smoke_test(module_name: str) -> str:
+    return (
+        f"import {module_name}\n\n"
+        f"def test_module_imports():\n"
+        f"    assert {module_name} is not None\n"
+    )
+
+
+def _salvage_truncated_tests(test_code: str, module_name: str) -> str:
+    cleaned = _unescape_literal_python(test_code)
+    if not cleaned:
+        return _default_smoke_test(module_name)
+    try:
+        tree = ast.parse(cleaned)
+        if any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in tree.body):
+            return cleaned + "\n"
+    except SyntaxError:
+        pass
+    lines = cleaned.splitlines()
+    for end in range(len(lines) - 1, 0, -1):
+        prefix = "\n".join(lines[:end]).rstrip()
+        if not prefix:
+            continue
+        try:
+            tree = ast.parse(prefix)
+        except SyntaxError:
+            continue
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+            for node in tree.body
+        ):
+            return prefix + "\n"
+    return _default_smoke_test(module_name)
+
+
 def _parse_coder_bundle(raw: str, default_module: str) -> tuple[str, str, str]:
     obj = _extract_json_object(raw)
     if isinstance(obj, dict) and isinstance(obj.get("code"), str) and obj["code"].strip():
         module_name = _safe_module_slug(str(obj.get("module_name") or obj.get("filename") or default_module), default_module)
-        code = obj["code"].strip() + "\n"
-        test_code = str(obj.get("test_code") or "").strip()
-        if not test_code:
-            test_code = (
-                f"import {module_name}\n\n"
-                f"def test_module_imports():\n"
-                f"    assert {module_name} is not None\n"
-            )
-        else:
-            test_code += "\n"
+        code = _unescape_literal_python(obj["code"]) + "\n"
+        test_code = _salvage_truncated_tests(str(obj.get("test_code") or ""), module_name)
         return module_name, code, test_code
+
+    partial_code = _extract_json_string_field(raw, "code")
+    if partial_code is not None:
+        raw_mod = _extract_json_string_field(raw, "module_name") or _extract_json_string_field(raw, "filename") or default_module
+        module_name = _safe_module_slug(raw_mod, default_module)
+        code = _unescape_literal_python(partial_code) + "\n"
+        partial_tests = _extract_json_string_field(raw, "test_code") or ""
+        test_code = _salvage_truncated_tests(partial_tests, module_name)
+        return module_name, code, test_code
+
     blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", raw, re.DOTALL | re.IGNORECASE)
     if len(blocks) >= 2:
-        return default_module, blocks[0].strip() + "\n", blocks[1].strip() + "\n"
-    code = _extract_code_block(raw, "python").strip() + "\n"
-    test_code = (
-        f"import {default_module}\n\n"
-        f"def test_module_imports():\n"
-        f"    assert {default_module} is not None\n"
-    )
-    return default_module, code, test_code
+        return default_module, _unescape_literal_python(blocks[0]) + "\n", _salvage_truncated_tests(blocks[1], default_module)
+    code = _unescape_literal_python(_extract_code_block(raw, "python")) + "\n"
+    return default_module, code, _default_smoke_test(default_module)
 
 
 def _run_sandbox_verification(project_dir: Path, module_file: Path, test_file: Path) -> tuple[bool, str]:
@@ -821,6 +965,7 @@ def build_relay_app(
     db_path: Path,
     sandbox_root: Path | None = None,
     max_returns: int = 2,
+    max_ticket_attempts: int = MAX_RELAY_TICKET_ATTEMPTS,
     step_pause_seconds: float = 0.5,
     lock_ttl_seconds: float = 900.0,
     allow_live_study: bool = True,
@@ -833,6 +978,8 @@ def build_relay_app(
     """Monta o Dynamic Workflow ADK 2.15.1 da esteira viva de revezamento."""
     if type(max_returns) is not int or max_returns < 1:
         raise ValueError("max_returns deve ser inteiro >= 1.")
+    if type(max_ticket_attempts) is not int or max_ticket_attempts < 1:
+        raise ValueError("max_ticket_attempts deve ser inteiro >= 1.")
     repo = Path(repo_path).resolve()
     db = Path(db_path).resolve()
     sandbox = Path(sandbox_root).resolve() if sandbox_root is not None else (repo / "sandbox")
@@ -940,6 +1087,28 @@ def build_relay_app(
         if queued is not None:
             payload = queued.payload if isinstance(queued.payload, dict) else {"title": str(queued.payload)}
             title = str(payload.get("title") or queued.id)
+            if queued.attempts > max_ticket_attempts:
+                try:
+                    await asyncio.to_thread(
+                        record_durable_lesson,
+                        db,
+                        root_cause=f"Ticket {queued.id} ({title}) atingiu {queued.attempts} tentativas sem concluir.",
+                        fix_applied="Aposentado pelo disjuntor de tentativas máximas para liberar a esteira.",
+                        preventive_rule="Limitar reexecuções automáticas de tickets presos a MAX_RELAY_TICKET_ATTEMPTS.",
+                        source="relay_circuit_breaker",
+                        dedupe_key=f"relay-max-attempts:{queued.id}",
+                    )
+                except ValueError:
+                    pass
+                await _finish_ticket(
+                    queued.id, "estudioso",
+                    final_agent="arquivo", final_status="livre", stage="erro_controlado",
+                    summary=f"Encerrado após {queued.attempts} tentativas sem conclusão.",
+                    ticket_title=title,
+                    dedupe_key=f"{queued.id}:err:max_attempts",
+                )
+                await _desk_state("estudioso", "livre", stage="erro_controlado", summary=title)
+                return {"status": "rejected", "ticket_id": queued.id, "reason": "max_attempts_exceeded"}
             try:
                 await _desk_state(
                     "estudioso", "trabalhando", ticket_id=queued.id, ticket_title=title,
@@ -1159,37 +1328,67 @@ def build_relay_app(
             except (httpx.HTTPError, OSError, TimeoutError):
                 return f"<article>{opp.get('problem', title)}</article>"
 
-        try:
-            iter_result = await run_iter_research(
-                db,
-                topic,
-                seed_urls=seed_urls,
-                breadth=2,
-                depth=2,
-                max_parallel_fetches=2,
-                model_call=_relay_iter_model,
-                search_backend=iter_search_backend or _empty_search,
-                fetcher=_safe_fetch,
-            )
-            synthesis = iter_result.synthesis
-            if not synthesis or "descartado na triagem scout" in synthesis.lower():
-                synthesis = (
-                    f"Pesquisa IterResearch para {title}: {opp.get('problem', '')}"
-                )[:1500]
+        has_custom_research = any(cb is not None for cb in (iter_model_call, iter_search_backend, iter_fetcher))
+        all_known, cached_sources, local_synthesis = await asyncio.to_thread(
+            _load_local_research_context,
+            db,
+            title=title,
+            problem=str(opp.get("problem") or title),
+            seed_urls=seed_urls,
+        )
+        mem_service = SQLiteMemoryService(db)
+        recalled = await mem_service.search_memory(
+            app_name=APP_NAME, user_id=ESTUDIOSO_USER_ID, query=title
+        )
+        mem_hints = [
+            part.text[:200]
+            for entry in recalled.memories[:2]
+            for part in (entry.content.parts or [])
+            if part.text
+        ]
+        if not has_custom_research and all_known:
+            hint_suffix = f"\nMemórias relacionadas: {'; '.join(mem_hints)}" if mem_hints else ""
             research_data = {
-                "synthesis": synthesis,
-                "sources": list(iter_result.sources or seed_urls),
-                "rounds_completed": iter_result.rounds_completed,
-                "facts_count": len(iter_result.distilled_facts),
-            }
-        except _RELAY_ERRORS as err:
-            logger.warning("IterResearch usou resumo contextual após falha (%s).", type(err).__name__)
-            research_data = {
-                "synthesis": f"Contexto verificado de {title}: {opp.get('problem', '')}"[:1200],
-                "sources": seed_urls,
+                "synthesis": f"{local_synthesis}{hint_suffix}"[:1500],
+                "sources": cached_sources,
                 "rounds_completed": 0,
-                "facts_count": 0,
+                "facts_count": len(cached_sources) + len(mem_hints),
             }
+        else:
+            try:
+                iter_result = await run_iter_research(
+                    db,
+                    topic,
+                    seed_urls=seed_urls,
+                    breadth=2,
+                    depth=2,
+                    max_parallel_fetches=2,
+                    model_call=_relay_iter_model,
+                    search_backend=iter_search_backend or _empty_search,
+                    fetcher=_safe_fetch,
+                )
+                synthesis = iter_result.synthesis
+                lowered = (synthesis or "").lower()
+                if (
+                    not synthesis
+                    or "descartado na triagem scout" in lowered
+                    or "não há fatos verificados" in lowered
+                ):
+                    synthesis = local_synthesis
+                research_data = {
+                    "synthesis": synthesis[:1500],
+                    "sources": list(iter_result.sources or cached_sources),
+                    "rounds_completed": iter_result.rounds_completed,
+                    "facts_count": len(iter_result.distilled_facts),
+                }
+            except _RELAY_ERRORS as err:
+                logger.warning("IterResearch usou resumo contextual após falha (%s).", type(err).__name__)
+                research_data = {
+                    "synthesis": local_synthesis[:1200],
+                    "sources": cached_sources,
+                    "rounds_completed": 0,
+                    "facts_count": 0,
+                }
 
         target_exec = "evolution" if triage.get("route") == "evolution" else "coder"
         target_alias = FAST_MODEL if target_exec == "evolution" else CODE_MODEL
@@ -1238,8 +1437,9 @@ def build_relay_app(
             "`code` (str com módulo Python 3.13 autocontido usando stdlib/SQLite WAL quando aplicável) "
             "e `test_code` (str com testes pytest usando tmp_path que importam o módulo diretamente, ex: "
             f"`from {default_module} import ...`).\n"
+            "Mantenha `code` objetivo (até ~90 linhas) e 2-4 testes curtos em `test_code` para evitar truncamento do JSON.\n"
             "Regras rígidas: nunca use `except Exception:`, `except BaseException:`, `except:`, "
-            "`SequentialAgent`, `session.events.append` ou `cuda`.\n"
+            "`SequentialAgent`, `session.events.append`, `cuda` ou tabelas SQLite iniciadas por `sqlite_`.\n"
             f"{task_brief}\n"
             f"Pesquisa: {str(research.get('synthesis') or '')[:1200]}\n"
             f"{feedback_block}"
@@ -1538,7 +1738,10 @@ def build_relay_app(
     async def orchestrate(ctx: Context) -> AsyncIterator[Event]:
         step1 = await ctx.run_node(estudioso_node)
         if step1["status"] != "ready":
-            yield Event(output={"status": step1["status"], "ticket_id": step1.get("ticket_id", ""), "approved": False})
+            payload_out = {"status": step1["status"], "ticket_id": step1.get("ticket_id", ""), "approved": False}
+            if step1.get("reason"):
+                payload_out["reason"] = step1["reason"]
+            yield Event(output=payload_out)
             return
 
         ticket_id = step1["ticket_id"]
@@ -1712,6 +1915,7 @@ async def run_relay_cycle(
     db_path: Path,
     sandbox_root: Path | None = None,
     max_returns: int = 2,
+    max_ticket_attempts: int = MAX_RELAY_TICKET_ATTEMPTS,
     step_pause_seconds: float = 0.5,
     lock_ttl_seconds: float = 900.0,
     allow_live_study: bool = True,
@@ -1727,6 +1931,7 @@ async def run_relay_cycle(
         db_path=db_path,
         sandbox_root=sandbox_root,
         max_returns=max_returns,
+        max_ticket_attempts=max_ticket_attempts,
         step_pause_seconds=step_pause_seconds,
         lock_ttl_seconds=lock_ttl_seconds,
         allow_live_study=allow_live_study,

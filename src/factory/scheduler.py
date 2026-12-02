@@ -412,49 +412,64 @@ async def run_factory_loop(
     office = Path(office_root).resolve()
     sandbox = Path(sandbox_root).resolve() if sandbox_root else office / "sandbox"
     effective_backup = backup_dir or (db_path.parent / ".factory-locks" / "backups")
-    if db_path.is_file():
-        try:
-            reclaimed = await asyncio.to_thread(reclaim_stale_locks, db_path, ttl_seconds=0.0)
-            relay_state = await asyncio.to_thread(get_relay_control, db_path)
-            if reclaimed or relay_state.last_status == "running":
-                await asyncio.to_thread(
-                    update_relay_control,
-                    db_path,
-                    last_status="recovered" if relay_state.last_status == "running" else relay_state.last_status,
-                    last_error="",
-                )
-                logger.info("Recuperação inicial do Escritório Vivo: reclaimed=%d", reclaimed)
-        except _RELAY_BOUNDARY_ERRORS as error:
-            logger.warning("Recuperação inicial de locks falhou (%s).", mask_secrets(type(error).__name__))
-    while stop_event is None or not stop_event.is_set():
-        try:
-            await run_cycle(
-                db_path,
-                office_root=office,
-                sandbox_root=sandbox,
-                backup_dir=effective_backup,
-            )
-        except _RELAY_BOUNDARY_ERRORS as error:
-            logger.warning("Manutenção do scheduler falhou (%s).", mask_secrets(type(error).__name__))
-        try:
-            outcome = await run_relay_once(
-                db_path,
-                office_root=office,
-                sandbox_root=sandbox,
-                cooldown_seconds=relay_cooldown_seconds,
-                step_pause_seconds=step_pause_seconds,
-            )
-            if outcome.get("status") not in {"cooldown", "idle", "busy"}:
-                logger.info("Ciclo do Escritório Vivo: %s", outcome)
-        except _RELAY_BOUNDARY_ERRORS as error:
-            logger.warning("Loop do Escritório Vivo falhou (%s).", mask_secrets(type(error).__name__))
-        if stop_event is None:
-            await asyncio.sleep(poll_interval_seconds)
-        else:
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_seconds)
-            except TimeoutError:
-                continue
+    locks = db_path.parent / ".factory-locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    try:
+        with FileLock(locks / "relay-loop.lock", timeout=0):
+            if db_path.is_file():
+                try:
+                    with FileLock(locks / "relay.lock", timeout=0):
+                        reclaimed = await asyncio.to_thread(reclaim_stale_locks, db_path, ttl_seconds=0.0)
+                        relay_state = await asyncio.to_thread(get_relay_control, db_path)
+                        if reclaimed or relay_state.last_status == "running":
+                            await asyncio.to_thread(
+                                update_relay_control,
+                                db_path,
+                                last_status="recovered" if relay_state.last_status == "running" else relay_state.last_status,
+                                last_error="",
+                            )
+                            logger.info("Recuperação inicial do Escritório Vivo: reclaimed=%d", reclaimed)
+                except Timeout:
+                    logger.info("Outro worker detém relay.lock; recuperação inicial ignorada.")
+                except _RELAY_BOUNDARY_ERRORS as error:
+                    logger.warning("Recuperação inicial de locks falhou (%s).", mask_secrets(type(error).__name__))
+
+            next_backup_at = 0.0
+            while stop_event is None or not stop_event.is_set():
+                now_mono = time.monotonic()
+                current_backup_dir = effective_backup if now_mono >= next_backup_at else None
+                try:
+                    await run_cycle(
+                        db_path,
+                        office_root=office,
+                        sandbox_root=sandbox,
+                        backup_dir=current_backup_dir,
+                    )
+                except _RELAY_BOUNDARY_ERRORS as error:
+                    logger.warning("Manutenção do scheduler falhou (%s).", mask_secrets(type(error).__name__))
+                if current_backup_dir is not None:
+                    next_backup_at = now_mono + 600.0
+                try:
+                    outcome = await run_relay_once(
+                        db_path,
+                        office_root=office,
+                        sandbox_root=sandbox,
+                        cooldown_seconds=relay_cooldown_seconds,
+                        step_pause_seconds=step_pause_seconds,
+                    )
+                    if outcome.get("status") not in {"cooldown", "idle", "busy"}:
+                        logger.info("Ciclo do Escritório Vivo: %s", outcome)
+                except _RELAY_BOUNDARY_ERRORS as error:
+                    logger.warning("Loop do Escritório Vivo falhou (%s).", mask_secrets(type(error).__name__))
+                if stop_event is None:
+                    await asyncio.sleep(poll_interval_seconds)
+                else:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_seconds)
+                    except TimeoutError:
+                        continue
+    except Timeout:
+        logger.info("Outro processo já detém relay-loop.lock; loop secundário encerrado sem alterar locks.")
 
 
 def _publish_github(job: EvolutionJob, result: EvolutionResult) -> str:

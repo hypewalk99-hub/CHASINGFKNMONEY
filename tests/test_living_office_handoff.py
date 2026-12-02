@@ -450,3 +450,134 @@ async def test_startup_recovery_reclaims_orphaned_locked_ticket(tmp_path: Path):
     assert get_relay_control(db).last_status == "recovered"
 
 
+def test_parse_coder_bundle_salvages_truncated_json_and_literal_newlines():
+    import ast
+    from factory.squad_workflow import _parse_coder_bundle
+
+    truncated = (
+        '{\n'
+        '  "module_name": "vision_guard",\n'
+        '  "code": "def check_item(x: int) -> bool:\\n    return x > 0\\n",\n'
+        '  "test_code": "from vision_guard import check_item\\n\\ndef test_ok():\\n    assert check_item(1) is True\\n\\ndef test_broken_tail():\\n    add_entry(db'
+    )
+    mod, code, tests = _parse_coder_bundle(truncated, "fallback_mod")
+    assert mod == "vision_guard"
+    ast.parse(code)
+    ast.parse(tests)
+    assert "def check_item" in code
+    assert "def test_ok" in tests
+    assert "test_broken_tail" not in tests
+
+    literal_escaped = json.dumps(
+        {
+            "module_name": "esc_mod",
+            "code": "def ok():\\n    return 42",
+            "test_code": "from esc_mod import ok\\n\\ndef test_ok():\\n    assert ok() == 42",
+        }
+    )
+    mod2, code2, tests2 = _parse_coder_bundle(literal_escaped, "fallback_mod")
+    assert mod2 == "esc_mod"
+    ast.parse(code2)
+    ast.parse(tests2)
+    assert "\\n" not in code2 and "def ok():\n    return 42" in code2
+
+
+@pytest.mark.asyncio
+async def test_relay_circuit_breaker_retires_poisoned_ticket_after_max_attempts(tmp_path: Path):
+    from factory.ticket_inbox import enqueue_ticket
+
+    db = _setup_workspace(tmp_path)
+    enqueue_ticket(db, {"title": "Ticket preso em loop"}, ticket_id="t-poison", dedupe_key="poison-k")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE swarm_tickets SET attempts = 2 WHERE id = 't-poison'")
+
+    result = await run_relay_cycle(
+        repo_path=tmp_path,
+        db_path=db,
+        sandbox_root=tmp_path / "sandbox",
+        max_ticket_attempts=2,
+        step_pause_seconds=0.0,
+        allow_live_study=False,
+    )
+    assert result["status"] == "rejected"
+    assert result["reason"] == "max_attempts_exceeded"
+    assert get_active_ticket(db) is None
+    assert all(d.status == "livre" for d in get_office_desks(db))
+
+
+@pytest.mark.asyncio
+async def test_secondary_factory_loop_does_not_steal_active_ticket_lock(tmp_path: Path):
+    import asyncio
+    from filelock import FileLock
+    from factory.scheduler import run_factory_loop
+
+    db = _setup_workspace(tmp_path)
+    locks = db.parent / ".factory-locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    enqueue_and_checkout_active(
+        db,
+        {"title": "Ticket ativo do worker principal"},
+        "coder",
+        ticket_id="t-primary",
+        dedupe_key="primary-k",
+        now=100.0,
+    )
+
+    stop_event = asyncio.Event()
+    with FileLock(locks / "relay-loop.lock", timeout=0):
+        await run_factory_loop(db, office_root=tmp_path, stop_event=stop_event)
+
+    active = get_active_ticket(db)
+    assert active is not None and active.id == "t-primary"
+
+
+@pytest.mark.asyncio
+async def test_research_node_skips_empty_iter_research_for_cached_radar_note(tmp_path: Path):
+    db = _setup_workspace(tmp_path)
+    url = "https://example.org/cached-doc"
+    _seed_radar_note(
+        db,
+        dedupe_key="radar-cached",
+        target_partner="sandbox/cached_helper",
+        hypothesis="Usar cache local evita round-trip redundante.",
+        concrete_change="Validador em cache local",
+        evidence_url=url,
+    )
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS url_fetch_cache (canonical_url TEXT PRIMARY KEY, source_kind TEXT NOT NULL, content_hash TEXT NOT NULL, clean_markdown TEXT NOT NULL, fetched_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO url_fetch_cache VALUES (?, 'web_markdown', 'h1', 'Conteudo em cache verificado.', '2026-12-02T00:00:00Z')",
+            (url,),
+        )
+
+    calls: list[tuple[str, str]] = []
+
+    def tracking_caller(model: str, system: str, prompt: str) -> str:
+        calls.append((model, prompt[:80]))
+        if "Regra Scout:" in prompt:
+            return json.dumps({"verdict": "SALVAR", "route": "coder", "module_name": "cached_helper", "objective": "Criar helper"})
+        if "module_name" in prompt:
+            return json.dumps(
+                {
+                    "module_name": "cached_helper",
+                    "code": "def clean_flag() -> bool:\n    return True\n",
+                    "test_code": "from cached_helper import clean_flag\n\ndef test_ok():\n    assert clean_flag() is True\n",
+                }
+            )
+        return json.dumps({"approved": True, "blocking_findings": [], "requires_pytest": True, "summary": "OK"})
+
+    result = await run_relay_cycle(
+        repo_path=tmp_path,
+        db_path=db,
+        sandbox_root=tmp_path / "sandbox",
+        step_pause_seconds=0.0,
+        allow_live_study=False,
+        caller=tracking_caller,
+    )
+    assert result["status"] == "awaiting_approval"
+    assert not any("Destile fatos" in p or "síntese final" in p or "Planeje até" in p for _, p in calls)
+
+
+

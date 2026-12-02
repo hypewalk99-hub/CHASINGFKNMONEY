@@ -2,12 +2,13 @@
 <service>
   <id>ChasingFknMoneyFactory</id>
   <name>CHASINGFKNMONEY Factory</name>
-  <description>Supervisor de invocações aprovadas da fábrica.</description>
+  <description>Painel FastAPI e orquestração da fábrica na porta 8080.</description>
   <workingdirectory>%BASE%\..\..</workingdirectory>
   <executable>%BASE%\..\..\.venv\Scripts\python.exe</executable>
-  <arguments>-m factory.supervisor --db factory.db --workers 1</arguments>
+  <arguments>-m uvicorn factory.panel_api:app --host 127.0.0.1 --port 8080</arguments>
   <env name="PYTHONUTF8" value="1"/>
-  <depend>LiteLlmProxy</depend>
+  <env name="FACTORY_DB_PATH" value="factory.db"/>
+  <depend>litellm-proxy</depend>
   <startmode>Automatic</startmode>
   <onfailure action="restart" delay="10 sec"/>
   <log mode="roll-by-size">

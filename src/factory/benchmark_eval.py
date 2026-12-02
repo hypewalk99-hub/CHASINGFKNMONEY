@@ -224,7 +224,7 @@ def _run_code_harness(code: str, test_script: str) -> tuple[bool, str]:
         env["PYTHONPATH"] = str(root)
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-W", "ignore", "--tb=line", "test_candidate.py"],
+                [sys.executable, "-m", "pytest", "-q", "-W", "ignore", "--tb=line", f"--basetemp={root / '_pytest_tmp'}", "test_candidate.py"],
                 cwd=root,
                 env=env,
                 capture_output=True,

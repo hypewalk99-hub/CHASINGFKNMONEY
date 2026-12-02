@@ -10,9 +10,11 @@ requires-python = ">=3.13"
 dependencies = [
     "google-adk==2.15.1",
     "aiosqlite",
+    "fastapi",
     "filelock",
-    "litellm",
+    "litellm>=1.84",
     "sqlalchemy[asyncio]>=2,<3",
+    "uvicorn",
 ]
 
 [project.optional-dependencies]

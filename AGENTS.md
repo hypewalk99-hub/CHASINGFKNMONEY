@@ -6,6 +6,7 @@ Este documento define as regras obrigatórias e permanentes para todos os agente
 - **Codex Cloud (Construtor Principal):** cria branch `feat/*`, usa subagentes para implementação + testes e abre Pull Request (PR).
 - **Antigravity Desktop (Revisor e Validador no Windows 11):** atua como revisor econômico e validador local no Windows 11 — revisa o PR, executa `pytest` localmente e faz correções cirúrgicas apenas se necessário.
 - **Proteção da `main`:** nunca commitar direto na branch `main`.
+- **Artefatos de frontend:** `web/dist/` não deve ser versionado em PRs do Codex (build estático gerado localmente no Windows 11).
 
 ## 2. Política de Subagentes
 - Usar subagentes efêmeros apenas para frentes independentes (por exemplo: implementação vs. testes ou revisão isolada).
@@ -20,7 +21,7 @@ Este documento define as regras obrigatórias e permanentes para todos os agente
 ## 4. Google ADK 2.15.1 (ADK 2.0)
 - **Dynamic Workflows obrigatórios:** usar `Workflow`, `@node` e `ctx.run_node` em vez dos componentes depreciados `SequentialAgent`, `ParallelAgent` e `LoopAgent`.
 - **Retomada (Resume):** usar `@node(rerun_on_resume=True)` em nós pai e `@node(rerun_on_resume=False)` em nós folha `RequestInput`.
-- **Tratamento de exceções:** nunca usar `except Exception:` amplo nem capturar `BaseException` dentro de tools ou nós.
+- **Tratamento de exceções:** nunca usar `except Exception:` amplo nem capturar `BaseException` dentro de tools ou nós ADK (`@node`); capturas controladas de IO/rede são permitidas apenas na fronteira HTTP (`panel_api.py`), no `scheduler.py` e no exportador OTLP (modo fail-open).
 - **Emissão de eventos:** sempre emitir eventos usando `yield` (nunca usar `session.events.append`).
 
 ## 5. Persistência e Segurança

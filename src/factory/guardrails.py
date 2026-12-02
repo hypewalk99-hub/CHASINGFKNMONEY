@@ -199,17 +199,24 @@ class LocalGuardrailPlugin(BasePlugin):
         for parts in candidates:
             if parts == ("agents.md",) or (parts and parts[-1] == "agents.md"):
                 return True
+            if parts == ("config", "office_soul.yaml"):
+                return True
             if len(parts) >= 2 and parts[:2] == (".agents", "skills"):
+                return True
+            if len(parts) >= 3 and parts[:3] == ("src", "factory", "skills"):
                 return True
         return False
 
     def _targets_instruction_surface(self, value, key: str = "") -> bool:
         if isinstance(value, str):
+            lowered = value.casefold()
             is_path = (
                 key in _PATH_KEYS
                 or key.endswith(("_path", "_file", "_dir"))
-                or "agents.md" in value.casefold()
-                or ".agents" in value.casefold()
+                or "agents.md" in lowered
+                or ".agents" in lowered
+                or "office_soul.yaml" in lowered
+                or ("src" in lowered and "skills" in lowered)
             )
             return is_path and self._is_instruction_surface(value)
         if isinstance(value, dict):

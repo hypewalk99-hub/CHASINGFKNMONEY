@@ -26,6 +26,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import httpx
+import yaml
 from google.adk.agents.context import Context
 from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.apps import App
@@ -106,18 +107,40 @@ def _load_skill_body(repo_path: Path, skill_name: str) -> str:
 
 
 def _load_scout_body(repo_path: Path) -> str:
-    rel_path = Path(".agents/skills/scout/SKILL.md")
-    candidate = repo_path / rel_path
-    if not candidate.is_file():
-        candidate = Path(__file__).resolve().parents[2] / rel_path
-    if candidate.is_file():
-        _, _, body = parse_skill_document(candidate)
-        if body.strip():
-            return body.strip()
+    candidates = (
+        Path("src/factory/skills/scout/SKILL.md"),
+        Path(".agents/skills/scout/SKILL.md"),
+    )
+    for rel_path in candidates:
+        for base in (repo_path, Path(__file__).resolve().parents[2]):
+            candidate = base / rel_path
+            if candidate.is_file():
+                _, _, body = parse_skill_document(candidate)
+                if body.strip():
+                    return body.strip()
     return (
         "Triagem scout anti-hype: consulte memória/duplicatas antes de gastar tokens "
         "e decida exatamente SALVAR, PULAR ou SÓ REFERÊNCIA."
     )
+
+
+def _load_office_soul(repo_path: Path) -> dict[str, Any]:
+    """Carrega o estatuto operacional da fábrica 24/7 (separado do AGENTS.md externo)."""
+    defaults: dict[str, Any] = {
+        "mode": "self_build",
+        "allow_sandbox_targets": False,
+        "blocked_sandbox_projects": [],
+    }
+    soul_file = repo_path / "config" / "office_soul.yaml"
+    if not soul_file.is_file():
+        return defaults
+    try:
+        loaded = yaml.safe_load(soul_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return defaults
+    if not isinstance(loaded, dict):
+        return defaults
+    return {**defaults, **loaded}
 
 
 def build_squad_app(
@@ -688,13 +711,23 @@ def _pick_db_opportunity(db_path: Path) -> dict[str, Any] | None:
     return None
 
 
-def _pick_sandbox_opportunity(db_path: Path, sandbox_root: Path) -> dict[str, Any] | None:
+def _pick_sandbox_opportunity(
+    db_path: Path,
+    sandbox_root: Path,
+    *,
+    blocked_projects: Sequence[str] = (),
+) -> dict[str, Any] | None:
     if not sandbox_root.is_dir():
         return None
+    blocked = {str(item).strip().casefold() for item in blocked_projects if str(item).strip()}
     for project in sorted(sandbox_root.iterdir()):
         if not project.is_dir() or project.is_symlink() or project.is_junction():
             continue
-        if project.name in {"relay_work", "adk_web_preview", "swarm"} or project.name.startswith("."):
+        if (
+            project.name in {"relay_work", "adk_web_preview", "swarm"}
+            or project.name.startswith(".")
+            or project.name.casefold() in blocked
+        ):
             continue
         src_dir = project / "src"
         if not src_dir.is_dir():
@@ -969,6 +1002,7 @@ def build_relay_app(
     step_pause_seconds: float = 0.5,
     lock_ttl_seconds: float = 900.0,
     allow_live_study: bool = True,
+    allow_sandbox_targets: bool | None = None,
     caller: LlmCaller | None = None,
     iter_model_call: IterModelCall | None = None,
     iter_search_backend: SearchBackend | None = None,
@@ -983,6 +1017,17 @@ def build_relay_app(
     repo = Path(repo_path).resolve()
     db = Path(db_path).resolve()
     sandbox = Path(sandbox_root).resolve() if sandbox_root is not None else (repo / "sandbox")
+    office_soul = _load_office_soul(repo)
+    env_sandbox_opt_in = os.getenv("OFFICE_ALLOW_SANDBOX_TARGETS", "").strip().lower()
+    if allow_sandbox_targets is not None:
+        sandbox_targets_enabled = allow_sandbox_targets
+    elif env_sandbox_opt_in in {"1", "true", "yes"}:
+        sandbox_targets_enabled = True
+    elif env_sandbox_opt_in in {"0", "false", "no"}:
+        sandbox_targets_enabled = False
+    else:
+        sandbox_targets_enabled = bool(office_soul.get("allow_sandbox_targets", False))
+    blocked_sandbox = tuple(str(x) for x in (office_soul.get("blocked_sandbox_projects") or ()))
     llm = caller if caller is not None else default_llm_caller
     locks_dir = db.parent / ".factory-locks"
     locks_dir.mkdir(parents=True, exist_ok=True)
@@ -1152,8 +1197,10 @@ def build_relay_app(
             except _RELAY_ERRORS as err:
                 logger.warning("Radar ao vivo falhou durante garimpo (%s).", type(err).__name__)
             opportunity = await asyncio.to_thread(_pick_db_opportunity, db)
-        if opportunity is None:
-            opportunity = await asyncio.to_thread(_pick_sandbox_opportunity, db, sandbox)
+        if opportunity is None and sandbox_targets_enabled:
+            opportunity = await asyncio.to_thread(
+                _pick_sandbox_opportunity, db, sandbox, blocked_projects=blocked_sandbox,
+            )
         if opportunity is None:
             await _desk_state("estudioso", "livre", stage="estudioso", summary="Nenhuma oportunidade nova disponível.")
             return {"status": "idle", "reason": "no_opportunity"}
@@ -1919,6 +1966,7 @@ async def run_relay_cycle(
     step_pause_seconds: float = 0.5,
     lock_ttl_seconds: float = 900.0,
     allow_live_study: bool = True,
+    allow_sandbox_targets: bool | None = None,
     caller: LlmCaller | None = None,
     iter_model_call: IterModelCall | None = None,
     iter_search_backend: SearchBackend | None = None,
@@ -1935,6 +1983,7 @@ async def run_relay_cycle(
         step_pause_seconds=step_pause_seconds,
         lock_ttl_seconds=lock_ttl_seconds,
         allow_live_study=allow_live_study,
+        allow_sandbox_targets=allow_sandbox_targets,
         caller=caller,
         iter_model_call=iter_model_call,
         iter_search_backend=iter_search_backend,

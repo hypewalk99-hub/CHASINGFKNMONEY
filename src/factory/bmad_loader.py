@@ -44,18 +44,27 @@ def _root_for_index(index_path: Path | None) -> Path:
     if index_path is None:
         return _ROOT
     path = Path(index_path).resolve()
-    if path.name == "index.json" and path.parent.name == "skills" and path.parent.parent.name == ".agents":
-        return path.parent.parent.parent
+    if path.name == "index.json" and path.parent.name == "skills":
+        if path.parent.parent.name == ".agents":
+            return path.parent.parent.parent
+        if path.parent.parent.name == "factory" and path.parent.parent.parent.name == "src":
+            return path.parent.parent.parent.parent
     return path.parent
 
 
-def _skill_roots(root: Path) -> tuple[Path, Path]:
-    return root / ".agents" / "skills", root / "src" / "factory" / "skills"
+def _skill_roots(root: Path, index_path: Path | None = None) -> tuple[tuple[str, Path], ...]:
+    if index_path is not None:
+        catalog_dir = Path(index_path).resolve().parent
+        if catalog_dir.name == "skills" and catalog_dir.parent.name == ".agents":
+            return (("agents", catalog_dir),)
+        if catalog_dir.is_dir():
+            return (("factory", catalog_dir),)
+    return (("factory", root / "src" / "factory" / "skills"),)
 
 
-def _fallback_entries(root: Path) -> list[dict[str, str | bool]]:
+def _fallback_entries(root: Path, index_path: Path | None = None) -> list[dict[str, str | bool]]:
     entries: list[dict[str, str | bool]] = []
-    for source, skill_root in zip(("agents", "factory"), _skill_roots(root), strict=True):
+    for source, skill_root in _skill_roots(root, index_path):
         if not skill_root.is_dir():
             continue
         for skill_file in sorted(skill_root.glob("*/SKILL.md")):
@@ -87,9 +96,9 @@ def _fallback_entries(root: Path) -> list[dict[str, str | bool]]:
 def _entries(index_path: Path | None = None) -> tuple[Path, list[dict[str, Any]]]:
     root = _root_for_index(index_path)
     catalog = (Path(index_path).resolve() if index_path is not None
-               else root / ".agents" / "skills" / "index.json")
+               else root / "src" / "factory" / "skills" / "index.json")
     if not catalog.is_file():
-        return root, _fallback_entries(root)
+        return root, _fallback_entries(root, index_path)
     try:
         data = json.loads(catalog.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:

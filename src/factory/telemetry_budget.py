@@ -8,6 +8,8 @@ import math
 import re
 import sqlite3
 import sys
+import threading
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import asynccontextmanager, closing, contextmanager
 from contextvars import ContextVar
@@ -68,6 +70,130 @@ def check_budget(calls_used: int, max_calls: int = DEFAULT_MAX_CALLS_PER_MISSION
         raise BudgetExceededError(
             f"Limite de chamadas atingido ({calls_used}/{max_calls}); aprovação humana necessária."
         )
+
+
+class CircuitOpenError(RuntimeError):
+    """A chamada foi recusada porque o circuito do alias está aberto."""
+
+
+@dataclass
+class _AliasCircuit:
+    state: str = "closed"
+    failures: list[float] | None = None
+    opened_at: float = 0.0
+    probe_in_flight: bool = False
+
+
+class AliasCircuitBreaker:
+    """Circuit breaker em memória, isolado por alias do LiteLLM."""
+
+    def __init__(self, failure_threshold: int = 20, window_seconds: float = 10.0,
+                 cooldown_seconds: float = 30.0, *, clock=time.monotonic) -> None:
+        if failure_threshold < 1 or window_seconds <= 0 or cooldown_seconds <= 0:
+            raise ValueError("Parâmetros do circuit breaker devem ser positivos.")
+        self.failure_threshold = failure_threshold
+        self.window_seconds = window_seconds
+        self.cooldown_seconds = cooldown_seconds
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._circuits: dict[str, _AliasCircuit] = {}
+
+    def _get(self, alias: str) -> _AliasCircuit:
+        return self._circuits.setdefault(alias, _AliasCircuit(failures=[]))
+
+    def _advance(self, circuit: _AliasCircuit, now: float) -> None:
+        if circuit.state == "open" and now - circuit.opened_at >= self.cooldown_seconds:
+            circuit.state = "half_open"
+            circuit.probe_in_flight = False
+
+    def before_call(self, alias: str) -> None:
+        with self._lock:
+            circuit = self._get(alias)
+            now = self._clock()
+            self._advance(circuit, now)
+            if circuit.state == "open":
+                raise CircuitOpenError(f"Circuito aberto para o alias {alias!r}.")
+            if circuit.state == "half_open":
+                if circuit.probe_in_flight:
+                    raise CircuitOpenError(f"Sonda de recuperação já está em curso para {alias!r}.")
+                circuit.probe_in_flight = True
+
+    def record_success(self, alias: str) -> None:
+        with self._lock:
+            circuit = self._get(alias)
+            if circuit.state == "half_open":
+                circuit.state = "closed"
+                circuit.probe_in_flight = False
+                circuit.failures = []
+
+    def record_failure(self, alias: str, error: object) -> None:
+        status = _http_status(error)
+        with self._lock:
+            circuit = self._get(alias)
+            now = self._clock()
+            self._advance(circuit, now)
+            if circuit.state == "half_open":
+                circuit.state = "open"
+                circuit.opened_at = now
+                circuit.probe_in_flight = False
+                return
+            if status not in {429, 503}:
+                return
+            failures = circuit.failures if circuit.failures is not None else []
+            cutoff = now - self.window_seconds
+            failures[:] = [failed_at for failed_at in failures if failed_at > cutoff]
+            failures.append(now)
+            circuit.failures = failures
+            if len(failures) >= self.failure_threshold:
+                circuit.state = "open"
+                circuit.opened_at = now
+                circuit.probe_in_flight = False
+
+    def state(self, alias: str) -> str:
+        with self._lock:
+            circuit = self._get(alias)
+            self._advance(circuit, self._clock())
+            return circuit.state
+
+    def cooldown_active(self, alias: str) -> bool:
+        return self.state(alias) == "open"
+
+    def reset(self) -> None:
+        with self._lock:
+            self._circuits.clear()
+
+
+def _http_status(error: object) -> int | None:
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(error, "code", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+_alias_circuit_breaker = AliasCircuitBreaker()
+
+
+def configure_alias_circuit_breaker(*, failure_threshold: int = 20,
+                                    window_seconds: float = 10.0,
+                                    cooldown_seconds: float = 30.0) -> AliasCircuitBreaker:
+    """Configura e instala o breaker padrão; também útil para testes."""
+    global _alias_circuit_breaker
+    _alias_circuit_breaker = AliasCircuitBreaker(
+        failure_threshold, window_seconds, cooldown_seconds
+    )
+    return _alias_circuit_breaker
+
+
+def alias_circuit_state(alias: str) -> str:
+    return _alias_circuit_breaker.state(alias)
+
+
+def alias_cooldown_active(alias: str) -> bool:
+    """Indica cooldown efetivo; após o prazo, a próxima chamada é half-open."""
+    return _alias_circuit_breaker.cooldown_active(alias)
 
 
 def _classify_tier(model_alias: str) -> str | None:
@@ -319,27 +445,35 @@ def _finish_model_call(requested_alias: str, call: _ModelCall, error: object) ->
 @contextmanager
 def track_model_call(requested_alias: str) -> Iterator[_ModelCall]:
     """Conta uma tentativa ao proxy e usa a rota retornada quando identificável."""
+    _alias_circuit_breaker.before_call(requested_alias)
     call = _ModelCall(requested_alias)
-    completed = False
     try:
         yield call
-        completed = True
     finally:
-        _finish_model_call(requested_alias, call, None if completed else sys.exception())
+        error = sys.exception()
+        if error is None:
+            _alias_circuit_breaker.record_success(requested_alias)
+        else:
+            _alias_circuit_breaker.record_failure(requested_alias, error)
+        _finish_model_call(requested_alias, call, error)
 
 
 @asynccontextmanager
 async def track_async_model_call(requested_alias: str):
     """Registra a chamada ADK sem bloquear o event loop com escrita SQLite."""
+    _alias_circuit_breaker.before_call(requested_alias)
     call = _ModelCall(requested_alias)
-    completed = False
     try:
         yield call
-        completed = True
     finally:
+        error = sys.exception()
+        if error is None:
+            _alias_circuit_breaker.record_success(requested_alias)
+        else:
+            _alias_circuit_breaker.record_failure(requested_alias, error)
         if _active_cycle.get() is not None or _usage_scope.get() is not None:
             await asyncio.to_thread(_finish_model_call, requested_alias, call,
-                                    None if completed else sys.exception())
+                                    error)
 
 
 def get_office_activity(db_path: Path) -> list[dict[str, Any]]:

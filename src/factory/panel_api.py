@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hmac
+import inspect
 import json
 import logging
 import ntpath
@@ -17,7 +18,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -29,23 +30,31 @@ import yaml
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from filelock import Timeout
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .benchmark_eval import parse_skill_document
 from .ceo_panel import list_pending
 from .db import SQLITE_TIMEOUT
 from .llm import CODE_MODEL, DEFAULT_LITELLM_BASE_URL, FAST_MODEL, MEDIA_MODEL, TRIAGE_MODEL
-from .runner import _task_lock
+from .runner import (
+    TaskAlreadyDecidedError, TaskNotFoundError, _read_workflow_progress,
+    _task_lock, run_task,
+)
 from .secrets_scanner import mask_secrets
-from .telemetry_budget import get_office_activity, open_model_usage
-from .workflow import APP_NAME
+from .telemetry_budget import alias_cooldown_active, get_office_activity, open_model_usage
+from .workflow import APP_NAME, WITH_AGENTS_STATE_KEY, WITH_ESTUDIOSO_STATE_KEY, build_app, open_session_service
+from google.adk.runners import Runner
+from google.adk.agents.run_config import RunConfig, StreamingMode
+from google.genai import types
+from .db import initialize_db, save_task_run
+from .telemetry_budget import model_usage_scope
 
 logger = logging.getLogger(__name__)
 _PROTECTED_PATHS = (".env", ".env.*", ".git/", "src/factory/guardrails.py", "AGENTS.md", "*.db*")
-_MUTATIONS = {"PUT", "POST", "DELETE"}
+_MUTATIONS = {"PUT", "POST", "PATCH", "DELETE"}
 _AGENT_NAMES = {
     "triagem": "triage", "triagem_agent": "triage", "triage_agent": "triage",
     "pesquisador": "research", "pesquisador_agent": "research", "research_agent": "research",
@@ -76,6 +85,257 @@ class ApiError(Exception):
 
 class _JSON(JSONResponse):
     media_type = "application/json; charset=utf-8"
+
+
+class ChatRequest(BaseModel):
+    sessionId: str | None = Field(default=None, min_length=1, max_length=200)
+    agentName: str = Field(min_length=1, max_length=120)
+    message: str = Field(min_length=1, max_length=100_000)
+
+
+class ApprovalDecision(BaseModel):
+    decision: Literal["approve", "reject"]
+    comment: str | None = Field(default=None, max_length=10_000)
+
+
+class TaskCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    description: str = Field(default="", max_length=20_000)
+    priority: Literal["low", "medium", "high"] = "medium"
+    assignedAgent: str | None = Field(default=None, max_length=120)
+
+
+class TaskPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=500)
+    description: str | None = Field(default=None, max_length=20_000)
+    status: Literal["todo", "in_progress", "blocked", "done"] | None = None
+    priority: Literal["low", "medium", "high"] | None = None
+    assignedAgent: str | None = Field(default=None, max_length=120)
+
+
+def _open_wal(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout=30000")
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    return connection
+
+
+def _ensure_runtime_tables(db_path: Path) -> None:
+    with closing(_open_wal(db_path)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS panel_approvals (
+                id TEXT PRIMARY KEY,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                user_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                invocation_id TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')),
+                created_at TEXT NOT NULL,
+                decided_at TEXT,
+                comment TEXT,
+                result TEXT
+            );
+            CREATE INDEX IF NOT EXISTS panel_approvals_status_created
+                ON panel_approvals(status, created_at DESC);
+            CREATE TABLE IF NOT EXISTS panel_tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('todo','in_progress','blocked','done')),
+                priority TEXT NOT NULL CHECK(priority IN ('low','medium','high')),
+                assigned_agent TEXT,
+                locked_by TEXT,
+                locked_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS panel_heartbeats (
+                name TEXT PRIMARY KEY,
+                triggered_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                last_status TEXT NOT NULL
+            );
+        """)
+
+
+def _approval_id(user_id: str, session_id: str, invocation_id: str, call_id: str) -> str:
+    scope = json.dumps([user_id, session_id, invocation_id, call_id], ensure_ascii=False,
+                       separators=(",", ":"))
+    return __import__("hashlib").sha256(scope.encode("utf-8")).hexdigest()[:32]
+
+
+def _approval_call(session, task_run) -> tuple[str, dict]:
+    for event in session.events:
+        if event.invocation_id != task_run.invocation_id:
+            continue
+        for call in event.get_function_calls():
+            if call.id == task_run.call_id and call.name == task_run.call_name:
+                args = dict(call.args or {})
+                return mask_secrets(str(args.get("message") or "A aprovação aguarda decisão.")), args
+    return "A aprovação aguarda decisão.", {}
+
+
+async def _save_approval(db_path: Path, session, task_run, agent_name: str) -> dict:
+    summary, payload = _approval_call(session, task_run)
+    approval_id = _approval_id(task_run.user_id, task_run.session_id,
+                               task_run.invocation_id, task_run.call_id)
+    dedupe_key = json.dumps([task_run.user_id, task_run.session_id,
+                             task_run.invocation_id, task_run.call_id],
+                            ensure_ascii=False, separators=(",", ":"))
+    created = _iso_time(getattr(session, "last_update_time", None)) \
+        or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    with closing(_open_wal(db_path)) as conn, conn:
+        conn.execute("""INSERT OR IGNORE INTO panel_approvals
+            (id,dedupe_key,user_id,session_id,invocation_id,call_id,agent_name,tool_name,
+             summary,payload_json,status,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?)""",
+            (approval_id, dedupe_key, task_run.user_id, task_run.session_id,
+             task_run.invocation_id, task_run.call_id, mask_secrets(agent_name),
+             task_run.call_name, summary, json.dumps(payload, ensure_ascii=False), created))
+        row = conn.execute("SELECT * FROM panel_approvals WHERE dedupe_key=?", (dedupe_key,)).fetchone()
+    return _public_approval(row)
+
+
+def _public_approval(row: sqlite3.Row) -> dict:
+    try:
+        payload = json.loads(row["payload_json"])
+    except (TypeError, ValueError):
+        payload = {}
+    return {"id": row["id"], "sessionId": mask_secrets(row["session_id"]),
+            "agentName": mask_secrets(row["agent_name"]), "toolName": mask_secrets(row["tool_name"]),
+            "summary": mask_secrets(row["summary"]),
+            "payload": _mask_json(payload) if isinstance(payload, dict) else {}, "status": row["status"],
+            "createdAt": row["created_at"], "decidedAt": row["decided_at"]}
+
+
+def _mask_json(value):
+    if isinstance(value, str):
+        return mask_secrets(value)
+    if isinstance(value, list):
+        return [_mask_json(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _mask_json(item) for key, item in value.items()}
+    return value
+
+
+def _task_json(row: sqlite3.Row) -> dict:
+    return {"id": row["id"], "title": mask_secrets(row["title"]),
+            "description": mask_secrets(row["description"]), "status": row["status"],
+            "priority": row["priority"], "assignedAgent": mask_secrets(row["assigned_agent"])
+            if row["assigned_agent"] else None, "lockedBy": row["locked_by"],
+            "lockedAt": row["locked_at"], "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"]}
+
+
+def _sse(data: Mapping) -> bytes:
+    return ("data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n\n").encode("utf-8")
+
+
+async def _default_chat_events(db_path: Path, workspace: Path, session_id: str,
+                              agent_name: str, message: str) -> AsyncIterator[dict]:
+    """Executa o workflow real do ADK e traduz seus eventos para o protocolo SSE local."""
+    from .db import TaskRun
+
+    await initialize_db(db_path)
+    _ensure_runtime_tables(db_path)
+    async with open_session_service(db_path) as sessions:
+        key = {"app_name": APP_NAME, "user_id": "local", "session_id": session_id}
+        session = await sessions.get_session(**key)
+        if session is None:
+            session = await sessions.create_session(
+                **key, state={WITH_AGENTS_STATE_KEY: False, WITH_ESTUDIOSO_STATE_KEY: False})
+        paused_tool = None
+        async with Runner(app=build_app(db_path, workspace=workspace),
+                          session_service=sessions) as runner:
+            with model_usage_scope(db_path, session_id):
+                async for event in runner.run_async(
+                    user_id="local", session_id=session_id,
+                    new_message=types.Content(role="user", parts=[types.Part.from_text(text=message)]),
+                    run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+                ):
+                    for call in event.get_function_calls():
+                        if not call.name:
+                            continue
+                        args = dict(call.args or {})
+                        yield {"type": "tool_call", "id": call.id or "", "name": call.name,
+                               "args": args}
+                        if call.name == "adk_request_input":
+                            paused_tool = (call.id, call.name, args, event.invocation_id)
+                    for response in event.get_function_responses():
+                        if response.name:
+                            output = json.dumps(response.response or {}, ensure_ascii=False)
+                            yield {"type": "tool_result", "id": response.id or "",
+                                   "name": response.name, "output": mask_secrets(output)}
+                    content = event.content
+                    if content is not None:
+                        for part in content.parts or []:
+                            if part.text:
+                                yield {"type": "message", "content": mask_secrets(part.text)}
+        session = await sessions.get_session(**key)
+    progress = _read_workflow_progress(session) if session is not None else None
+    if progress is not None:
+        await save_task_run(db_path, progress)
+    if progress is not None and progress.status == "paused":
+        approval = await _save_approval(db_path, session, progress, agent_name)
+        yield {"type": "needs_approval", "approvalId": approval["id"],
+               "sessionId": session_id, "agentName": agent_name,
+               "toolName": approval["toolName"], "summary": approval["summary"],
+               "payload": approval["payload"]}
+        yield {"type": "done", "sessionId": session_id, "status": "paused"}
+    else:
+        yield {"type": "done", "sessionId": session_id, "status": "completed"}
+
+
+def _heartbeat_defaults() -> list[dict]:
+    return [{"name": "scheduler-recovery", "trigger": "interval", "schedule": "every 5 minutes",
+             "agentName": "scheduler", "enabled": True, "maxTurns": 1, "timeoutSeconds": 60}]
+
+
+def _read_heartbeats(root: Path, db_path: Path) -> list[dict]:
+    path = root / "config" / "heartbeats.yaml"
+    entries = None
+    if path.is_file():
+        value = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(value, dict):
+            entries = value.get("heartbeats")
+        elif isinstance(value, list):
+            entries = value
+    if not isinstance(entries, list):
+        entries = _heartbeat_defaults()
+    result = []
+    last = {}
+    if db_path.is_file():
+        with _read_db(db_path) as conn:
+            if "panel_heartbeats" in _tables(conn):
+                last = {row["name"]: row for row in conn.execute("SELECT * FROM panel_heartbeats")}
+    triggers = {"interval", "new_task", "mention", "manual", "approval_decision"}
+    for item in entries:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        name = item["name"]
+        trigger = item.get("trigger", "interval")
+        if trigger not in triggers:
+            continue
+        previous = last.get(name)
+        result.append({
+            "name": mask_secrets(name), "trigger": trigger,
+            "schedule": item.get("schedule") if isinstance(item.get("schedule"), str) else None,
+            "agentName": mask_secrets(str(item.get("agentName", item.get("agent_name", "scheduler")))),
+            "enabled": item.get("enabled", True) is True,
+            "maxTurns": item.get("maxTurns", item.get("max_turns", 1)),
+            "timeoutSeconds": item.get("timeoutSeconds", item.get("timeout_seconds", 60)),
+            "lastRunAt": previous["triggered_at"] if previous else None,
+            "lastStatus": previous["last_status"] if previous else None,
+        })
+    return result
 
 
 def _error(status: int, code: str, detail: str, *, headers=None) -> _JSON:
@@ -167,9 +427,23 @@ def _public_session(row: sqlite3.Row, status: str) -> dict:
 
 
 async def _pending_sessions(db_path: Path, rows: list[sqlite3.Row]) -> set[tuple[str, str]]:
-    if not any(row["task_status"] == "paused" for row in rows):
-        return set()
-    return {(item["user_id"], item["session_id"]) for item in await list_pending(db_path)}
+    pending = {(item["user_id"], item["session_id"]) for item in await list_pending(db_path)} \
+        if any(row["task_status"] == "paused" for row in rows) else set()
+    if db_path.is_file():
+        with _read_db(db_path) as conn:
+            if "panel_approvals" in _tables(conn):
+                pending.update((row["user_id"], row["session_id"]) for row in conn.execute(
+                    "SELECT user_id,session_id FROM panel_approvals WHERE status='pending'"))
+    return pending
+
+
+def _pending_approval_count(db_path: Path, fallback: int = 0) -> int:
+    if not db_path.is_file():
+        return fallback
+    with _read_db(db_path) as conn:
+        if "panel_approvals" not in _tables(conn):
+            return fallback
+        return conn.execute("SELECT count(*) FROM panel_approvals WHERE status='pending'").fetchone()[0]
 
 
 def _session_status(db_path: Path, row: sqlite3.Row, pending: set[tuple[str, str]]) -> str:
@@ -311,6 +585,7 @@ def create_app(
     allow_vite_dev: bool = False,
     port: int = 8080,
     health_transport: httpx.AsyncBaseTransport | None = None,
+    chat_runner: Callable | None = None,
 ) -> FastAPI:
     """Cria o painel com workspace, banco e sondas injetáveis em testes."""
     root = Path(workspace_root or os.getenv("FACTORY_WORKSPACE_ROOT") or Path.cwd()).resolve()
@@ -336,7 +611,7 @@ def create_app(
     if vite_origins:
         origins.update(vite_origins)
         app.add_middleware(CORSMiddleware, allow_origins=sorted(vite_origins),
-                           allow_methods=["GET", "PUT", "POST", "DELETE"],
+                           allow_methods=["GET", "PUT", "POST", "PATCH", "DELETE"],
                            allow_headers=["X-Factory-Token", "Content-Type"])
 
     @app.middleware("http")
@@ -355,7 +630,7 @@ def create_app(
             if preflight not in _MUTATIONS | {"GET"} or not requested_headers <= allowed_headers:
                 return _error(400, "BAD_REQUEST", "Invalid CORS preflight")
             return _JSON({}, headers={"Access-Control-Allow-Origin": values[0], "Vary": "Origin",
-                                     "Access-Control-Allow-Methods": "GET, PUT, POST, DELETE",
+                                     "Access-Control-Allow-Methods": "GET, PUT, POST, PATCH, DELETE",
                                      "Access-Control-Allow-Headers": "Content-Type, X-Factory-Token"})
         if request.method in _MUTATIONS:
             received = request.headers.getlist("origin")
@@ -364,7 +639,9 @@ def create_app(
                 received = request.headers.getlist("referer")
             if received and (len(received) != 1 or not _origin_matches(received[0], origins, referer=referer)):
                 return _error(403, "INVALID_ORIGIN", "Invalid Origin")
-            if request.url.path.startswith("/api/workspace/"):
+            if (request.url.path.startswith("/api/workspace/")
+                    or request.url.path == "/api/chat/stream"
+                    or request.url.path.startswith(("/api/approvals", "/api/tasks", "/api/heartbeats"))):
                 supplied = request.headers.getlist("x-factory-token")
                 if len(supplied) != 1 or not hmac.compare_digest(supplied[0].encode(), session_token.encode()):
                     origin = request.headers.get("origin")
@@ -454,6 +731,10 @@ def create_app(
         )
         pending = await _pending_sessions(database, active_rows)
         active = await asyncio.to_thread(_active_runs, database, active_rows, pending)
+        pending_approval_count = await asyncio.to_thread(
+            _pending_approval_count, database,
+            sum(row["waitingForInput"] for row in active),
+        )
         active_names = {row["agentName"] for row in active if row["status"] == "running"}
         active_names.update(_agent_name(row["agent_name"]) for row in activity if row["status"] == "working")
         recent = await asyncio.to_thread(
@@ -462,10 +743,201 @@ def create_app(
         return {
             "status": "ok" if all(service["status"] in {"ok", "disabled"} for service in services.values()) else "degraded",
             "uptimeSeconds": int(time.monotonic() - started), "services": services,
-            "metrics": {"activeAgents": len(active_names), "pendingApprovals": sum(row["waitingForInput"] for row in active),
+            "metrics": {"activeAgents": len(active_names), "pendingApprovals": pending_approval_count,
                         "totalSkills": len(skills), "memoryEntries": count, "todayCostUsd": cost},
             "recentSessions": recent,
         }
+
+    @app.post("/api/chat/stream")
+    async def chat_stream(body: ChatRequest):
+        session_id = body.sessionId or secrets.token_urlsafe(18)
+
+        async def events():
+            yield _sse({"type": "session", "sessionId": session_id, "agentName": mask_secrets(body.agentName)})
+            try:
+                source = (chat_runner(session_id, body.agentName, body.message) if chat_runner else
+                          _default_chat_events(database, root, session_id, body.agentName, body.message))
+                if inspect.isawaitable(source):
+                    source = await source
+                async for event in source:
+                    if not isinstance(event, Mapping) or event.get("type") == "session":
+                        continue
+                    if event.get("type") not in {"tool_call", "tool_result", "message", "needs_approval", "done", "error"}:
+                        continue
+                    yield _sse(event)
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, TimeoutError) as error:
+                logger.warning("Falha na execução SSE (%s).", mask_secrets(type(error).__name__))
+                yield _sse({"type": "error", "code": "CHAT_UNAVAILABLE",
+                            "detail": "Chat execution unavailable"})
+            except Exception as error:
+                logger.warning("Falha inesperada na execução SSE (%s).",
+                               mask_secrets(type(error).__name__))
+                yield _sse({"type": "error", "code": "CHAT_UNAVAILABLE",
+                            "detail": "Chat execution unavailable"})
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/approvals")
+    def approvals(status: Literal["pending", "approved", "rejected", "all"] = "pending"):
+        if not database.is_file():
+            return {"approvals": []}
+        with _read_db(database) as conn:
+            if "panel_approvals" not in _tables(conn):
+                return {"approvals": []}
+            query = "SELECT * FROM panel_approvals"
+            params: tuple = ()
+            if status != "all":
+                query += " WHERE status=?"
+                params = (status,)
+            query += " ORDER BY created_at DESC, id"
+            rows = conn.execute(query, params).fetchall()
+        return {"approvals": [_public_approval(row) for row in rows]}
+
+    @app.post("/api/approvals/{approval_id}")
+    async def decide_approval(approval_id: str, body: ApprovalDecision):
+        if not database.is_file():
+            raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval not found")
+        with closing(_open_wal(database)) as conn, conn:
+            if "panel_approvals" not in _tables(conn):
+                raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval not found")
+            row = conn.execute("SELECT * FROM panel_approvals WHERE id=?", (approval_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval not found")
+            if row["status"] != "pending":
+                raise ApiError(409, "APPROVAL_ALREADY_DECIDED", "Approval already decided")
+            decided_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            decision = "approved" if body.decision == "approve" else "rejected"
+            changed = conn.execute("""UPDATE panel_approvals SET status=?, decided_at=?, comment=?
+                WHERE id=? AND status='pending'""",
+                (decision, decided_at, mask_secrets(body.comment or ""), approval_id)).rowcount
+            if not changed:
+                raise ApiError(409, "APPROVAL_ALREADY_DECIDED", "Approval already decided")
+        try:
+            task_run = await run_task(database, row["user_id"], row["session_id"], "decide",
+                                      approved=body.decision == "approve")
+        except TaskAlreadyDecidedError as error:
+            raise ApiError(409, "APPROVAL_ALREADY_DECIDED", "Approval already decided") from error
+        except (TaskNotFoundError, ValueError) as error:
+            with closing(_open_wal(database)) as conn, conn:
+                conn.execute("UPDATE panel_approvals SET status='pending',decided_at=NULL,comment=NULL "
+                             "WHERE id=? AND status=?", (approval_id, decision))
+            raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval session not found") from error
+        except (OSError, sqlite3.Error, RuntimeError, TimeoutError) as error:
+            with closing(_open_wal(database)) as conn, conn:
+                conn.execute("UPDATE panel_approvals SET status='pending',decided_at=NULL,comment=NULL "
+                             "WHERE id=? AND status=?", (approval_id, decision))
+            logger.warning("Falha ao retomar aprovação (%s).", mask_secrets(type(error).__name__))
+            raise ApiError(503, "APPROVAL_RESUME_FAILED", "Approval could not be resumed") from error
+        result = decision
+        resumed = task_run is not None
+        if task_run is not None:
+            with closing(_open_wal(database)) as conn, conn:
+                conn.execute("UPDATE panel_approvals SET result=? WHERE id=?", (result, approval_id))
+        return {"id": approval_id, "sessionId": mask_secrets(row["session_id"]),
+                "status": decision, "resumed": resumed, "result": result if resumed else None}
+
+    @app.get("/api/tasks")
+    def tasks(status: Literal["todo", "in_progress", "blocked", "done"] | None = None):
+        if not database.is_file():
+            return {"tasks": []}
+        with _read_db(database) as conn:
+            if "panel_tasks" not in _tables(conn):
+                return {"tasks": []}
+            query, params = "SELECT * FROM panel_tasks", ()
+            if status:
+                query += " WHERE status=?"
+                params = (status,)
+            query += " ORDER BY created_at DESC, id"
+            rows = conn.execute(query, params).fetchall()
+        return {"tasks": [_task_json(row) for row in rows]}
+
+    @app.post("/api/tasks", status_code=201)
+    def create_task(body: TaskCreate):
+        _ensure_runtime_tables(database)
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        task_id = secrets.token_urlsafe(12)
+        with closing(_open_wal(database)) as conn, conn:
+            conn.execute("""INSERT INTO panel_tasks
+                (id,title,description,status,priority,assigned_agent,created_at,updated_at)
+                VALUES (?,?,?,'todo',?,?,?,?)""",
+                (task_id, mask_secrets(body.title), mask_secrets(body.description), body.priority,
+                 mask_secrets(body.assignedAgent) if body.assignedAgent else None, now, now))
+            row = conn.execute("SELECT * FROM panel_tasks WHERE id=?", (task_id,)).fetchone()
+        return _task_json(row)
+
+    @app.get("/api/tasks/{task_id}")
+    def task_detail(task_id: str):
+        if not database.is_file():
+            raise ApiError(404, "TASK_NOT_FOUND", "Task not found")
+        with _read_db(database) as conn:
+            if "panel_tasks" not in _tables(conn):
+                raise ApiError(404, "TASK_NOT_FOUND", "Task not found")
+            row = conn.execute("SELECT * FROM panel_tasks WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "TASK_NOT_FOUND", "Task not found")
+        return _task_json(row)
+
+    @app.patch("/api/tasks/{task_id}")
+    def update_task(task_id: str, body: TaskPatch):
+        if not database.is_file():
+            raise ApiError(404, "TASK_NOT_FOUND", "Task not found")
+        _ensure_runtime_tables(database)
+        changes = body.model_dump(exclude_unset=True)
+        if not changes:
+            return task_detail(task_id)
+        columns = {"title": "title", "description": "description", "status": "status",
+                   "priority": "priority", "assignedAgent": "assigned_agent"}
+        updates = []
+        values = []
+        for key, value in changes.items():
+            if value is None and key != "assignedAgent":
+                continue
+            updates.append(f"{columns[key]}=?")
+            values.append(mask_secrets(value) if isinstance(value, str) else value)
+        if updates:
+            updates.append("updated_at=?")
+            values.extend([datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), task_id])
+            with closing(_open_wal(database)) as conn, conn:
+                changed = conn.execute(f"UPDATE panel_tasks SET {','.join(updates)} WHERE id=?", values).rowcount
+            if not changed:
+                raise ApiError(404, "TASK_NOT_FOUND", "Task not found")
+        return task_detail(task_id)
+
+    @app.get("/api/heartbeats")
+    def heartbeats():
+        return {"heartbeats": _read_heartbeats(root, database)}
+
+    @app.post("/api/heartbeats/{name}/trigger")
+    async def trigger_heartbeat(name: str):
+        configured = {item["name"]: item for item in _read_heartbeats(root, database)}.get(name)
+        if configured is None:
+            raise ApiError(404, "HEARTBEAT_NOT_FOUND", "Heartbeat not found")
+        if not configured["enabled"]:
+            raise ApiError(409, "HEARTBEAT_DISABLED", "Heartbeat is disabled")
+        _ensure_runtime_tables(database)
+        triggered = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        with closing(_open_wal(database)) as conn, conn:
+            conn.execute("""INSERT INTO panel_heartbeats(name,triggered_at,status,last_status)
+                VALUES (?,?,'queued','queued') ON CONFLICT(name) DO UPDATE SET
+                triggered_at=excluded.triggered_at,status='queued',last_status='queued'""",
+                (name, triggered))
+
+        async def execute() -> None:
+            from .scheduler import run_cycle
+            status = "completed"
+            try:
+                await run_cycle(database, office_root=root)
+            except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
+                status = "failed"
+                logger.warning("Heartbeat falhou (%s).", mask_secrets(type(error).__name__))
+            finally:
+                with closing(_open_wal(database)) as conn, conn:
+                    conn.execute("UPDATE panel_heartbeats SET status=?,last_status=? WHERE name=?",
+                                 (status, status, name))
+
+        asyncio.create_task(execute(), name=f"heartbeat:{name}")
+        return {"name": mask_secrets(name), "triggered": True, "status": "queued", "triggeredAt": triggered}
 
     register_workspace_routes(app, root)
     register_catalog_routes(app, root, database)
@@ -1072,9 +1544,20 @@ def register_usage_routes(app: FastAPI, db_path: Path) -> None:
         by_alias = [
             {"alias": row["alias"], "requests": row["requests"],
              "inputTokens": row["input_tokens"], "outputTokens": row["output_tokens"],
-             "costUsd": row["cost_usd"], "cooldownActive": row["cooldown_until"] > now.isoformat()}
+             "costUsd": row["cost_usd"], "cooldownActive": (
+                 row["cooldown_until"] > now.isoformat()
+                 or alias_cooldown_active(row["alias"])
+             )}
             for row in rows
         ]
+        known_aliases = {item["alias"] for item in by_alias}
+        by_alias.extend(
+            {"alias": alias, "requests": 0, "inputTokens": 0, "outputTokens": 0,
+             "costUsd": 0.0, "cooldownActive": True}
+            for alias in (TRIAGE_MODEL, FAST_MODEL, CODE_MODEL, MEDIA_MODEL)
+            if alias not in known_aliases and alias_cooldown_active(alias)
+        )
+        by_alias.sort(key=lambda item: item["alias"])
         return {"periodDays": days,
                 "totalCostUsd": sum((item["costUsd"] for item in by_alias), 0.0),
                 "totalTokens": sum(item["inputTokens"] + item["outputTokens"] for item in by_alias),

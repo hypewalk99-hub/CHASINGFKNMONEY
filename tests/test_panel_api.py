@@ -18,7 +18,7 @@ from google.genai import types
 
 from factory import telemetry_budget
 from factory.db import initialize_db
-from factory.llm import MEDIA_MODEL, TRIAGE_MODEL
+from factory.llm import CODE_MODEL, MEDIA_MODEL, TRIAGE_MODEL
 from factory.memory import SQLiteMemoryService
 from factory.panel_api import app, create_app
 from factory.runner import run_task
@@ -493,6 +493,20 @@ def test_usage_routes_leave_missing_db_and_unattributed_legacy_metrics_untouched
         assert invalid.status_code == 422 and set(invalid.json()) == {"detail", "code"}
 
 
+def test_costs_include_live_alias_breaker_state_without_usage(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "factory.panel_api.alias_cooldown_active",
+        lambda alias: alias == CODE_MODEL,
+    )
+    with TestClient(create_app(workspace_root=tmp_path, db_path=tmp_path / "factory.db",
+                               allow_test_host=True)) as client:
+        costs = client.get("/api/costs").json()
+    assert costs["byAlias"] == [{
+        "alias": CODE_MODEL, "requests": 0, "inputTokens": 0, "outputTokens": 0,
+        "costUsd": 0.0, "cooldownActive": True,
+    }]
+
+
 def test_panel_module_exports_local_app_and_serves_auth_settings(tmp_path, monkeypatch):
     assert app.title == "Factory Panel API"
     monkeypatch.setenv("FACTORY_PANEL_TOKEN", "configured-local-token")
@@ -629,6 +643,148 @@ def test_module_serves_assets_and_spa_without_swallowing_api_errors(tmp_path):
             _assert_workspace_error(client.get(path), 503, "FRONTEND_UNAVAILABLE")
         assert client.get("/api/auth/needs-setup").status_code == 200
         _assert_workspace_error(client.get("/api/does-not-exist"), 404, "NOT_FOUND")
+
+
+def test_chat_stream_emits_injected_events_and_requires_panel_token(tmp_path):
+    async def chat_runner(session_id, agent_name, message):
+        assert (agent_name, message) == ("triage", "Olá")
+        yield {"type": "tool_call", "id": "tool-1", "name": "lookup", "args": {"q": "x"}}
+        yield {"type": "tool_result", "id": "tool-1", "name": "lookup", "output": "ok"}
+        yield {"type": "message", "content": "Olá", "delta": "Olá"}
+        yield {"type": "needs_approval", "approvalId": "approval-1", "sessionId": session_id,
+               "agentName": agent_name, "toolName": "edit", "summary": "Confirmar?", "payload": {}}
+        yield {"type": "done", "sessionId": session_id, "status": "paused"}
+
+    app = create_app(workspace_root=tmp_path, db_path=tmp_path / "runtime.db", token="token",
+                     allow_test_host=True, chat_runner=chat_runner)
+    with TestClient(app) as client:
+        unauthorized = client.post("/api/chat/stream", json={"agentName": "triage", "message": "Olá"})
+        _assert_workspace_error(unauthorized, 401, "UNAUTHORIZED")
+        response = client.post("/api/chat/stream", headers={**_WORKSPACE_HEADERS, "X-Factory-Token": "token"},
+                               json={"sessionId": "sse-1", "agentName": "triage", "message": "Olá"})
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        events = [json.loads(frame.removeprefix("data: "))
+                  for frame in response.text.strip().split("\n\n")]
+        assert [event["type"] for event in events] == [
+            "session", "tool_call", "tool_result", "message", "needs_approval", "done"]
+        assert events[0] == {"type": "session", "sessionId": "sse-1", "agentName": "triage"}
+
+    async def broken_runner(*args):
+        raise KeyError("internal detail")
+        yield {}
+
+    broken = create_app(workspace_root=tmp_path, token="token", allow_test_host=True,
+                        chat_runner=broken_runner)
+    with TestClient(broken) as client:
+        response = client.post("/api/chat/stream", headers={**_WORKSPACE_HEADERS, "X-Factory-Token": "token"},
+                               json={"agentName": "triage", "message": "Olá"})
+        assert json.loads(response.text.strip().split("\n\n")[-1].removeprefix("data: ")) == {
+            "type": "error", "code": "CHAT_UNAVAILABLE", "detail": "Chat execution unavailable"}
+
+
+def test_request_input_approval_persists_across_app_recreation_and_decision(tmp_path, monkeypatch):
+    db = tmp_path / "factory.db"
+    token_headers = {**_WORKSPACE_HEADERS, "X-Factory-Token": "local-test-session"}
+    first = create_app(workspace_root=tmp_path, db_path=db, token="local-test-session", allow_test_host=True)
+    with TestClient(first) as client:
+        response = client.post("/api/chat/stream", headers=token_headers,
+                               json={"sessionId": "persisted-approval", "agentName": "triage",
+                                     "message": "Ação que exige aprovação"})
+        assert response.status_code == 200
+        events = [json.loads(frame.removeprefix("data: "))
+                  for frame in response.text.strip().split("\n\n")]
+        assert [event["type"] for event in events][-2:] == ["needs_approval", "done"]
+        approval = events[-2]
+        assert approval["sessionId"] == "persisted-approval"
+        assert client.get("/api/approvals").json()["approvals"][0]["id"] == approval["approvalId"]
+        assert client.get("/api/overview").json()["metrics"]["pendingApprovals"] == 1
+        assert client.get("/api/agents/active").json()["active"][0]["waitingForInput"] is True
+
+    restarted = create_app(workspace_root=tmp_path, db_path=db, token="local-test-session", allow_test_host=True)
+    with TestClient(restarted) as client:
+        stored = client.get("/api/approvals").json()["approvals"]
+        assert len(stored) == 1 and stored[0]["id"] == approval["approvalId"]
+        from factory import panel_api
+
+        real_run_task = panel_api.run_task
+
+        async def fail_resume(*args, **kwargs):
+            raise RuntimeError("temporary runner failure")
+
+        monkeypatch.setattr(panel_api, "run_task", fail_resume)
+        failed = client.post(f"/api/approvals/{approval['approvalId']}", headers=token_headers,
+                             json={"decision": "approve"})
+        _assert_workspace_error(failed, 503, "APPROVAL_RESUME_FAILED")
+        assert client.get("/api/approvals").json()["approvals"][0]["status"] == "pending"
+        monkeypatch.setattr(panel_api, "run_task", real_run_task)
+        result = client.post(f"/api/approvals/{approval['approvalId']}", headers=token_headers,
+                             json={"decision": "approve", "comment": "Revisado"})
+        assert result.status_code == 200
+        assert result.json() == {"id": approval["approvalId"], "sessionId": "persisted-approval",
+                                 "status": "approved", "resumed": True, "result": "approved"}
+        assert client.get("/api/approvals").json()["approvals"] == []
+        all_items = client.get("/api/approvals?status=all").json()["approvals"]
+        assert all_items[0]["status"] == "approved" and all_items[0]["decidedAt"]
+        duplicate = client.post(f"/api/approvals/{approval['approvalId']}", headers=token_headers,
+                                json={"decision": "reject"})
+        _assert_workspace_error(duplicate, 409, "APPROVAL_ALREADY_DECIDED")
+
+        response = client.post("/api/chat/stream", headers=token_headers,
+                               json={"sessionId": "rejected-approval", "agentName": "triage",
+                                     "message": "Outra ação que exige aprovação"})
+        rejected_stream = [json.loads(frame.removeprefix("data: "))
+                           for frame in response.text.strip().split("\n\n")]
+        rejected_approval = rejected_stream[-2]
+        rejection = client.post(f"/api/approvals/{rejected_approval['approvalId']}", headers=token_headers,
+                                json={"decision": "reject"})
+        assert rejection.status_code == 200 and rejection.json()["status"] == "rejected"
+
+
+def test_task_crud_and_heartbeat_read_trigger(tmp_path, monkeypatch):
+    from factory import scheduler
+
+    async def run_cycle(*args, **kwargs):
+        return {"recovered": 0}
+
+    monkeypatch.setattr(scheduler, "run_cycle", run_cycle)
+    config = tmp_path / "config" / "heartbeats.yaml"
+    config.parent.mkdir()
+    config.write_text(
+        "heartbeats:\n  - name: manual-check\n    trigger: manual\n    agentName: scheduler\n"
+        "    enabled: true\n    maxTurns: 2\n    timeoutSeconds: 5\n",
+        encoding="utf-8", newline="\n")
+    app = create_app(workspace_root=tmp_path, db_path=tmp_path / "factory.db",
+                     token="local-test-session", allow_test_host=True)
+    with TestClient(app) as client:
+        headers = {**_WORKSPACE_HEADERS, "X-Factory-Token": "local-test-session"}
+        assert client.get("/api/tasks").json() == {"tasks": []}
+        missing = client.get("/api/tasks/nope")
+        _assert_workspace_error(missing, 404, "TASK_NOT_FOUND")
+        created = client.post("/api/tasks", headers=headers,
+                              json={"title": "Revisar fluxo", "description": "", "priority": "high",
+                                    "assignedAgent": "reviewer"})
+        assert created.status_code == 201
+        task = created.json()
+        assert task["status"] == "todo" and task["priority"] == "high"
+        assert task["assignedAgent"] == "reviewer" and task["lockedBy"] is None
+        assert client.get(f"/api/tasks/{task['id']}").json() == task
+        updated = client.patch(f"/api/tasks/{task['id']}", headers=headers,
+                               json={"status": "in_progress", "title": "Executar revisão"})
+        assert updated.status_code == 200 and updated.json()["status"] == "in_progress"
+        assert updated.json()["title"] == "Executar revisão"
+        assert len(client.get("/api/tasks?status=in_progress").json()["tasks"]) == 1
+        assert client.get("/api/heartbeats").json()["heartbeats"] == [{
+            "name": "manual-check", "trigger": "manual", "schedule": None,
+            "agentName": "scheduler", "enabled": True, "maxTurns": 2, "timeoutSeconds": 5,
+            "lastRunAt": None, "lastStatus": None,
+        }]
+        triggered = client.post("/api/heartbeats/manual-check/trigger", headers=headers)
+        assert triggered.status_code == 200
+        assert triggered.json()["name"] == "manual-check" and triggered.json()["triggered"] is True
+        assert triggered.json()["status"] in {"queued", "completed"}
+        _assert_workspace_error(client.post("/api/heartbeats/missing/trigger", headers=headers),
+                                404, "HEARTBEAT_NOT_FOUND")
         _assert_workspace_error(client.post("/api/auth/me"), 405, "METHOD_NOT_ALLOWED")
         dist = tmp_path / "web" / "dist"
         (dist / "assets").mkdir(parents=True)

@@ -12,9 +12,48 @@ FAST_MODEL = "holding-fast-free"
 CODE_MODEL = "holding-code-free"
 MEDIA_MODEL = "holding-media-free"
 MODEL_ALIASES = (TRIAGE_MODEL, FAST_MODEL, CODE_MODEL, MEDIA_MODEL)
+SMALL_OLLAMA_MODEL = "gemma3:4b"
+_SMALL_OLLAMA_ALLOWED_MODES = frozenset({"triage", "summary", "safe_pause"})
 
 
-def create_model(alias: str) -> "LiteLlm":
+class UnsafeOllamaFallbackError(RuntimeError):
+    """O fallback pequeno não pode atender este modo de execução."""
+
+
+def ollama_fallback_allowed(
+    model_name: str,
+    task_mode: str,
+    *,
+    destructive_tool_calling: bool = False,
+) -> bool:
+    """Permite gemma3:4b somente em triagem, resumo ou pausa segura."""
+    normalized_model = model_name.casefold().rsplit("/", 1)[-1]
+    if normalized_model != SMALL_OLLAMA_MODEL:
+        return True
+    return task_mode.casefold() in _SMALL_OLLAMA_ALLOWED_MODES and not destructive_tool_calling
+
+
+def validate_selected_model(
+    model_name: str,
+    task_mode: str,
+    *,
+    destructive_tool_calling: bool = False,
+) -> None:
+    """Retém resposta do fallback inseguro antes que o ADK a processe."""
+    if not ollama_fallback_allowed(
+        model_name, task_mode, destructive_tool_calling=destructive_tool_calling
+    ):
+        raise UnsafeOllamaFallbackError(
+            "gemma3:4b é permitido somente para triagem, resumo curto ou pausa segura."
+        )
+
+
+def create_model(
+    alias: str,
+    *,
+    task_mode: str | None = None,
+    destructive_tool_calling: bool = False,
+) -> "LiteLlm":
     if alias not in MODEL_ALIASES:
         raise ValueError(f"Apelido de modelo desconhecido {alias!r}.")
     api_key = os.getenv("LITELLM_API_KEY")
@@ -28,12 +67,24 @@ def create_model(alias: str) -> "LiteLlm":
 
     from .telemetry_budget import track_async_model_call
 
+    effective_mode = task_mode or {
+        TRIAGE_MODEL: "triage",
+        CODE_MODEL: "code_edit",
+    }.get(alias, "general")
+
     class ActivityClient(LiteLLMClient):
         async def acompletion(self, model, messages, tools, **kwargs):
             async with track_async_model_call(alias) as call:
                 response = await super().acompletion(model, messages, tools, **kwargs)
+                selected_model = getattr(response, "model", None)
+                if isinstance(selected_model, str):
+                    validate_selected_model(
+                        selected_model,
+                        effective_mode,
+                        destructive_tool_calling=destructive_tool_calling,
+                    )
                 call.observe(
-                    getattr(response, "model", None), getattr(response, "_response_headers", None),
+                    selected_model, getattr(response, "_response_headers", None),
                     usage=getattr(response, "usage", None),
                 )
                 return response

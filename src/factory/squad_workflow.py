@@ -9,8 +9,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from collections.abc import AsyncIterator
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from google.adk.agents.context import Context
@@ -32,11 +33,25 @@ from .benchmark_eval import (
     default_llm_caller,
     parse_skill_document,
 )
+from .artifact_graph import ContextRotMonitor, build_task_brief
 from .external_study import ESTUDIOSO_USER_ID
 from .guardrails import LocalGuardrailPlugin
 from .llm import CODE_MODEL, FAST_MODEL, TRIAGE_MODEL
 from .memory import SQLiteMemoryService
 from .workflow import APP_NAME
+
+logger = logging.getLogger(__name__)
+
+
+def _monitor_prompt(model_alias: str, prompt: str) -> None:
+    signal = ContextRotMonitor(model_alias).evaluate(prompt)
+    if signal.exceeded:
+        logger.warning(
+            "Prompt se aproxima do limite de contexto (%s tokens; sinal em %s) para %s.",
+            signal.estimated_tokens,
+            signal.threshold_tokens,
+            model_alias,
+        )
 
 
 def _load_skill_body(repo_path: Path, skill_name: str) -> str:
@@ -71,9 +86,11 @@ def build_squad_app(
         prompt = (
             "Retorne APENAS um JSON com: `objective` (str), `out_of_scope` (list[str]), "
             "`constraints` (list[str]), `acceptance_criteria` (list[str]), "
+            "`target_files` (list[str] com caminhos relativos exatos, sem inventar arquivos), "
             "`risks` (list[str]), `model_alias` (str).\n"
             f"Pedido: {task_prompt}"
         )
+        _monitor_prompt(TRIAGE_MODEL, prompt)
         raw = await asyncio.to_thread(llm, TRIAGE_MODEL, triage_skill, prompt)
         return _extract_json_object(raw) or {"objective": task_prompt, "raw": raw[:400]}
 
@@ -97,6 +114,7 @@ def build_squad_app(
             + ("\n---\n".join(recalled_texts) if recalled_texts else "(nenhuma memória prévia)")
             + "\nEntregue recomendações verificáveis, riscos e limites de escopo para o Coder."
         )
+        _monitor_prompt(FAST_MODEL, prompt)
         notes = await asyncio.to_thread(llm, FAST_MODEL, research_skill, prompt)
         return {"memories_recalled": len(recalled_texts), "research_notes": notes}
 
@@ -113,13 +131,44 @@ def build_squad_app(
             feedback_block = f"\nCORRIJA ESTES BLOQUEIOS DA REVISÃO ANTERIOR:\n{feedback}\n"
         else:
             feedback_block = ""
+        triage = node_input["triage"]
+        title = str(triage.get("objective") or task_prompt[:160])
+        proposed_files = triage.get("target_files") or triage.get("files") or ()
+        if isinstance(proposed_files, str):
+            proposed_files = (proposed_files,)
+        if not isinstance(proposed_files, (list, tuple)):
+            proposed_files = ()
+        target_files = []
+        for value in proposed_files:
+            if not isinstance(value, str) or not value.strip():
+                continue
+            path = Path(value.strip().replace("\\", "/"))
+            if (path.is_absolute() or PureWindowsPath(value).drive
+                    or ".." in path.parts):
+                continue
+            target_files.append(path.as_posix())
+        proposed_criteria = triage.get("acceptance_criteria") or ()
+        if isinstance(proposed_criteria, str):
+            proposed_criteria = (proposed_criteria,)
+        if not isinstance(proposed_criteria, (list, tuple)):
+            proposed_criteria = ()
+        acceptance_criteria = [item.strip() for item in proposed_criteria
+                               if isinstance(item, str) and item.strip()]
+        task_brief = build_task_brief(
+            task_id=str(triage.get("task_id") or "squad-coder"),
+            title=title,
+            scope=task_prompt,
+            files=target_files,
+            acceptance_criteria=acceptance_criteria,
+        )
         prompt = (
-            f"Tarefa: {task_prompt}\n"
-            f"Triagem: {json.dumps(node_input['triage'], ensure_ascii=False)}\n"
+            f"{task_brief}\n"
+            f"Triagem: {json.dumps(triage, ensure_ascii=False)}\n"
             f"Pesquisa: {node_input['research']['research_notes'][:1400]}\n"
             f"{feedback_block}"
             "Retorne APENAS um bloco ```python ... ``` com a implementação completa e limpa."
         )
+        _monitor_prompt(CODE_MODEL, prompt)
         raw = await asyncio.to_thread(llm, CODE_MODEL, coder_skill, prompt)
         return _extract_code_block(raw, "python")
 
@@ -141,6 +190,7 @@ def build_squad_app(
             f"Resultado pytest: ok={pytest_ok} ({pytest_detail})\n"
             f"Código candidato:\n```python\n{code}\n```"
         )
+        _monitor_prompt(FAST_MODEL, prompt)
         raw = await asyncio.to_thread(llm, FAST_MODEL, reviewer_skill, prompt)
         review = _extract_json_object(raw) or {
             "approved": False,

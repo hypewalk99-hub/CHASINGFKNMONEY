@@ -37,22 +37,32 @@ def _git(repo: Path, *args: str, timeout: float) -> str:
     return result.stdout.rstrip("\r\n")
 
 
-def collect_git_evidence(repo_path: Path, *, timeout: float = 10.0) -> GitEvidence:
-    """Retorna branch, HEAD, status, caminhos do diff e estatística agregada."""
+def collect_git_evidence(
+    repo_path: Path, *, timeout: float = 10.0, base: str | None = None, head: str | None = None,
+) -> GitEvidence:
+    """Retorna branch, HEAD, status e arquivos modificados no worktree ou entre refs."""
     repo = Path(repo_path).resolve()
     if not repo.is_dir():
         raise GitEvidenceError("O caminho do repositório não é uma pasta.")
     if timeout <= 0:
         raise ValueError("timeout deve ser positivo.")
     branch = _git(repo, "branch", "--show-current", timeout=timeout)
-    head = _git(repo, "rev-parse", "HEAD", timeout=timeout)
+    head_commit = _git(repo, "rev-parse", "HEAD", timeout=timeout)
     status = _git(repo, "status", "--short", timeout=timeout)
-    names = _git(repo, "diff", "--name-only", timeout=timeout)
-    stats = _git(repo, "diff", "--stat", timeout=timeout)
-    changed_files = tuple(line for line in names.splitlines() if line)
+    if (base is None) != (head is None):
+        raise ValueError("base e head precisam ser informados juntos.")
+    if base is None:
+        names = _git(repo, "diff", "--name-only", "-z", timeout=timeout)
+        stats = _git(repo, "diff", "--stat", timeout=timeout)
+        changed_files = tuple(name for name in names.split("\0") if name)
+    else:
+        names = _git(repo, "diff", "--name-only", "--diff-filter=ACMR", "-z",
+                     base, head, timeout=timeout)
+        stats = _git(repo, "diff", "--stat", base, head, timeout=timeout)
+        changed_files = tuple(name for name in names.split("\0") if name)
     return GitEvidence(
         branch=branch,
-        head_commit=head,
+        head_commit=head_commit,
         status_short=status,
         changed_files=changed_files,
         diff_stat=stats,

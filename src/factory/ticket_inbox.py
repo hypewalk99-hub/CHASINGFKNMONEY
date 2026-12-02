@@ -356,16 +356,9 @@ def reclaim_stale_locks(db_path: Path, ttl_seconds: float = 300.0, *, now: float
     if ttl_seconds < 0:
         raise ValueError("ttl_seconds não pode ser negativo.")
     timestamp = time.time() if now is None else now
-    cutoff = timestamp - ttl_seconds
     with closing(_connect(Path(db_path))) as connection:
         _begin(connection)
-        cursor = connection.execute(
-            """UPDATE swarm_tickets SET status = 'queued', locked_at = NULL,
-               locked_by = NULL, updated_at = ?
-               WHERE status = 'locked' AND locked_at IS NOT NULL AND locked_at <= ?""",
-            (timestamp, cutoff),
-        )
-        count = cursor.rowcount
+        count = _reclaim_stale_in_tx(connection, ttl_seconds, timestamp)
         connection.commit()
     return count
 

@@ -35,7 +35,7 @@ from .secrets_scanner import mask_secrets, scan_text
 from .squad_workflow import run_relay_cycle
 from .supervisor import recover_pending
 from .telemetry_budget import CircuitOpenError, track_agent_cycle
-from .ticket_inbox import get_active_ticket, get_relay_control, update_relay_control
+from .ticket_inbox import get_active_ticket, get_relay_control, reclaim_stale_locks, update_relay_control
 
 logger = logging.getLogger(__name__)
 
@@ -409,6 +409,19 @@ async def run_factory_loop(
     office = Path(office_root).resolve()
     sandbox = Path(sandbox_root).resolve() if sandbox_root else office / "sandbox"
     effective_backup = backup_dir or (db_path.parent / ".factory-locks" / "backups")
+    if db_path.is_file():
+        try:
+            reclaimed = reclaim_stale_locks(db_path, ttl_seconds=0.0)
+            relay_state = get_relay_control(db_path)
+            if reclaimed or relay_state.last_status == "running":
+                update_relay_control(
+                    db_path,
+                    last_status="recovered" if relay_state.last_status == "running" else relay_state.last_status,
+                    last_error="",
+                )
+                logger.info("Recuperação inicial do Escritório Vivo: reclaimed=%d", reclaimed)
+        except _RELAY_BOUNDARY_ERRORS as error:
+            logger.warning("Recuperação inicial de locks falhou (%s).", mask_secrets(type(error).__name__))
     while stop_event is None or not stop_event.is_set():
         try:
             await run_cycle(

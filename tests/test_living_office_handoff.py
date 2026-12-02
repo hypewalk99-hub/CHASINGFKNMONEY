@@ -411,3 +411,42 @@ def test_skill_needs_evolution_ignores_historical_low_baseline(tmp_path: Path):
     assert skill is None
     assert baseline == 1.0
 
+
+@pytest.mark.asyncio
+async def test_startup_recovery_reclaims_orphaned_locked_ticket(tmp_path: Path):
+    import asyncio
+    from factory.scheduler import run_factory_loop
+    from factory.ticket_inbox import reclaim_stale_locks
+
+    db = _setup_workspace(tmp_path)
+    enqueue_and_checkout_active(
+        db,
+        {"title": "Ticket interrompido"},
+        "pesquisador",
+        ticket_id="t-orphan",
+        dedupe_key="orphan-key",
+        now=100.0,
+    )
+    handoff_ticket(
+        db,
+        "t-orphan",
+        "pesquisador",
+        "pesquisador",
+        stage="pesquisador",
+        status="trabalhando",
+        summary="Interrompido no restart",
+        now=100.0,
+    )
+    update_relay_control(db, last_status="running", next_allowed_at=9e12)
+
+    stop_event = asyncio.Event()
+    stop_event.set()
+    await run_factory_loop(db, office_root=tmp_path, stop_event=stop_event)
+
+    assert get_active_ticket(db) is None
+    assert reclaim_stale_locks(db, ttl_seconds=0.0) == 0
+    desks = {d.agent_name: d for d in get_office_desks(db)}
+    assert desks["pesquisador"].status == "livre"
+    assert get_relay_control(db).last_status == "recovered"
+
+

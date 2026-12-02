@@ -322,5 +322,91 @@ def main() -> None:
     raise SystemExit(int(result.failures > 0))
 
 
+@dataclass(frozen=True)
+class DurableLesson:
+    """Lição durável extraída de correção de bug ou falha de teste."""
+
+    dedupe_key: str
+    root_cause: str
+    fix_applied: str
+    preventive_rule: str
+    source: str = "nightly"
+    created_at: str = ""
+
+
+def record_durable_lesson(
+    db_path: Path,
+    *,
+    root_cause: str,
+    fix_applied: str,
+    preventive_rule: str,
+    source: str = "nightly",
+    dedupe_key: str | None = None,
+    app_name: str = "factory_app",
+    user_id: str = "local",
+) -> bool:
+    """Grava lição durável com idempotência por `dedupe_key` e indexa na memória FTS5."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime, timezone
+    from google.genai import types
+    from .db import SQLITE_TIMEOUT
+    from .memory import _SCHEMA as _MEMORY_SCHEMA
+
+    for field_val in (root_cause, fix_applied, preventive_rule):
+        if not isinstance(field_val, str) or not field_val.strip():
+            raise ValueError("root_cause, fix_applied e preventive_rule são obrigatórios.")
+        if scan_text(field_val):
+            raise ValueError("Lição durável contém segredo e foi bloqueada.")
+        if _has_injection(field_val):
+            raise ValueError("Lição durável bloqueada por guardrail de injeção.")
+
+    key = dedupe_key or hashlib.sha256(
+        f"{root_cause.strip().casefold()}|{fix_applied.strip().casefold()}|{preventive_rule.strip().casefold()}".encode("utf-8")
+    ).hexdigest()
+    created_at = datetime.now(timezone.utc).isoformat()
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA busy_timeout={int(SQLITE_TIMEOUT * 1000)}")
+        conn.executescript(_MEMORY_SCHEMA)
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS durable_lessons (
+                id INTEGER PRIMARY KEY,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                root_cause TEXT NOT NULL,
+                fix_applied TEXT NOT NULL,
+                preventive_rule TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO durable_lessons
+               (dedupe_key, root_cause, fix_applied, preventive_rule, source, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (key, root_cause.strip(), fix_applied.strip(), preventive_rule.strip(), source, created_at),
+        )
+        inserted = cur.rowcount == 1
+        if inserted:
+            body = (
+                f"[lesson:{source}] causa={root_cause.strip()} | "
+                f"correcao={fix_applied.strip()} | regra={preventive_rule.strip()}"
+            )
+            content_json = types.Content(
+                role="model",
+                parts=[types.Part(text=body)],
+            ).model_dump_json()
+            conn.execute(
+                """INSERT OR IGNORE INTO factory_memories
+                   (app_name, user_id, session_id, event_id, author, timestamp, content_json, body)
+                   VALUES (?, ?, 'durable-lessons', ?, 'nightly_challenger', ?, ?, ?)""",
+                (app_name, user_id, f"lesson-{key[:24]}", created_at, content_json, body),
+            )
+    return inserted
+
+
 if __name__ == "__main__":
     main()

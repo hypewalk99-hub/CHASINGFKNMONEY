@@ -665,5 +665,77 @@ def main() -> None:
     raise SystemExit(result)
 
 
+@dataclass(frozen=True)
+class MemorySyncReport:
+    """Resumo da consolidação diária de notas do radar para a memória persistida."""
+
+    notes_scanned: int
+    synced: int
+    skipped: int
+
+
+def sync_radar_notes_to_memory(
+    db_path: Path,
+    *,
+    app_name: str = "factory_app",
+    user_id: str = "local",
+) -> MemorySyncReport:
+    """Consolida notas recentes do radar em `factory_memories` sem duplicar entradas."""
+    from contextlib import closing
+    from .memory import _SCHEMA as _MEMORY_SCHEMA
+
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    notes_scanned = 0
+    synced = 0
+    skipped = 0
+
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA busy_timeout={int(SQLITE_TIMEOUT * 1000)}")
+        conn.executescript(_MEMORY_SCHEMA)
+        has_notes = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='radar_notes'"
+        ).fetchone()
+        if not has_notes:
+            return MemorySyncReport(notes_scanned=0, synced=0, skipped=0)
+
+        rows = conn.execute(
+            "SELECT canonical_url, dedupe_key, target_partner, hypothesis, "
+            "concrete_change, expected_metric_gain, created_at "
+            "FROM radar_notes ORDER BY id ASC"
+        ).fetchall()
+        notes_scanned = len(rows)
+
+        for canonical_url, dedupe_key, target, hypothesis, change, gain, created_at in rows:
+            body = (
+                f"[radar:{target}] {hypothesis} | "
+                f"mudanca={change} | ganho={gain} | fonte={canonical_url}"
+            )
+            if _has_injection(body):
+                skipped += 1
+                continue
+            event_id = f"radar-{dedupe_key}"
+            content_json = types.Content(
+                role="model",
+                parts=[types.Part(text=body)],
+            ).model_dump_json()
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO factory_memories
+                   (app_name, user_id, session_id, event_id, author, timestamp, content_json, body)
+                   VALUES (?, ?, 'memory-sync', ?, 'estudioso', ?, ?, ?)""",
+                (app_name, user_id, event_id, created_at, content_json, body),
+            )
+            if cursor.rowcount == 1:
+                synced += 1
+            else:
+                skipped += 1
+
+    return MemorySyncReport(notes_scanned=notes_scanned, synced=synced, skipped=skipped)
+
+
+memory_sync = sync_radar_notes_to_memory
+
+
 if __name__ == "__main__":
     main()

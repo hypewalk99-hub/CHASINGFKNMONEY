@@ -21,7 +21,9 @@ import aiosqlite
 from filelock import FileLock, Timeout
 
 from .backup import create_backup
+from .compaction import MemoryLintReport, lint_memory_db
 from .db import SQLITE_TIMEOUT, initialize_db
+from .estudioso import MemorySyncReport, sync_radar_notes_to_memory
 from .evolution import Analysis, EvolutionJob, EvolutionResult, Mutation, evolution_job_key, run_evolution
 from .runner import RUN_ERRORS
 from .secrets_scanner import mask_secrets, scan_text
@@ -152,6 +154,51 @@ def _daily_backup(
     create_backup(office, backup_dir, db_path=db_path, keep_last=keep_last, include_env=include_env)
 
 
+def _due_for_maintenance(db_path: Path, task_name: str, min_interval_seconds: int) -> bool:
+    from contextlib import closing
+
+    now = datetime.now(timezone.utc)
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn, conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS scheduler_maintenance (
+                task_name TEXT PRIMARY KEY,
+                last_run_at TEXT NOT NULL
+            )"""
+        )
+        row = conn.execute(
+            "SELECT last_run_at FROM scheduler_maintenance WHERE task_name=?",
+            (task_name,),
+        ).fetchone()
+        if row is not None:
+            try:
+                last = datetime.fromisoformat(row[0])
+                if (now - last).total_seconds() < min_interval_seconds:
+                    return False
+            except ValueError:
+                pass
+        conn.execute(
+            """INSERT INTO scheduler_maintenance(task_name, last_run_at)
+               VALUES (?, ?)
+               ON CONFLICT(task_name) DO UPDATE SET last_run_at=excluded.last_run_at""",
+            (task_name, now.isoformat()),
+        )
+    return True
+
+
+def run_memory_sync(db_path: Path, *, force: bool = False) -> MemorySyncReport | None:
+    """Gancho diário de Memory Sync (executa no máximo 1x a cada 24h, salvo force=True)."""
+    if not force and not _due_for_maintenance(db_path, "memory_sync", 86400):
+        return None
+    return sync_radar_notes_to_memory(db_path)
+
+
+def run_memory_lint(db_path: Path, *, force: bool = False) -> MemoryLintReport | None:
+    """Gancho semanal de Memory Lint (executa no máximo 1x a cada 7 dias, salvo force=True)."""
+    if not force and not _due_for_maintenance(db_path, "memory_lint", 7 * 86400):
+        return None
+    return lint_memory_db(db_path)
+
+
 async def run_cycle(
     db_path: Path,
     jobs: Sequence[EvolutionJob] = (),
@@ -222,6 +269,11 @@ async def run_cycle(
                     )
                 except (OSError, sqlite3.Error, ValueError) as error:
                     logger.warning("Backup diário falhou (%s).", type(error).__name__)
+            try:
+                await asyncio.to_thread(run_memory_sync, db_path)
+                await asyncio.to_thread(run_memory_lint, db_path)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                logger.warning("Manutenção de memória falhou (%s).", type(error).__name__)
     except Timeout:
         summary["skipped"] += len(jobs)
     return summary

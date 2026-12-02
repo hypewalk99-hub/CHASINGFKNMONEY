@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from google.adk.cli.fast_api import get_fast_api_app
-from sqlalchemy.engine import URL
+from urllib.parse import quote
 
 from factory.telemetry import configure_phoenix
 
@@ -81,10 +81,12 @@ def test_adk_web_loads_app_and_pauses_before_calling_agents(tmp_path, monkeypatc
     monkeypatch.delenv("PHOENIX_COLLECTOR_ENDPOINT", raising=False)
     database = tmp_path / "web sessão.db"
     monkeypatch.setenv("FACTORY_DB_PATH", str(database))
+    # URL absoluta com barras normais: o ADK não deve tratar o caminho como relativo ao cwd.
+    session_uri = f"sqlite:///{quote(database.as_posix(), safe='/:')}"
 
     app = get_fast_api_app(
         agents_dir=str(ROOT / "agents"),
-        session_service_uri=URL.create("sqlite", database=str(database)).render_as_string(),
+        session_service_uri=session_uri,
         web=True,
         use_local_storage=False,
     )

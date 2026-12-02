@@ -2,11 +2,14 @@ import { useEffect, useState } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { apiClient } from './api/client'
 import { Layout } from './components/Layout'
+import { AgentChatPage } from './pages/AgentChatPage'
 import { AgentsPage } from './pages/AgentsPage'
 import { CostsPage } from './pages/CostsPage'
+import { HeartbeatsPage } from './pages/HeartbeatsPage'
 import { MemoryPage } from './pages/MemoryPage'
 import { OverviewPage } from './pages/OverviewPage'
 import { SkillsPage } from './pages/SkillsPage'
+import { TasksPage } from './pages/TasksPage'
 import { WorkspacePage } from './pages/WorkspacePage'
 
 export function App() {
@@ -46,7 +49,10 @@ export function App() {
       <Layout operatorName={operatorName}>
         <Routes>
           <Route path="/" element={<OverviewPage />} />
+          <Route path="/chat" element={<AgentChatPage />} />
           <Route path="/agents" element={<AgentsPage />} />
+          <Route path="/tasks" element={<TasksPage />} />
+          <Route path="/heartbeats" element={<HeartbeatsPage />} />
           <Route path="/costs" element={<CostsPage />} />
           <Route path="/skills" element={<SkillsPage />} />
           <Route path="/memory" element={<MemoryPage />} />

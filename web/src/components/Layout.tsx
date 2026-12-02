@@ -7,8 +7,12 @@ import {
   BrainCircuit,
   Coins,
   FolderCode,
+  HeartPulse,
+  KanbanSquare,
+  MessagesSquare,
   ShieldCheck,
 } from 'lucide-react'
+import { PendingApprovalsPill } from './PendingApprovalsPill'
 
 interface LayoutProps {
   operatorName: string
@@ -17,7 +21,10 @@ interface LayoutProps {
 
 const navItems = [
   { to: '/', label: 'Visão Geral', icon: Activity },
+  { to: '/chat', label: 'Chat', icon: MessagesSquare },
   { to: '/agents', label: 'Agentes', icon: Bot },
+  { to: '/tasks', label: 'Tarefas', icon: KanbanSquare },
+  { to: '/heartbeats', label: 'Heartbeats', icon: HeartPulse },
   { to: '/costs', label: 'Custos & Cotas', icon: Coins },
   { to: '/skills', label: 'Skills', icon: BookOpen },
   { to: '/memory', label: 'Memória', icon: BrainCircuit },
@@ -74,7 +81,12 @@ export function Layout({ operatorName, children }: LayoutProps) {
         </div>
       </aside>
 
-      <main className="flex-1 min-w-0 p-6 overflow-y-auto">{children}</main>
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-12 shrink-0 border-b border-[#344054] bg-[#0a0f1a]/60 px-6 flex items-center justify-end">
+          <PendingApprovalsPill />
+        </header>
+        <main className="flex-1 min-w-0 p-6 overflow-y-auto">{children}</main>
+      </div>
     </div>
   )
 }

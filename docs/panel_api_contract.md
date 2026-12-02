@@ -469,3 +469,146 @@ Renomeia ou move um arquivo/pasta dentro do workspace, validando tanto `fromPath
   }
   ```
 - **Erros:** `401 UNAUTHORIZED`, `403 PROTECTED_PATH` / `PATH_TRAVERSAL` / `REPARSE_POINT_BLOCKED`, `404 FILE_NOT_FOUND`, `409 TARGET_ALREADY_EXISTS`.
+
+
+---
+
+## 9. Onda 2 — Streaming de Chat (SSE), Aprovações (`RequestInput`), Tasks e Heartbeats
+
+Todas as rotas mutáveis abaixo (`POST`, `PATCH`) exigem `X-Factory-Token`, validação de `Host`/`Origin` e usam o formato de erro `{ "detail", "code" }` da seção 1. Rotas de leitura (`GET`) não exigem token.
+
+### `POST /api/chat/stream`
+Executa uma mensagem em um agente e devolve os eventos em tempo real via Server-Sent Events.
+- **Headers:** `X-Factory-Token` obrigatório; `Content-Type: application/json`.
+- **Body:**
+  ```json
+  {
+    "sessionId": "pesquisa-01",
+    "agentName": "research",
+    "message": "Pesquise o módulo X"
+  }
+  ```
+  `sessionId` é opcional; se ausente, o servidor cria a sessão e a informa no primeiro frame `session`.
+- **200 OK:** `Content-Type: text/event-stream`. Cada frame é uma linha `data: {JSON}` seguida de linha em branco. O campo `type` define o formato:
+  | `type` | Campos | Descrição |
+  |---|---|---|
+  | `session` | `sessionId` | Sessão criada/retomada (sempre o primeiro frame). |
+  | `tool_call` | `callId`, `toolName`, `args` | Agente chamou uma ferramenta. |
+  | `tool_result` | `callId`, `toolName`, `result` | Resultado da ferramenta. |
+  | `message` | `role` (`"agent"`), `text`, `partial` (bool) | Texto do agente (parcial ou final). |
+  | `needs_approval` | `approvalId`, `toolName`, `summary`, `payload` | Pausa em `RequestInput`; decidir via `POST /api/approvals/{approval_id}`. |
+  | `done` | `sessionId`, `status` | Fim do stream. |
+  | `error` | `code`, `detail` | Erro durante a execução (o stream termina). |
+  Exemplo:
+  ```
+  data: {"type":"session","sessionId":"pesquisa-01"}
+
+  data: {"type":"tool_call","callId":"c1","toolName":"search_memory","args":{"q":"adk"}}
+
+  data: {"type":"tool_result","callId":"c1","toolName":"search_memory","result":{"entries":[]}}
+
+  data: {"type":"needs_approval","approvalId":"ap-001","toolName":"adk_request_input","summary":"Aprovar execução?","payload":{}}
+
+  data: {"type":"done","sessionId":"pesquisa-01","status":"paused"}
+  ```
+- **Erros (antes do stream):** `400 INVALID_BODY`, `401 UNAUTHORIZED`, `403 FORBIDDEN_ORIGIN`, `404 AGENT_NOT_FOUND`.
+
+### `GET /api/approvals`
+- **Query opcional:** `status` = `pending` | `approved` | `rejected` | `all` (padrão `pending`).
+- **200 OK**
+  ```json
+  {
+    "approvals": [
+      {
+        "id": "ap-001",
+        "sessionId": "pesquisa-01",
+        "agentName": "research",
+        "toolName": "adk_request_input",
+        "summary": "Aprovar execução?",
+        "payload": {},
+        "status": "pending",
+        "createdAt": "2026-12-01T22:40:00Z",
+        "decidedAt": null
+      }
+    ]
+  }
+  ```
+- **400 INVALID_STATUS** para valor de `status` desconhecido.
+
+### `POST /api/approvals/{approval_id}`
+Registra a decisão humana e retoma o workflow (`RequestInput`).
+- **Headers:** `X-Factory-Token` obrigatório.
+- **Body:**
+  ```json
+  { "decision": "approve", "comment": "Pode seguir." }
+  ```
+  `decision`: `"approve"` | `"reject"`; `comment` opcional.
+- **200 OK**
+  ```json
+  {
+    "id": "ap-001",
+    "sessionId": "pesquisa-01",
+    "status": "approved",
+    "resumed": true,
+    "result": {}
+  }
+  ```
+- **Erros:** `400 INVALID_DECISION`, `401 UNAUTHORIZED`, `404 APPROVAL_NOT_FOUND`, `409 APPROVAL_ALREADY_DECIDED`.
+
+### Tasks
+Objeto de task (usado em todas as respostas abaixo):
+```json
+{
+  "id": "t-001",
+  "title": "Revisar PR #17",
+  "description": "Checar testes no Windows",
+  "status": "todo",
+  "priority": "medium",
+  "assignedAgent": "reviewer",
+  "lockedBy": null,
+  "lockedAt": null,
+  "createdAt": "2026-12-01T22:00:00Z",
+  "updatedAt": "2026-12-01T22:00:00Z"
+}
+```
+Valores: `status` = `todo` | `in_progress` | `blocked` | `done`; `priority` = `low` | `medium` | `high`. `lockedBy`/`lockedAt` indicam a trava de execução por agente (ou `null`).
+
+- **`GET /api/tasks`** — query opcional `status`. **200:** `{ "tasks": [ <task> ] }`. **400 INVALID_STATUS**.
+- **`POST /api/tasks`** — `X-Factory-Token`. Body: `{ "title": "...", "description"?: "...", "priority"?: "medium", "assignedAgent"?: "reviewer" }`. **201:** `<task>` (status inicial `todo`). **400 INVALID_BODY**, **401 UNAUTHORIZED**.
+- **`GET /api/tasks/{task_id}`** — **200:** `<task>`. **404 TASK_NOT_FOUND**.
+- **`PATCH /api/tasks/{task_id}`** — `X-Factory-Token`. Body parcial com qualquer de `title`, `description`, `status`, `priority`, `assignedAgent`. **200:** `<task>` atualizado. **400 INVALID_BODY**, **401 UNAUTHORIZED**, **404 TASK_NOT_FOUND**, **409 TASK_LOCKED** (task travada por outro agente).
+
+### Heartbeats
+Definidos em `config/heartbeats.yaml`.
+
+- **`GET /api/heartbeats`**
+  - **200 OK**
+    ```json
+    {
+      "heartbeats": [
+        {
+          "name": "backup-diario",
+          "trigger": "interval",
+          "schedule": "86400s",
+          "agentName": "scheduler",
+          "enabled": true,
+          "maxTurns": 3,
+          "timeoutSeconds": 600,
+          "lastRunAt": "2026-12-01T03:00:00Z",
+          "lastStatus": "ok"
+        }
+      ]
+    }
+    ```
+    `trigger` = `interval` | `new_task` | `mention` | `manual` | `approval_decision`. `lastRunAt` e `lastStatus` são `null` se nunca executado.
+- **`POST /api/heartbeats/{name}/trigger`** — `X-Factory-Token`. Sem body.
+  - **200 OK**
+    ```json
+    {
+      "name": "backup-diario",
+      "triggered": true,
+      "status": "running",
+      "triggeredAt": "2026-12-02T00:10:00Z"
+    }
+    ```
+  - **Erros:** `401 UNAUTHORIZED`, `404 HEARTBEAT_NOT_FOUND`, `409 HEARTBEAT_DISABLED`.

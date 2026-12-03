@@ -16,18 +16,28 @@ from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
-from .agent_memory import build_agent_memory_tools, remember_fact, render_core_memory_prompt
+from .agent_memory import (
+    build_agent_memory_tools,
+    remember_fact,
+    render_core_memory_prompt,
+)
 from .agents import build_holding_squad
+from .governance_gate import process_pending_revisor_reviews
 from .guardrails import LocalGuardrailPlugin
 from .jobs.holding_lab_job import SKILL_ORDER
 from .llm import DEFAULT_LITELLM_BASE_URL
+from .memory import SQLiteMemoryService
 from .office_control import is_target_quarantined
 from .panel.common import _read_db, _tables
 from .secrets_scanner import mask_secrets
 from .security_gate import run_security_gate
 from .security_sandbox import run_isolated_python
 from .skill_evolver import SkillEvalCase, evaluate_skill_cases
-from .team_roster import TEAM_ROSTER, build_team_collaboration_tools, propose_office_idea
+from .team_roster import (
+    TEAM_ROSTER,
+    build_team_collaboration_tools,
+    propose_office_idea,
+)
 from .telemetry_budget import CircuitOpenError, model_usage_scope
 
 logger = logging.getLogger(__name__)
@@ -130,28 +140,46 @@ def offline_desk_fallback(
         }
 
     if canon == "revisor":
+        rev = process_pending_revisor_reviews(db_path, office_root, sandbox_root)
         candidates = list(sandbox_root.glob("**/*.py"))[:8] if sandbox_root.is_dir() else []
-        if not candidates:
-            return {"outputText": "Nenhum arquivo alterado no sandbox para revisar.", "evidence": {}, "novelty": False}
-        report = run_security_gate(candidates, target_dir=sandbox_root)
-        status = str(report.get("status") or "passed")
-        findings = list(report.get("blockingFindings") or [])
-        if status == "blocked" and findings:
+        if candidates:
+            report = run_security_gate(candidates, target_dir=sandbox_root)
+            status = str(report.get("status") or "passed")
+            findings = list(report.get("blockingFindings") or [])
+            if status == "blocked" and findings:
+                return {
+                    "outputText": f"Revisor bloqueou {len(candidates)} arquivo(s): {findings[0]}",
+                    "evidence": {"tool_calls": 1 + rev["processed"], "files_changed": len(candidates)},
+                    "novelty": True,
+                    "productType": "audit_report",
+                    "title": f"Auditoria Security Gate ({len(candidates)} arquivo(s))",
+                    "summary": f"Achado bloqueante detectado: {str(findings[0])[:180]}",
+                    "reviewState": "needs_changes",
+                    "nextOwner": "coder",
+                    "filesChanged": [
+                        str(p.relative_to(office_root))
+                        for p in candidates
+                        if p.is_relative_to(office_root)
+                    ],
+                }
+        if rev["processed"] > 0:
+            summary = (
+                f"Revisor Aegis processou {rev['processed']} item(ns): "
+                f"{rev['approved']} aprovado(s), {rev['rejected']} devolvido(s), "
+                f"{rev['cardsTransitioned']} card(s) atualizado(s)."
+            )
             return {
-                "outputText": f"Revisor bloqueou {len(candidates)} arquivo(s): {findings[0]}",
-                "evidence": {"tool_calls": 1, "files_changed": len(candidates)},
+                "outputText": summary,
+                "evidence": {"tool_calls": rev["processed"]},
                 "novelty": True,
                 "productType": "audit_report",
-                "title": f"Auditoria Security Gate ({len(candidates)} arquivo(s))",
-                "summary": f"Achado bloqueante detectado: {str(findings[0])[:180]}",
-                "reviewState": "needs_changes",
-                "filesChanged": [
-                    str(p.relative_to(office_root))
-                    for p in candidates
-                    if p.is_relative_to(office_root)
-                ],
+                "title": "Revisão Aegis da fila pendente",
+                "summary": summary,
+                "reviewState": "none",
+                "nextOwner": "revisor",
+                "filesChanged": [],
             }
-        return {"outputText": "Sandbox revisado sem novidades críticas.", "evidence": {}, "novelty": False}
+        return {"outputText": "Nenhuma revisão pendente ou novidade crítica no sandbox.", "evidence": {}, "novelty": False}
 
     if canon == "evolution":
         for candidate in SKILL_ORDER:
@@ -190,6 +218,19 @@ async def _proxy_reachable(base_url: str) -> bool:
         return False
 
 
+def create_living_desk_runner(
+    app: App,
+    db_path: Path,
+    session_service: InMemorySessionService,
+) -> Runner:
+    """Instancia o Runner da Equipe Viva com `SQLiteMemoryService` conectado."""
+    return Runner(
+        app=app,
+        session_service=session_service,
+        memory_service=SQLiteMemoryService(db_path),
+    )
+
+
 async def default_llm_desk_executor(ctx: dict[str, Any]) -> dict[str, Any]:
     """Executa tarefa da mesa com LLM real via LiteLLM `:4000`, com fallback limpo offline."""
     db_path: Path = ctx["dbPath"]
@@ -198,6 +239,26 @@ async def default_llm_desk_executor(ctx: dict[str, Any]) -> dict[str, Any]:
     canon: str = ctx["agentName"]
     claimed: dict[str, Any] | None = ctx.get("claimed")
     run_id: str = ctx["runId"]
+
+    if canon == "revisor" and claimed is None:
+        rev = await asyncio.to_thread(process_pending_revisor_reviews, db_path, office_root, sandbox_root)
+        if rev["processed"] > 0:
+            summary = (
+                f"Revisor Aegis processou {rev['processed']} item(ns): "
+                f"{rev['approved']} aprovado(s), {rev['rejected']} devolvido(s), "
+                f"{rev['cardsTransitioned']} card(s) atualizado(s)."
+            )
+            return {
+                "outputText": summary,
+                "evidence": {"tool_calls": rev["processed"]},
+                "novelty": True,
+                "productType": "audit_report",
+                "title": "Revisão Aegis da fila pendente",
+                "summary": summary,
+                "reviewState": "none",
+                "nextOwner": "revisor",
+                "filesChanged": [],
+            }
 
     running_pytest = "PYTEST_CURRENT_TEST" in os.environ
     api_key = (os.getenv("LITELLM_API_KEY") or "").strip()
@@ -269,7 +330,7 @@ async def default_llm_desk_executor(ctx: dict[str, Any]) -> dict[str, Any]:
     sessions = InMemorySessionService()
     session_id = f"living-{canon}-{run_id}"
     await sessions.create_session(app_name="living-team", user_id="office", session_id=session_id)
-    runner = Runner(app=app, session_service=sessions)
+    runner = create_living_desk_runner(app, db_path, sessions)
     msg = types.Content(role="user", parts=[types.Part.from_text(text=task_prompt)])
 
     chunks: list[str] = []

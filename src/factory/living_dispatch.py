@@ -9,13 +9,14 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .agent_memory import normalize_memory_agent
 from .collaboration_hall import post_hall_message
 from .db import SQLITE_TIMEOUT
+from .governance_gate import has_pending_review_work
 from .living_desk_runner import default_llm_desk_executor
 from .llm import CODE_MODEL, FAST_MODEL, MODEL_ALIASES, TRIAGE_MODEL
 from .office_control import reset_idle_backoff
@@ -70,7 +71,7 @@ CREATE TABLE IF NOT EXISTS agent_autonomous_cooldown (
 
 
 def _iso_from_ts(ts: float) -> str:
-    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat().replace("+00:00", "Z")
 
 
 def ensure_dispatch_tables(db_path: Path) -> sqlite3.Connection:
@@ -480,6 +481,7 @@ async def run_desk_dispatch(
     """Executa uma mesa da Equipe Viva com admissão preventiva, checkout atômico, liveness e work_product."""
     canon = normalize_memory_agent(agent_name)
     ts = time.time() if now is None else float(now)
+    effective_cooldown = max(AUTONOMOUS_COOLDOWN_SECONDS, float(cooldown_seconds))
     run_id = f"run-{canon}-{uuid.uuid4().hex[:10]}"
 
     admission = await asyncio.to_thread(check_quota_admission, db_path, canon, now=ts)
@@ -488,11 +490,13 @@ async def run_desk_dispatch(
 
     claimed = await asyncio.to_thread(claim_agent_wakeup, db_path, canon, run_id, now=ts)
     if claimed is None:
-        in_cd, remaining = await asyncio.to_thread(
-            is_in_autonomous_cooldown, db_path, canon, cooldown_seconds=cooldown_seconds, now=ts
-        )
-        if in_cd:
-            return {"agent": canon, "status": "cooldown", "cooldownRemaining": remaining}
+        has_review_work = canon == "revisor" and await asyncio.to_thread(has_pending_review_work, db_path)
+        if not has_review_work:
+            in_cd, remaining = await asyncio.to_thread(
+                is_in_autonomous_cooldown, db_path, canon, cooldown_seconds=effective_cooldown, now=ts
+            )
+            if in_cd:
+                return {"agent": canon, "status": "cooldown", "cooldownRemaining": remaining}
 
     executor = llm_executor or default_llm_desk_executor
     raw = executor(
@@ -521,7 +525,7 @@ async def run_desk_dispatch(
                 unlock_task=(liveness["state"] == "planning_only"),
                 now=ts,
             )
-        elif not bool(out.get("novelty")):
+        else:
             await asyncio.to_thread(record_autonomous_cooldown, db_path, canon, outcome=liveness["state"], now=ts)
         return {
             "agent": canon,
@@ -534,6 +538,8 @@ async def run_desk_dispatch(
     if claimed is None and not is_novel:
         await asyncio.to_thread(record_autonomous_cooldown, db_path, canon, outcome="noop", now=ts)
         return {"agent": canon, "status": "noop", "liveness": liveness}
+    if claimed is None:
+        await asyncio.to_thread(record_autonomous_cooldown, db_path, canon, outcome="autonomous_ok", now=ts)
 
     title = mask_secrets(str(out.get("title") or (claimed["taskTitle"] if claimed else f"Entrega {canon}")))[:180]
     summary = mask_secrets(str(out.get("summary") or output_text))[:240]
@@ -569,7 +575,8 @@ async def run_desk_dispatch(
         dedupe_key=f"wp-ev:{wp['id']}",
         now=ts,
     )
-    next_owner = str(out.get("nextOwner") or ("revisor" if canon == "coder" else "coder"))
+    default_next = "revisor" if wp["reviewState"] == "pending_review" else ("revisor" if canon == "revisor" else "coder")
+    next_owner = str(out.get("nextOwner") or default_next)
     post_hall_message(
         db_path,
         card_key=wp["ticketId"] or run_id,

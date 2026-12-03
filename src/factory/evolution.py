@@ -17,6 +17,14 @@ from typing import Any
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from .db import SQLITE_TIMEOUT
+from .evolution_frontier import (
+    DEFAULT_TRACE_LIMITS,
+    format_feedback_for_proposer,
+    get_feedback_history,
+    mutate_with_fallback,
+    record_feedback_attempt,
+    update_skill_frontier,
+)
 from .secrets_scanner import mask_secrets, scan_text
 
 _WORD_RE = re.compile(r"[a-zA-Z0-9_À-ÿ]{3,}")
@@ -60,6 +68,7 @@ class EvolutionResult:
     candidate: float | None
     circuit_open: bool
     saturated: bool = False
+    stagnated: bool = False
 
 
 def evolution_job_key(repo: Path, skill_path: Path, head: str, phase: int) -> str:
@@ -166,6 +175,21 @@ def _passes_delta(candidate: float, baseline: float, min_delta: float) -> bool:
     return candidate > baseline
 
 
+def _compact_outcome(outcome: Any, char_limit: int) -> Any:
+    if isinstance(outcome, str):
+        return outcome[:char_limit]
+    if isinstance(outcome, dict):
+        dumped = json.dumps(outcome, ensure_ascii=False, default=str)
+        if len(dumped) <= char_limit:
+            return outcome
+        trimmed: dict[str, Any] = {}
+        budget = max(256, char_limit // max(1, len(outcome)))
+        for k, v in outcome.items():
+            trimmed[k] = v[:budget] if isinstance(v, str) else v
+        return trimmed
+    return outcome
+
+
 def run_evolution(
     repo_path: Path,
     skill_path: Path,
@@ -181,6 +205,8 @@ def run_evolution(
     db_path: Path | None = None,
     apply_overlay: bool = True,
     saturation_threshold: float | None = None,
+    no_improvement_limit: int | None = None,
+    trace_limits: tuple[int, ...] = DEFAULT_TRACE_LIMITS,
 ) -> EvolutionResult:
     """Retorna branch com uma mudança aprovada, ou descarta todas as tentativas."""
     if max_attempts < 1:
@@ -209,6 +235,11 @@ def run_evolution(
     accepted = False
     branch_created = False
     feedback_notes = _load_recent_durable_lessons(db_path)
+    skill_slug = relative_skill.parent.name
+    if db_path is not None:
+        prior_fb = get_feedback_history(db_path, skill_slug, limit=6)
+        if prior_fb:
+            feedback_notes.append("feedback_history:\n" + format_feedback_for_proposer(prior_fb))
 
     with tempfile.TemporaryDirectory(prefix="factory-evolution-") as directory:
         worktree = Path(directory).resolve() / "worktree"
@@ -248,22 +279,52 @@ def run_evolution(
                 raise RuntimeError("O holdout modificou arquivos no worktree.")
             if saturation_threshold is not None and baseline >= saturation_threshold:
                 return EvolutionResult(False, None, 0, baseline, baseline, False, saturated=True)
+            if db_path is not None:
+                update_skill_frontier(
+                    db_path,
+                    skill_slug,
+                    version_id="base",
+                    score=baseline,
+                    content=initial,
+                    notes="baseline",
+                )
+            no_improvement_count = 0
             candidate_score = None
             for attempt in range(1, max_attempts + 1):
                 outcome = executor(worktree)
                 if _status(worktree) or _git(worktree, "rev-parse", "HEAD").strip() != worktree_head:
                     raise RuntimeError("O executor modificou arquivos no worktree.")
-                try:
-                    analysis = Analysis.model_validate(analyst(outcome))
-                    if not analysis.improve:
-                        continue
+
+                def _propose_at_limit(_batch: list[dict[str, Any]], char_limit: int) -> tuple[Analysis, Mutation | None]:
+                    scoped_out = _compact_outcome(outcome, char_limit)
+                    cur_analysis = Analysis.model_validate(analyst(scoped_out))
+                    if not cur_analysis.improve:
+                        return cur_analysis, None
                     if feedback_notes:
-                        analysis = analysis.model_copy(
-                            update={"notes": (*analysis.notes, *feedback_notes[-6:])}
+                        cur_analysis = cur_analysis.model_copy(
+                            update={"notes": (*cur_analysis.notes, *feedback_notes[-6:])}
                         )
-                    mutation = Mutation.model_validate(mutator(analysis, initial))
-                except ValidationError as exc:
+                    cur_mutation = Mutation.model_validate(mutator(cur_analysis, initial))
+                    return cur_analysis, cur_mutation
+
+                try:
+                    analysis, maybe_mutation = mutate_with_fallback(
+                        _propose_at_limit,
+                        [{"detail": str(outcome)}],
+                        trace_limits=trace_limits,
+                        single_failure_fallback=False,
+                    )
+                    if not analysis.improve or maybe_mutation is None:
+                        no_improvement_count += 1
+                        if no_improvement_limit is not None and no_improvement_count >= no_improvement_limit:
+                            return EvolutionResult(False, None, attempt, baseline, candidate_score, True, stagnated=True)
+                        continue
+                    mutation = maybe_mutation
+                except (ValidationError, ValueError, TimeoutError, KeyError, RuntimeError) as exc:
                     feedback_notes.append(f"Tentativa {attempt}: saída inválida ({type(exc).__name__}).")
+                    no_improvement_count += 1
+                    if no_improvement_limit is not None and no_improvement_count >= no_improvement_limit:
+                        return EvolutionResult(False, None, attempt, baseline, candidate_score, True, stagnated=True)
                     continue
                 if initial.count(mutation.old) != 1:
                     feedback_notes.append(f"Tentativa {attempt}: trecho `old` ausente ou ambíguo.")
@@ -320,13 +381,45 @@ def run_evolution(
                     if (changed_files != [relative_skill.as_posix(), ""] or _status(worktree)
                         or _git(worktree, "rev-parse", "HEAD^").strip() != baseline_commit):
                         raise RuntimeError("A proposta contém alterações adicionais.")
+                    if db_path is not None:
+                        record_feedback_attempt(
+                            db_path,
+                            skill_slug,
+                            iteration_label=f"iter-{attempt}",
+                            proposal=f"{mutation.old[:80]} -> {mutation.new[:80]}",
+                            outcome="improved",
+                            score=candidate_score,
+                            parent_score=baseline,
+                        )
+                        update_skill_frontier(
+                            db_path,
+                            skill_slug,
+                            version_id=f"iter-{attempt}",
+                            score=candidate_score,
+                            content=updated,
+                            parent_version_id="base",
+                        )
                     accepted = True
                     return EvolutionResult(True, branch, attempt, baseline,
                                            candidate_score, False)
                 feedback_notes.append(
                     f"Tentativa {attempt}: avaliação cega insuficiente ({candidate_score:.3f} vs baseline={baseline:.3f}, min_delta={min_delta:.3f})."
                 )
+                if db_path is not None:
+                    record_feedback_attempt(
+                        db_path,
+                        skill_slug,
+                        iteration_label=f"iter-{attempt}",
+                        proposal=f"{mutation.old[:80]} -> {mutation.new[:80]}",
+                        outcome="discarded",
+                        score=candidate_score,
+                        parent_score=baseline,
+                        root_cause=f"Delta abaixo de min_delta={min_delta:.3f}",
+                    )
                 _git(worktree, "restore", "--worktree", "--", relative_skill.as_posix())
+                no_improvement_count += 1
+                if no_improvement_limit is not None and no_improvement_count >= no_improvement_limit:
+                    return EvolutionResult(False, None, attempt, baseline, candidate_score, True, stagnated=True)
             return EvolutionResult(False, None, max_attempts, baseline, candidate_score, True)
         finally:
             if branch_created:

@@ -65,10 +65,12 @@ import { AgentInspector } from '../office/AgentInspector'
 import { CHARACTER_PRESETS, OFFICE_PIPELINE_DESKS } from '../office/factoryBridge'
 import {
   buildRealDeliveries,
+  CEO_CARD_KINDS,
   detectFalseLoop,
   formatRelativeSeconds,
   friendlyAgentName,
   humanizeDeskStatus,
+  humanizeIdeaCategory,
   humanizeStage,
   humanizeSummary,
   isNoGainRejection,
@@ -162,6 +164,46 @@ function formatWaitDuration(ms: number | undefined): string {
 
 const LAST_VISIT_KEY = 'habblaud.office.lastVisitAt'
 const DELIVERIES_SEEN_KEY = 'habblaud.office.deliveriesSeenAt'
+const SNOOZED_IDEAS_KEY = 'habblaud.office.snoozedIdeas'
+const SNOOZED_APPROVALS_KEY = 'habblaud.office.snoozedApprovals'
+const SNOOZE_TTL_MS = 4 * 60 * 60 * 1000
+
+function readSnoozedMap(storageKey: string): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(storageKey)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const now = Date.now()
+    const active: Record<string, number> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > now) {
+        active[k] = v
+      }
+    }
+    return active
+  } catch {
+    return {}
+  }
+}
+
+function addSnoozedItem(storageKey: string, itemKey: string): Record<string, number> {
+  const next = { ...readSnoozedMap(storageKey), [itemKey]: Date.now() + SNOOZE_TTL_MS }
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(next))
+  } catch {
+    // ignore storage quota errors
+  }
+  return next
+}
+
+function clearSnoozedMap(storageKey: string): Record<string, number> {
+  try {
+    window.localStorage.removeItem(storageKey)
+  } catch {
+    // ignore
+  }
+  return {}
+}
 const AWAY_MIN_MS = 10 * 60 * 1000
 
 function readStoredTs(key: string): number {
@@ -249,6 +291,10 @@ export function OfficePage() {
   const [ideas, setIdeas] = useState<OfficeIdea[]>([])
   const [workProducts, setWorkProducts] = useState<OfficeWorkProduct[]>([])
   const [ideaBusyId, setIdeaBusyId] = useState<number | null>(null)
+  const [snoozedIdeas, setSnoozedIdeas] = useState<Record<string, number>>(() => readSnoozedMap(SNOOZED_IDEAS_KEY))
+  const [snoozedApprovals, setSnoozedApprovals] = useState<Record<string, number>>(() =>
+    readSnoozedMap(SNOOZED_APPROVALS_KEY),
+  )
   const [securityPosture, setSecurityPosture] = useState<SecurityPosture | null>(null)
   const [roomBusyId, setRoomBusyId] = useState<string | null>(null)
   const [capBusyId, setCapBusyId] = useState<number | null>(null)
@@ -562,6 +608,16 @@ export function OfficePage() {
     } finally {
       setIdeaBusyId(null)
     }
+  }
+
+  const handleDeferIdea = (idea: OfficeIdea) => {
+    setSnoozedIdeas(addSnoozedItem(SNOOZED_IDEAS_KEY, String(idea.id)))
+    setFeedback(`Ideia "${idea.title}" guardada para você decidir depois.`)
+  }
+
+  const handleDeferApproval = (approvalId: string) => {
+    setSnoozedApprovals(addSnoozedItem(SNOOZED_APPROVALS_KEY, approvalId))
+    setFeedback('Entrega guardada para você decidir depois.')
   }
 
   const runPromotedCapability = async (cap: PromotedCapability) => {
@@ -1464,65 +1520,106 @@ export function OfficePage() {
         )}
 
         {/* Mural de Ideias da Equipe */}
-        <div className="pt-2 border-t border-[#344054]/60 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#D0D5DD]">
-              <Lightbulb className="w-3.5 h-3.5 text-amber-300" />
-              Mural de Ideias da Equipe ({ideas.length})
-            </div>
-            <span className="text-[11px] text-[#98A2B3]">
-              Sugestões livres da equipe — só executam com o seu OK
-            </span>
-          </div>
-          {ideas.length === 0 ? (
-            <div className="px-3 py-2 rounded-lg bg-[#0C111D] border border-[#344054] text-xs text-[#98A2B3]">
-              Nenhuma ideia pendente no momento.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-              {ideas.slice(0, 6).map((idea) => (
-                <div
-                  key={idea.id}
-                  className="p-2.5 rounded-lg bg-[#0C111D] border border-[#344054] flex flex-col justify-between gap-2 text-xs"
-                >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/40">
-                        {friendlyAgentName(idea.proposedBy)}
-                      </span>
-                      <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-[#182230] text-[#D0D5DD] border border-[#344054]">
-                        {idea.category.replace('_', ' ')}
-                      </span>
-                      <span className="text-[10px] text-[#98A2B3]">esforço {idea.effort}</span>
-                    </div>
-                    <div className="font-semibold text-[#F9FAFB]">{idea.title}</div>
-                    <div className="text-[11px] text-[#D0D5DD]">{idea.benefit}</div>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={ideaBusyId === idea.id}
-                      onClick={() => void handleApproveIdea(idea)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00FFA7] text-[#0C111D] text-[11px] font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-3 h-3" />
-                      Aprovar e Executar
-                    </button>
-                    <button
-                      type="button"
-                      disabled={ideaBusyId === idea.id}
-                      onClick={() => void handleDismissIdea(idea)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#182230] border border-[#344054] text-[#D0D5DD] hover:text-red-300 text-[11px] disabled:opacity-50 cursor-pointer"
-                    >
-                      <X className="w-3 h-3" />
-                      Descartar
-                    </button>
-                  </div>
+        {(() => {
+          const visibleIdeas = ideas.filter((idea) => !(snoozedIdeas[String(idea.id)] > nowMs))
+          const hiddenIdeasCount = ideas.length - visibleIdeas.length
+          return (
+            <div className="pt-2 border-t border-[#344054]/60 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#D0D5DD]">
+                  <Lightbulb className="w-3.5 h-3.5 text-amber-300" />
+                  Mural de Ideias da Equipe ({visibleIdeas.length})
+                  <span
+                    title={CEO_CARD_KINDS.idea.hint}
+                    className="px-2 py-0.5 text-[10px] font-bold normal-case tracking-normal rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/40"
+                  >
+                    {CEO_CARD_KINDS.idea.badge}
+                  </span>
                 </div>
-              ))}
+                <div className="flex items-center gap-2 text-[11px] text-[#98A2B3]">
+                  <span>{CEO_CARD_KINDS.idea.hint}</span>
+                  {hiddenIdeasCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSnoozedIdeas(clearSnoozedMap(SNOOZED_IDEAS_KEY))}
+                      className="text-amber-300 hover:underline cursor-pointer"
+                    >
+                      Ver {hiddenIdeasCount} adiada(s)
+                    </button>
+                  )}
+                </div>
+              </div>
+              {visibleIdeas.length === 0 ? (
+                <div className="px-3 py-2 rounded-lg bg-[#0C111D] border border-[#344054] text-xs text-[#98A2B3]">
+                  {hiddenIdeasCount > 0
+                    ? `Todas as ${hiddenIdeasCount} sugestão(ões) estão marcadas como "Depois".`
+                    : 'Nenhuma sugestão pendente no momento.'}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {visibleIdeas.slice(0, 6).map((idea) => (
+                    <div
+                      key={idea.id}
+                      className="p-3 rounded-lg bg-[#0C111D] border border-[#344054] flex flex-col justify-between gap-2.5 text-xs"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                            {CEO_CARD_KINDS.idea.badge}
+                          </span>
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-[#182230] text-[#00FFA7] border border-[#00FFA7]/30">
+                            {friendlyAgentName(idea.proposedBy)}
+                          </span>
+                          <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-[#182230] text-[#D0D5DD] border border-[#344054]">
+                            {humanizeIdeaCategory(idea.category)}
+                          </span>
+                          <span className="text-[10px] text-[#98A2B3]">esforço {idea.effort}</span>
+                        </div>
+                        <div className="text-[#F9FAFB] leading-snug">
+                          <span className="text-[#98A2B3] font-medium">O que o agente quer fazer: </span>
+                          <span className="font-semibold">{idea.title}</span>
+                        </div>
+                        <div className="text-[11px] text-[#D0D5DD] leading-snug">
+                          <span className="text-[#98A2B3] font-medium">Por que ajuda a empresa: </span>
+                          {idea.benefit}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={ideaBusyId === idea.id}
+                          onClick={() => void handleApproveIdea(idea)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00FFA7] text-[#0C111D] text-[11px] font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          Manda ver
+                        </button>
+                        <button
+                          type="button"
+                          disabled={ideaBusyId === idea.id}
+                          onClick={() => void handleDismissIdea(idea)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-500/10 border border-red-500/30 text-red-300 hover:bg-red-500/20 text-[11px] font-medium disabled:opacity-50 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                          Não quero
+                        </button>
+                        <button
+                          type="button"
+                          disabled={ideaBusyId === idea.id}
+                          onClick={() => handleDeferIdea(idea)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#182230] border border-[#344054] text-[#D0D5DD] hover:text-[#F9FAFB] text-[11px] disabled:opacity-50 cursor-pointer"
+                        >
+                          <Clock className="w-3 h-3" />
+                          Depois
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          )
+        })()}
       </section>
 
       {/* Detector de loop em falso */}
@@ -1852,14 +1949,26 @@ export function OfficePage() {
                 </button>
               </div>
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                {pendingApprovals.map((item) => (
-                  <ApprovalCard
-                    key={item.id}
-                    approval={item}
-                    onDecided={() => void refreshAll()}
-                  />
-                ))}
+                {pendingApprovals
+                  .filter((item) => !(snoozedApprovals[item.id] > nowMs))
+                  .map((item) => (
+                    <ApprovalCard
+                      key={item.id}
+                      approval={item}
+                      onDecided={() => void refreshAll()}
+                      onDefer={() => handleDeferApproval(item.id)}
+                    />
+                  ))}
               </div>
+              {pendingApprovals.some((item) => snoozedApprovals[item.id] > nowMs) && (
+                <button
+                  type="button"
+                  onClick={() => setSnoozedApprovals(clearSnoozedMap(SNOOZED_APPROVALS_KEY))}
+                  className="text-xs text-purple-300 hover:underline cursor-pointer"
+                >
+                  Mostrar entrega(s) guardada(s) para depois
+                </button>
+              )}
             </section>
           ) : !selectedAgent ? (
             <div className="p-3 rounded-xl bg-purple-500/15 border border-purple-400/50 flex flex-wrap items-center justify-between gap-3">
@@ -2284,13 +2393,16 @@ export function OfficePage() {
                 </h2>
               </div>
               <div className="space-y-3">
-                {pendingApprovals.map((item) => (
-                  <ApprovalCard
-                    key={item.id}
-                    approval={item}
-                    onDecided={() => void refreshAll()}
-                  />
-                ))}
+                {pendingApprovals
+                  .filter((item) => !(snoozedApprovals[item.id] > nowMs))
+                  .map((item) => (
+                    <ApprovalCard
+                      key={item.id}
+                      approval={item}
+                      onDecided={() => void refreshAll()}
+                      onDefer={() => handleDeferApproval(item.id)}
+                    />
+                  ))}
               </div>
             </section>
           )}

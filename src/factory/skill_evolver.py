@@ -10,6 +10,14 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .evolution_frontier import (
+    DEFAULT_FRONTIER_SIZE,
+    get_feedback_history,
+    get_skill_frontier,
+    record_feedback_attempt,
+    select_frontier_parent,
+    update_skill_frontier,
+)
 from .secrets_scanner import scan_text
 
 try:
@@ -187,8 +195,12 @@ def optimize_skill_with_gepa(
     candidates: Sequence[str] = (),
     mutator: Callable[[str, SkillEvalReport, int], str] | None = None,
     max_metric_calls: int = 12,
+    db_path: Path | None = None,
+    frontier_size: int = DEFAULT_FRONTIER_SIZE,
+    selection_strategy: str = "best",
+    no_improvement_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Busca o melhor candidato respeitando teto rígido `max_metric_calls` e grava em staging."""
+    """Busca melhores versões via fronteira top-K, feedback_history e detecção de estagnação."""
     budget = max(1, min(int(max_metric_calls), MAX_METRIC_CALLS_CAP))
     calls_used = 0
 
@@ -197,33 +209,148 @@ def optimize_skill_with_gepa(
     calls_used += 1
     baseline_score = best_report.score
 
+    if db_path is not None and best_report.secret_hits == 0 and base_text.strip():
+        update_skill_frontier(
+            db_path,
+            skill_name,
+            version_id="base",
+            score=baseline_score,
+            content=base_text,
+            notes="baseline",
+            max_size=frontier_size,
+        )
+
+    no_improvement_count = 0
+    stagnated = False
+    eval_index = 0
+
+    def _record_and_advance(
+        cand_text: str,
+        report: SkillEvalReport,
+        *,
+        parent_id: str,
+        parent_score: float,
+        label: str,
+    ) -> bool:
+        nonlocal best_text, best_report, no_improvement_count, stagnated
+        if report.secret_hits > 0:
+            no_improvement_count += 1
+            if db_path is not None:
+                record_feedback_attempt(
+                    db_path,
+                    skill_name,
+                    iteration_label=label,
+                    proposal=cand_text[:200],
+                    outcome="discarded",
+                    score=0.0,
+                    parent_score=parent_score,
+                    root_cause="Conteúdo rejeitado pelo scanner de segredos.",
+                )
+            return False
+
+        frontier_added = False
+        if db_path is not None:
+            fr_res = update_skill_frontier(
+                db_path,
+                skill_name,
+                version_id=label,
+                score=report.score,
+                content=cand_text,
+                parent_version_id=parent_id,
+                max_size=frontier_size,
+            )
+            frontier_added = bool(fr_res.get("added"))
+
+        strict_better = report.score > best_report.score
+        if strict_better:
+            best_text = cand_text
+            best_report = report
+            no_improvement_count = 0
+            outcome = "improved"
+        elif frontier_added:
+            no_improvement_count = 0 if report.score > parent_score else no_improvement_count + 1
+            outcome = "kept"
+        else:
+            no_improvement_count += 1
+            outcome = "discarded"
+
+        if db_path is not None:
+            fail_reasons = "; ".join(r for d in report.details for r in d.reasons)[:220]
+            record_feedback_attempt(
+                db_path,
+                skill_name,
+                iteration_label=label,
+                proposal=cand_text[:220],
+                outcome=outcome,
+                score=report.score,
+                parent_score=parent_score,
+                root_cause=fail_reasons or ("Sem ganho sobre a fronteira." if outcome == "discarded" else ""),
+            )
+
+        if no_improvement_limit is not None and no_improvement_count >= max(1, int(no_improvement_limit)):
+            stagnated = True
+            return True
+        return False
+
     pool: list[str] = [c for c in candidates if isinstance(c, str) and c.strip()]
     if mutator is not None:
         step = 0
-        while calls_used < budget:
+        while calls_used < budget and not stagnated:
             step += 1
-            proposed = mutator(best_text, best_report, step)
+            eval_index += 1
+            parent_entry = (
+                select_frontier_parent(db_path, skill_name, strategy=selection_strategy, iteration=step - 1)
+                if db_path is not None
+                else None
+            )
+            parent_text = parent_entry["content"] if parent_entry else best_text
+            parent_id = parent_entry["versionId"] if parent_entry else "best"
+            parent_score = float(parent_entry["score"]) if parent_entry else best_report.score
+            parent_report = (
+                evaluate_skill_cases(parent_text, cases)
+                if parent_entry and parent_text != best_text
+                else best_report
+            )
+
+            proposed = mutator(parent_text, parent_report, step)
             if not isinstance(proposed, str) or not proposed.strip():
+                no_improvement_count += 1
+                if no_improvement_limit is not None and no_improvement_count >= max(1, int(no_improvement_limit)):
+                    stagnated = True
                 break
             report = evaluate_skill_cases(proposed, cases)
             calls_used += 1
-            if report.secret_hits == 0 and report.score > best_report.score:
-                best_text = proposed
-                best_report = report
+            if _record_and_advance(
+                proposed,
+                report,
+                parent_id=parent_id,
+                parent_score=parent_score,
+                label=f"mut-{step}",
+            ):
+                break
 
     for cand in pool:
-        if calls_used >= budget:
+        if calls_used >= budget or stagnated:
             break
+        eval_index += 1
         report = evaluate_skill_cases(cand, cases)
         calls_used += 1
-        if report.secret_hits == 0 and report.score > best_report.score:
-            best_text = cand
-            best_report = report
+        if _record_and_advance(
+            cand,
+            report,
+            parent_id="base",
+            parent_score=baseline_score,
+            label=f"cand-{eval_index}",
+        ):
+            break
 
     improved = best_report.score > baseline_score and best_report.secret_hits == 0
     staged_path: Path | None = None
     if improved:
         staged_path = stage_skill_candidate(root, skill_name, best_text, best_report)
+
+    frontier = get_skill_frontier(db_path, skill_name) if db_path is not None else []
+    history = get_feedback_history(db_path, skill_name, limit=10) if db_path is not None else []
 
     return {
         "skillName": skill_name,
@@ -232,7 +359,10 @@ def optimize_skill_with_gepa(
         "baselineScore": baseline_score,
         "bestScore": best_report.score,
         "improved": improved,
+        "stagnated": stagnated,
         "metricCallsUsed": calls_used,
         "maxMetricCalls": budget,
         "stagedPath": str(staged_path) if staged_path else None,
+        "frontier": frontier,
+        "feedbackHistory": history,
     }

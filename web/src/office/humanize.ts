@@ -307,6 +307,32 @@ export function buildRealDeliveries(
   return items.slice(0, limit)
 }
 
+export function humanizeIdeaCategory(category: string): string {
+  switch (category) {
+    case 'melhoria_escritorio':
+      return 'Melhoria no escritório'
+    case 'novo_agente':
+      return 'Novo especialista'
+    case 'nova_ferramenta':
+      return 'Nova ferramenta'
+    case 'nova_skill':
+      return 'Nova habilidade'
+    default:
+      return category.replace(/_/g, ' ')
+  }
+}
+
+export const CEO_CARD_KINDS = {
+  idea: {
+    badge: 'Sugestão de Ideia',
+    hint: 'Ainda não começou — só entra na fila se você mandar ver.',
+  },
+  approval: {
+    badge: 'Entrega Pronta para Publicar',
+    hint: 'Já foi criada e revisada — falta só o seu OK para entrar no ar.',
+  },
+} as const
+
 export function formatRelativeSeconds(isoOrMs: string | number | null, nowMs = Date.now()): string {
   if (isoOrMs === null) return 'sem registro'
   const ts = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs)

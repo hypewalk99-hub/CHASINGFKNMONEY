@@ -499,7 +499,7 @@ async def apply_approval_decision(
         decision=decision,
         title=title_label,
         comment=clean_comment,
-        ticket_id=ticket_ref,
+        ticket_id=ticket_ref or str(row["session_id"]),
         source_task_id=source_task_id,
     )
     if ticket_ref:

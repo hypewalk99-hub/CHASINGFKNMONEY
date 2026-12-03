@@ -1,12 +1,13 @@
 import { useMemo, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, Code2, FileText, ShieldAlert, ShieldBan, ShieldCheck, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Clock, Code2, FileText, ShieldAlert, ShieldBan, ShieldCheck, X } from 'lucide-react'
 import { apiClient, type Approval, type SecurityGateReport } from '../api/client'
 import { buildLineDiff } from '../office/diff'
-import { friendlyAgentName, humanizeSummary, stripTechnicalIds } from '../office/humanize'
+import { CEO_CARD_KINDS, friendlyAgentName, humanizeSummary, stripTechnicalIds } from '../office/humanize'
 
 interface ApprovalCardProps {
   approval: Pick<Approval, 'id' | 'toolName' | 'summary' | 'payload'> & { agentName?: string }
   onDecided?: (decision: 'approve' | 'reject', resumed: boolean) => void
+  onDefer?: () => void
 }
 
 const ROUTE_LABELS: Record<string, string> = {
@@ -40,7 +41,7 @@ function riskBadge(level: string) {
   )
 }
 
-export function ApprovalCard({ approval, onDecided }: ApprovalCardProps) {
+export function ApprovalCard({ approval, onDecided, onDefer }: ApprovalCardProps) {
   const [comment, setComment] = useState('')
   const [showDiff, setShowDiff] = useState(false)
   const [showTech, setShowTech] = useState(false)
@@ -110,6 +111,12 @@ export function ApprovalCard({ approval, onDecided }: ApprovalCardProps) {
         <ShieldAlert className="w-5 h-5 text-purple-300 shrink-0 mt-0.5" />
         <div className="flex-1 min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
+            <span
+              title={CEO_CARD_KINDS.approval.hint}
+              className="px-2 py-0.5 text-[11px] font-bold rounded-full bg-emerald-500/20 text-[#00FFA7] border border-[#00FFA7]/50"
+            >
+              {CEO_CARD_KINDS.approval.badge}
+            </span>
             <span className="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-purple-500/15 text-purple-200 border border-purple-400/40">
               {routeLabel}
             </span>
@@ -135,8 +142,16 @@ export function ApprovalCard({ approval, onDecided }: ApprovalCardProps) {
               </span>
             )}
           </div>
-          <div className="text-sm font-semibold text-[#F9FAFB] leading-snug">{cleanTitle}</div>
-          <div className="text-xs text-[#D0D5DD]">{executiveSummary}</div>
+          <div className="space-y-1 pt-0.5">
+            <div className="text-xs text-[#F9FAFB] leading-snug">
+              <span className="text-[#98A2B3] font-medium">O que o agente quer fazer: </span>
+              <span className="font-semibold">{cleanTitle}</span>
+            </div>
+            <div className="text-xs text-[#D0D5DD] leading-snug">
+              <span className="text-[#98A2B3] font-medium">Por que ajuda a empresa: </span>
+              {executiveSummary}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -221,7 +236,7 @@ export function ApprovalCard({ approval, onDecided }: ApprovalCardProps) {
               onClick={() => void decide('approve')}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00FFA7] text-[#0C111D] text-xs font-semibold disabled:opacity-50 cursor-pointer"
             >
-              <Check className="w-4 h-4" /> Aprovar
+              <Check className="w-4 h-4" /> Manda ver
             </button>
             <button
               type="button"
@@ -229,7 +244,21 @@ export function ApprovalCard({ approval, onDecided }: ApprovalCardProps) {
               onClick={() => void decide('reject')}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300 text-xs font-semibold disabled:opacity-50 cursor-pointer"
             >
-              <X className="w-4 h-4" /> Rejeitar
+              <X className="w-4 h-4" /> Não quero
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                if (onDefer) {
+                  onDefer()
+                } else {
+                  setOutcome('Guardada para você decidir depois.')
+                }
+              }}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#182230] border border-[#344054] text-[#D0D5DD] hover:text-[#F9FAFB] text-xs font-medium disabled:opacity-50 cursor-pointer"
+            >
+              <Clock className="w-3.5 h-3.5" /> Depois
             </button>
             <button
               type="button"

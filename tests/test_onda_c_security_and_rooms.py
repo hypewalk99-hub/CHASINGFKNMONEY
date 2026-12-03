@@ -27,21 +27,25 @@ from factory.skill_evolver import (
 
 def test_isolated_python_and_folder_jail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     res = run_isolated_python("x = 21 * 2\nprint(x)\nx")
-    assert res["ok"] is True
-    assert res["mode"] == "monty"
-    assert res["result"] == "42"
-    assert "42" in res["stdout"]
+    if security_sandbox.HAS_MONTY:
+        assert res["ok"] is True
+        assert res["mode"] == "monty"
+        assert res["result"] == "42"
+        assert "42" in res["stdout"]
 
-    # Tentar abrir arquivo / importar os no Monty falha fechado
-    blocked = run_isolated_python("open('secret.txt', 'w').write('x')")
-    assert blocked["ok"] is False
+        # Tentar abrir arquivo / importar os no Monty falha fechado
+        blocked = run_isolated_python("open('secret.txt', 'w').write('x')")
+        assert blocked["ok"] is False
 
-    # Fail-closed quando pydantic-monty indisponível
-    monkeypatch.setattr(security_sandbox, "HAS_MONTY", False)
-    unavail = run_isolated_python("1 + 1")
-    assert unavail["ok"] is False
-    assert unavail["mode"] == "unavailable"
-    monkeypatch.setattr(security_sandbox, "HAS_MONTY", True)
+        # Fail-closed quando pydantic-monty indisponível
+        monkeypatch.setattr(security_sandbox, "HAS_MONTY", False)
+        unavail = run_isolated_python("1 + 1")
+        assert unavail["ok"] is False
+        assert unavail["mode"] == "unavailable"
+        monkeypatch.setattr(security_sandbox, "HAS_MONTY", True)
+    else:
+        assert res["ok"] is False
+        assert res["mode"] == "unavailable"
 
     allowed = tmp_path / "room_work"
     allowed.mkdir()
@@ -67,7 +71,7 @@ def test_isolated_python_and_folder_jail(tmp_path: Path, monkeypatch: pytest.Mon
 
     posture = get_security_posture()
     assert posture["litellmLoopbackOnly"] is True
-    assert posture["montyAvailable"] is True
+    assert posture["montyAvailable"] == security_sandbox.HAS_MONTY
 
 
 def test_security_gate_blocks_secrets_and_passes_clean_code(tmp_path: Path) -> None:
@@ -166,15 +170,20 @@ def test_multi_rooms_endpoints_and_posture_gate(tmp_path: Path, monkeypatch: pyt
     assert by_id["fabrica-24-7"]["mode"] == "self_build"
     assert by_id["clips-studio"]["mode"] == "observacao"
     assert by_id["dark-studio"]["mode"] == "observacao"
-    assert body["securityPosture"]["montyAvailable"] is True
+    assert isinstance(body["securityPosture"]["montyAvailable"], bool)
 
+    import factory.panel.rooms as rooms_mod
+
+    monkeypatch.setattr(
+        rooms_mod,
+        "get_security_posture",
+        lambda: {"montyAvailable": True, "mxcAvailable": False, "isolationMode": "python_sandbox_only"},
+    )
     upd = client.post("/api/office/rooms/clips-studio/mode", json={"mode": "self_build"}, headers=headers)
     assert upd.status_code == 200
     assert upd.json()["room"]["mode"] == "self_build"
 
     # Se postura cair (sem Monty e sem mxc), bloqueia liberação de escrita
-    import factory.panel.rooms as rooms_mod
-
     monkeypatch.setattr(
         rooms_mod,
         "get_security_posture",

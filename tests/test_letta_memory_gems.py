@@ -44,7 +44,8 @@ def _init_git_repo(tmp_path: Path) -> Path:
     return root / "factory.db"
 
 
-def test_surgical_memory_tools_and_guardrail_allowlist(tmp_path: Path) -> None:
+def test_surgical_memory_tools_and_guardrail_allowlist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_API_KEY", "test-ci-key")
     db = tmp_path / "memory.db"
     set_core_memory_block(
         db,

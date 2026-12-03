@@ -14,7 +14,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
-from factory.agents import build_estudioso_agent
+from factory import agents
 from factory.collaboration_hall import post_hall_message
 from factory.db import initialize_db
 from factory.governance_gate import list_quality_reviews
@@ -29,7 +29,10 @@ from factory.work_products import list_work_products, record_work_product
 
 
 @pytest.mark.asyncio
-async def test_living_desk_runner_wires_sqlite_memory_service_for_load_memory(tmp_path: Path) -> None:
+async def test_living_desk_runner_wires_sqlite_memory_service_for_load_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
     db = tmp_path / "factory.db"
     await initialize_db(db)
 
@@ -77,9 +80,8 @@ async def test_living_desk_runner_wires_sqlite_memory_service_for_load_memory(tm
                     )
                 )
 
-    estudioso = build_estudioso_agent().model_copy(
-        update={"model": _LoadMemoryLlm(model="holding-fast-free")}
-    )
+    monkeypatch.setattr(agents, "create_model", lambda alias: _LoadMemoryLlm(model=alias))
+    estudioso = agents.build_estudioso_agent()
     app = App(
         name="living-team",
         root_agent=estudioso,

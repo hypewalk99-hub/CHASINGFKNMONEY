@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   Bell,
   BellOff,
+  BrainCircuit,
   Building2,
   CheckCircle2,
   Clock,
   Code2,
   ExternalLink,
+  Eye,
   Flame,
   Gauge,
   GitPullRequest,
@@ -17,6 +20,7 @@ import {
   List,
   Lock,
   Map as MapIcon,
+  MessagesSquare,
   Pause,
   Play,
   RefreshCw,
@@ -80,6 +84,44 @@ const DESK_PIPELINE_ORDER = [
   'evolution',
   'revisor',
 ]
+
+const STANDBY_MISSION_HINT: Record<string, string> = {
+  estudioso: 'Radar de novidades e oportunidades para sugerir melhorias ao time.',
+  triagem: 'Organizar encomendas, filtrar duplicatas e priorizar a fila.',
+  pesquisador: 'Aprofundar achados com fontes e provas antes do código.',
+  coder: 'Implementar ferramentas e pedidos aprovados com testes em sandbox.',
+  evolution: 'Otimizar habilidades abaixo de 97% em laboratório isolado.',
+  revisor: 'Auditar segurança, código e entregas antes da sua aprovação.',
+}
+
+function liveCardBadge(status: OfficeDeskStatus, hasPendingApproval: boolean) {
+  if (hasPendingApproval || status === 'aguardando_aprovacao') {
+    return {
+      label: 'Esperando seu OK',
+      cls: 'bg-purple-500/15 text-purple-300 border-purple-500/40',
+      pulse: false,
+    }
+  }
+  if (status === 'trabalhando') {
+    return {
+      label: 'Trabalhando agora',
+      cls: 'bg-[#00FFA7]/15 text-[#00FFA7] border-[#00FFA7]/50',
+      pulse: true,
+    }
+  }
+  if (status === 'aguardando_revisao' || status === 'devolvido') {
+    return {
+      label: 'Em revisão',
+      cls: 'bg-sky-500/15 text-sky-300 border-sky-500/40',
+      pulse: false,
+    }
+  }
+  return {
+    label: 'Pronto para próxima',
+    cls: 'bg-slate-500/15 text-slate-300 border-slate-500/40',
+    pulse: false,
+  }
+}
 
 function officeStatusBadge(status: OfficeDeskStatus) {
   const styles: Record<OfficeDeskStatus, string> = {
@@ -191,8 +233,10 @@ export function OfficePage() {
   const [error, setError] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
+  const navigate = useNavigate()
   const [viewMode, setViewMode] = useState<'2d' | 'classic'>('2d')
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null)
+  const [inspectorTab, setInspectorTab] = useState<'activity' | 'brain'>('activity')
   const [soundEnabled, setSoundEnabled] = useState(false)
   const [notificationsEnabled, setNotificationsEnabled] = useState(false)
   const [daylightMode, setDaylightMode] = useState<DaylightMode>('auto')
@@ -1476,9 +1520,152 @@ export function OfficePage() {
                 onToggleTechnicalDetails={() => setShowTechnicalDetails((v) => !v)}
                 onClose={() => setSelectedAgent(null)}
                 onDecided={() => void refreshAll()}
+                initialTab={inspectorTab}
               />
             )}
           </div>
+
+          {/* Ao Vivo: O que cada um está fazendo agora (6 cartões fixos, zero LLM) */}
+          <section className="p-4 rounded-xl bg-[#182230] border border-[#344054] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity className="w-4 h-4 text-[#00FFA7]" />
+                <h2 className="text-sm font-semibold text-[#F9FAFB]">
+                  Ao Vivo: O que cada um está fazendo agora
+                </h2>
+              </div>
+              <span className="text-[11px] text-[#98A2B3]">
+                Atualização instantânea em tempo real (sem gasto de cota)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {OFFICE_PIPELINE_DESKS.map((id) => {
+                const preset = CHARACTER_PRESETS[id]
+                const desk = desks.find((d) => d.agentName === id) ?? null
+                const rawStatus: OfficeDeskStatus = desk?.status ?? 'livre'
+                const hasPending =
+                  rawStatus === 'aguardando_aprovacao' ||
+                  pendingApprovals.some((a) => a.agentName.toLowerCase() === id)
+                const badge = liveCardBadge(rawStatus, hasPending)
+                const matchedTicket =
+                  activeTickets.find((t) => t.currentAgent.toLowerCase() === id) ??
+                  (activeTicket && activeTicket.currentAgent.toLowerCase() === id ? activeTicket : null)
+                const cleanTitle = stripTechnicalIds(
+                  desk?.ticketTitle || matchedTicket?.title || '',
+                )
+                const rawStage = desk?.stage || matchedTicket?.stage || ''
+                const stageText = rawStage && rawStage !== 'livre' ? humanizeStage(rawStage) : ''
+                const doingNow =
+                  rawStatus === 'trabalhando'
+                    ? [stageText, cleanTitle].filter(Boolean).join(': ') || 'Executando missão atual'
+                    : hasPending
+                      ? cleanTitle || 'Aguardando sua decisão no painel'
+                      : rawStatus === 'aguardando_revisao' || rawStatus === 'devolvido'
+                        ? [stageText, cleanTitle].filter(Boolean).join(': ') || 'Passando entrega pela revisão'
+                        : STANDBY_MISSION_HINT[id] || preset.role
+
+                const lastRelevantHandoff = handoffs.find(
+                  (h) => h.fromAgent.toLowerCase() === id || h.toAgent.toLowerCase() === id,
+                )
+                const lastActionText = lastRelevantHandoff
+                  ? humanizeSummary(lastRelevantHandoff.summary, lastRelevantHandoff.stage)
+                  : desk?.lastHandoffSummary
+                    ? humanizeSummary(desk.lastHandoffSummary, desk.stage)
+                    : 'Nenhuma entrega registrada ainda nesta sessão.'
+                const lastTimeIso = lastRelevantHandoff?.createdAt ?? desk?.updatedAt ?? null
+
+                return (
+                  <div
+                    key={id}
+                    className={`p-3 rounded-xl bg-[#0C111D] border flex flex-col justify-between gap-3 transition-colors ${
+                      selectedAgent === id
+                        ? 'border-[#00FFA7]/60'
+                        : badge.pulse
+                          ? 'border-[#00FFA7]/40'
+                          : 'border-[#344054]'
+                    }`}
+                  >
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: preset.color }}
+                          />
+                          <span className="text-sm font-semibold text-[#F9FAFB] truncate">
+                            {preset.name}
+                          </span>
+                        </div>
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium rounded-full border shrink-0 ${badge.cls}`}
+                        >
+                          {badge.pulse && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#00FFA7] animate-pulse" />
+                          )}
+                          {badge.label}
+                        </span>
+                      </div>
+
+                      <div className="space-y-1 text-xs">
+                        <div className="text-[11px] uppercase tracking-wider text-[#667085] font-semibold">
+                          Fazendo agora
+                        </div>
+                        <p className="text-[#F9FAFB] leading-snug line-clamp-2 min-h-[2.25rem]">
+                          {doingNow}
+                        </p>
+                      </div>
+
+                      <div className="space-y-0.5 text-xs pt-1.5 border-t border-[#344054]/60">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[#667085]">
+                          <span className="uppercase tracking-wider font-semibold">Última entrega / ação</span>
+                          <span className="font-mono text-[#98A2B3]">
+                            {formatRelativeSeconds(lastTimeIso, nowMs)}
+                          </span>
+                        </div>
+                        <p className="text-[#D0D5DD] truncate" title={lastActionText}>
+                          {lastActionText}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#344054]/60">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInspectorTab('activity')
+                          setSelectedAgent(id)
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#182230] border border-[#344054] text-[11px] font-medium text-[#D0D5DD] hover:text-[#F9FAFB] hover:border-[#00FFA7]/40 cursor-pointer"
+                      >
+                        <Eye className="w-3 h-3" />
+                        Inspecionar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInspectorTab('brain')
+                          setSelectedAgent(id)
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#182230] border border-[#344054] text-[11px] font-medium text-[#D0D5DD] hover:text-[#00FFA7] hover:border-[#00FFA7]/40 cursor-pointer"
+                      >
+                        <BrainCircuit className="w-3 h-3" />
+                        Cérebro
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/chat?agent=${encodeURIComponent(id)}`)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00FFA7]/10 border border-[#00FFA7]/35 text-[11px] font-medium text-[#00FFA7] hover:bg-[#00FFA7]/20 cursor-pointer"
+                      >
+                        <MessagesSquare className="w-3 h-3" />
+                        Conversar
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </section>
 
           {/* Aviso de aprovação pendente ou fila aberta */}
           {pendingApprovals.length > 0 && (showApprovalsQueue ? (

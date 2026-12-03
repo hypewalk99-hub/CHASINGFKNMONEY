@@ -48,6 +48,7 @@ interface AgentInspectorProps {
   onToggleTechnicalDetails: () => void
   onClose: () => void
   onDecided: () => void
+  initialTab?: 'activity' | 'brain'
 }
 
 function statusPill(status: OfficeDeskStatus) {
@@ -73,6 +74,7 @@ const BLOCK_LABELS: Record<string, string> = {
   persona: 'Quem sou (Persona)',
   foco_ceo: 'Foco que você pediu (CEO)',
   aprendizados: 'Aprendizados do dia',
+  equipe: 'Consciência da Equipe',
 }
 
 const TRUST_LABELS: Record<string, { label: string; cls: string }> = {
@@ -99,9 +101,14 @@ export function AgentInspector({
   onToggleTechnicalDetails,
   onClose,
   onDecided,
+  initialTab,
 }: AgentInspectorProps) {
   const navigate = useNavigate()
-  const [tab, setTab] = useState<'activity' | 'brain'>('activity')
+  const [tab, setTab] = useState<'activity' | 'brain'>(initialTab ?? 'activity')
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab)
+  }, [initialTab, agentName])
   const [memoryData, setMemoryData] = useState<AgentMemoryResponse | null>(null)
   const [draftBlocks, setDraftBlocks] = useState<Record<string, string>>({})
   const [newFact, setNewFact] = useState('')

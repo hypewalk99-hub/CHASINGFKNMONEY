@@ -48,6 +48,7 @@ import {
   type OfficeDesk,
   type OfficeDeskStatus,
   type OfficeFocusMode,
+  type OfficeHallResponse,
   type OfficeHandoff,
   type OfficeIdea,
   type OfficeMetrics,
@@ -290,6 +291,8 @@ export function OfficePage() {
   const [rooms, setRooms] = useState<OfficeRoom[]>([])
   const [ideas, setIdeas] = useState<OfficeIdea[]>([])
   const [workProducts, setWorkProducts] = useState<OfficeWorkProduct[]>([])
+  const [hallData, setHallData] = useState<OfficeHallResponse | null>(null)
+  const [hallOpen, setHallOpen] = useState(true)
   const [ideaBusyId, setIdeaBusyId] = useState<number | null>(null)
   const [snoozedIdeas, setSnoozedIdeas] = useState<Record<string, number>>(() => readSnoozedMap(SNOOZED_IDEAS_KEY))
   const [snoozedApprovals, setSnoozedApprovals] = useState<Record<string, number>>(() =>
@@ -343,7 +346,7 @@ export function OfficePage() {
 
   const refreshApprovalsAndHealth = useCallback(async () => {
     try {
-      const [approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes, wpRes] = await Promise.all([
+      const [approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes, wpRes, hallRes] = await Promise.all([
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
         apiClient.getOfficeControl(),
@@ -352,6 +355,7 @@ export function OfficePage() {
         apiClient.getOfficeRooms(),
         apiClient.getOfficeIdeas('pending'),
         apiClient.getWorkProducts(12).catch(() => ({ workProducts: [] })),
+        apiClient.getOfficeHall(undefined, 30).catch(() => null),
       ])
       setAllApprovals(approvalsRes.approvals)
       setLitellmStatus(overviewRes.services.litellm.status)
@@ -362,6 +366,7 @@ export function OfficePage() {
       setSecurityPosture(roomsRes.securityPosture)
       setIdeas(ideasRes.ideas)
       setWorkProducts(wpRes.workProducts ?? [])
+      if (hallRes) setHallData(hallRes)
     } catch {
       // mantém estado atual em falha pontual de polling
     }
@@ -371,7 +376,7 @@ export function OfficePage() {
     setLoading(true)
     setError(null)
     try {
-      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes, wpRes] = await Promise.all([
+      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes, wpRes, hallRes] = await Promise.all([
         apiClient.getActiveAgents(),
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
@@ -381,6 +386,7 @@ export function OfficePage() {
         apiClient.getOfficeRooms(),
         apiClient.getOfficeIdeas('pending'),
         apiClient.getWorkProducts(12).catch(() => ({ workProducts: [] })),
+        apiClient.getOfficeHall(undefined, 30).catch(() => null),
       ])
       setDesks(activeRes.desks ?? [])
       setHandoffs(activeRes.handoffs ?? [])
@@ -397,6 +403,7 @@ export function OfficePage() {
       setSecurityPosture(roomsRes.securityPosture)
       setIdeas(ideasRes.ideas)
       setWorkProducts(wpRes.workProducts ?? [])
+      if (hallRes) setHallData(hallRes)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao carregar estado do Escritório.')
     } finally {
@@ -923,6 +930,43 @@ export function OfficePage() {
               <Clock className="w-3 h-3 text-[#00FFA7]" />
               Última atividade {formatRelativeSeconds(lastActivityMs, nowMs)}
             </span>
+
+            {metrics?.stalledRuns && (
+              <span
+                title={
+                  metrics.stalledRuns.healedTodayCount > 0
+                    ? `${metrics.stalledRuns.healedTodayCount} trava(s) liberada(s) hoje pela auto-cura`
+                    : 'Monitorando travamentos por idade de evidência e trava'
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 text-xs font-medium rounded-full border ${
+                  metrics.stalledRuns.stalledCount > 0
+                    ? 'bg-red-500/15 text-red-300 border-red-500/40'
+                    : 'bg-[#0C111D] text-[#D0D5DD] border-[#344054]'
+                }`}
+              >
+                <Activity className="w-3 h-3 text-[#00FFA7]" />
+                Travados: {metrics.stalledRuns.stalledCount}
+                {metrics.stalledRuns.healedTodayCount > 0
+                  ? ` · Curados: ${metrics.stalledRuns.healedTodayCount}`
+                  : ''}
+              </span>
+            )}
+
+            {metrics?.contextPressure?.alertActive && metrics.contextPressure.highestAgent && (
+              <button
+                type="button"
+                onClick={() => setSelectedAgent(metrics.contextPressure?.highestAgent ?? null)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 text-xs font-semibold rounded-full border cursor-pointer ${
+                  metrics.contextPressure.criticalCount > 0
+                    ? 'bg-red-500/15 text-red-200 border-red-500/50'
+                    : 'bg-amber-500/15 text-amber-200 border-amber-500/50'
+                }`}
+              >
+                <AlertTriangle className="w-3 h-3" />
+                Contexto alto: {friendlyAgentName(metrics.contextPressure.highestAgent)} (
+                {metrics.contextPressure.highestPercent.toFixed(0)}%)
+              </button>
+            )}
 
             {securityPosture && (
               <span
@@ -2128,6 +2172,132 @@ export function OfficePage() {
               )}
             </section>
           </div>
+
+          {/* Sala de Reunião (ao vivo) */}
+          <section className="p-4 rounded-xl bg-[#182230] border border-[#344054] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <MessagesSquare className="w-4 h-4 text-[#00FFA7]" />
+                <h2 className="text-xs uppercase tracking-wider font-semibold text-[#D0D5DD]">
+                  Sala de Reunião (ao vivo)
+                </h2>
+                {hallData && hallData.activeLocks.length > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                    <Lock className="w-2.5 h-2.5" />
+                    {hallData.activeLocks.length} card(s) em execução exclusiva
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setHallOpen((v) => !v)}
+                className="text-xs text-[#98A2B3] hover:text-[#F9FAFB] cursor-pointer"
+              >
+                {hallOpen ? 'Recolher gaveta' : 'Abrir reunião'}
+              </button>
+            </div>
+
+            {hallOpen && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#98A2B3]">
+                  <span className="text-[#667085]">Ordem de fala:</span>
+                  {(hallData?.speakerOrder ?? ['estudioso', 'pesquisador', 'triagem', 'coder', 'revisor']).map(
+                    (roleId, idx, arr) => (
+                      <span key={roleId} className="inline-flex items-center gap-1">
+                        <span className="px-2 py-0.5 rounded bg-[#0C111D] border border-[#344054] text-[#D0D5DD]">
+                          {friendlyAgentName(roleId)}
+                        </span>
+                        {idx < arr.length - 1 && <ArrowRight className="w-3 h-3 text-[#667085]" />}
+                      </span>
+                    ),
+                  )}
+                </div>
+
+                {hallData && hallData.cards.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {hallData.cards.slice(0, 6).map((card) => (
+                      <div
+                        key={card.cardKey}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#0C111D] border border-[#344054] text-[11px] flex items-center gap-2"
+                      >
+                        <span className="font-medium text-[#F9FAFB] truncate max-w-[200px]">
+                          {stripTechnicalIds(card.title)}
+                        </span>
+                        {card.lockedBy ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                            <Lock className="w-2.5 h-2.5" />
+                            {friendlyAgentName(card.lockedBy)}
+                          </span>
+                        ) : card.nextSpeaker ? (
+                          <span className="text-[#00FFA7]">
+                            Próximo: {friendlyAgentName(card.nextSpeaker)}
+                          </span>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {!hallData || hallData.messages.length === 0 ? (
+                  <div className="text-xs text-[#667085] p-3 rounded-lg bg-[#0C111D] border border-[#344054]">
+                    Nenhuma conversa de reunião registrada ainda. Assim que a equipe trocar entregas ou handoffs, o diálogo ao vivo aparece aqui.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#344054]/60 rounded-lg bg-[#0C111D] border border-[#344054] max-h-72 overflow-y-auto">
+                    {hallData.messages.slice(0, 12).map((msg) => (
+                      <div key={msg.id} className="p-3 space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-semibold text-[#00FFA7]">
+                              {friendlyAgentName(msg.agentName)}
+                            </span>
+                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-[#182230] border border-[#344054] text-[#D0D5DD]">
+                              {humanizeStage(msg.stage)}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] text-[#667085] shrink-0">
+                            {formatTime(msg.createdAt)}
+                          </span>
+                        </div>
+                        <div className="text-[#F9FAFB] break-words">
+                          {showTechnicalDetails ? msg.summary : stripTechnicalIds(msg.summary)}
+                        </div>
+                        {msg.handoff && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 pt-1 text-[11px] text-[#98A2B3]">
+                            {msg.handoff.goal && (
+                              <div>
+                                <span className="text-[#667085]">Meta:</span> {stripTechnicalIds(msg.handoff.goal)}
+                              </div>
+                            )}
+                            {msg.handoff.currentResult && (
+                              <div>
+                                <span className="text-[#667085]">Resultado:</span>{' '}
+                                {stripTechnicalIds(msg.handoff.currentResult)}
+                              </div>
+                            )}
+                            {msg.handoff.doneWhen && (
+                              <div>
+                                <span className="text-[#667085]">Critério:</span>{' '}
+                                {stripTechnicalIds(msg.handoff.doneWhen)}
+                              </div>
+                            )}
+                            {msg.handoff.nextOwner && (
+                              <div>
+                                <span className="text-[#667085]">Próximo dono:</span>{' '}
+                                <span className="text-[#00FFA7]">
+                                  {friendlyAgentName(msg.handoff.nextOwner)}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
 
           {/* Vitrine de Capacidades Promovidas */}
           <section className="p-4 rounded-xl bg-[#182230] border border-[#344054] space-y-3">

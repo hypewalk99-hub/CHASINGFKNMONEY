@@ -564,6 +564,43 @@ export function AgentInspector({
           </div>
         )}
 
+        {desk?.contextPressure && (
+          <div
+            className={`p-2.5 rounded-lg border text-xs space-y-1.5 ${
+              desk.contextPressure.thresholdState === 'critical'
+                ? 'bg-red-500/10 border-red-500/40 text-red-200'
+                : desk.contextPressure.thresholdState === 'warn'
+                  ? 'bg-amber-500/10 border-amber-500/40 text-amber-200'
+                  : 'bg-[#0C111D] border-[#344054] text-[#D0D5DD]'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] uppercase tracking-wider font-semibold">
+                Pressão de Contexto
+              </span>
+              <span className="font-mono text-[11px] font-semibold">
+                {desk.contextPressure.usagePercent.toFixed(1)}% · {desk.contextPressure.paceLabel}
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-[#182230] overflow-hidden">
+              <div
+                className={`h-full transition-all ${
+                  desk.contextPressure.thresholdState === 'critical'
+                    ? 'bg-red-400'
+                    : desk.contextPressure.thresholdState === 'warn'
+                      ? 'bg-amber-400'
+                      : 'bg-[#00FFA7]'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(2, desk.contextPressure.usagePercent))}%` }}
+              />
+            </div>
+            <div className="text-[11px] opacity-80 font-mono">
+              {desk.contextPressure.usedTokens.toLocaleString('pt-BR')} /{' '}
+              {desk.contextPressure.contextWindowTokens.toLocaleString('pt-BR')} tokens (última 1h)
+            </div>
+          </div>
+        )}
+
         {/* Erro de ciclo, se aplicável */}
         {hasStageError && (relay?.lastError || desk?.lastHandoffSummary) && (
           <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/40 text-red-200 text-xs flex items-start gap-2">

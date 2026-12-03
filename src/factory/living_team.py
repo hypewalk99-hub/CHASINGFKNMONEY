@@ -28,13 +28,18 @@ from .living_dispatch import (
     run_desk_dispatch,
 )
 from .llm import MODEL_ALIASES
-from .office_control import get_office_control, is_target_quarantined, set_office_control
+from .office_control import (
+    get_office_control,
+    is_target_quarantined,
+    set_office_control,
+    step_idle_backoff,
+)
 from .panel.common import _ensure_runtime_tables, _read_db, _tables
 from .secrets_scanner import mask_secrets
 from .security_gate import run_security_gate
 from .security_sandbox import run_isolated_python
 from .skill_evolver import SkillEvalCase, evaluate_skill_cases, optimize_skill_with_gepa
-from .task_watchdog import scan_stalled_delegated_tasks
+from .task_watchdog import scan_stalled_delegated_tasks, scan_stalled_runs_and_heal
 from .team_roster import TEAM_ROSTER, propose_office_idea, record_office_event
 from .telemetry_budget import CircuitOpenError, alias_cooldown_active, open_model_usage
 from .ticket_inbox import (
@@ -302,6 +307,7 @@ async def run_living_team_round(
 
     if handlers is None:
         await asyncio.to_thread(scan_stalled_delegated_tasks, db)
+        await asyncio.to_thread(scan_stalled_runs_and_heal, db)
 
     desks = {d.agent_name: d for d in await asyncio.to_thread(get_office_desks, db)}
     free_desks = [
@@ -609,18 +615,23 @@ async def run_factory_loop_impl(
                     logger.warning("Recuperação inicial falhou (%s).", mask_secrets(type(error).__name__))
 
             next_backup_at = 0.0
+            last_seen_interaction = 0.0
             while stop_event is None or not stop_event.is_set():
                 now_mono = time.monotonic()
                 backup_ok = await asyncio.to_thread(heartbeat_enabled_fn, db, office, "backup-diario")
                 current_backup = effective_backup if (backup_ok and now_mono >= next_backup_at) else None
+                sched_summary: dict[str, Any] = {}
                 try:
-                    await run_cycle_fn(db, office_root=office, sandbox_root=sandbox, backup_dir=current_backup)
+                    raw_sum = await run_cycle_fn(db, office_root=office, sandbox_root=sandbox, backup_dir=current_backup)
+                    if isinstance(raw_sum, dict):
+                        sched_summary = raw_sum
                 except boundary_errors as error:
                     logger.warning("Manutenção do scheduler falhou (%s).", mask_secrets(type(error).__name__))
                 if current_backup is not None:
                     next_backup_at = now_mono + 600.0
+                batch_outcomes: list[dict[str, object]] = []
                 try:
-                    await parallel_batch_fn(
+                    batch_outcomes = await parallel_batch_fn(
                         db,
                         office_root=office,
                         sandbox_root=sandbox,
@@ -631,18 +642,36 @@ async def run_factory_loop_impl(
                     logger.warning("Loop do Escritório Vivo falhou (%s).", mask_secrets(type(error).__name__))
 
                 ctrl = await asyncio.to_thread(get_office_control, db, office)
+                living_outcomes: list[dict[str, Any]] = []
                 if ctrl.get("livingTeamMode") and not ctrl.get("paused"):
                     try:
-                        await run_living_team_round(db, office_root=office, sandbox_root=sandbox)
+                        living_res = await run_living_team_round(db, office_root=office, sandbox_root=sandbox)
+                        living_outcomes = list(living_res.get("executed") or [])
                     except boundary_errors as error:
                         logger.warning("Rodada Equipe Viva falhou (%s).", mask_secrets(type(error).__name__))
                     ctrl = await asyncio.to_thread(get_office_control, db, office)
 
-                effective_poll = (
+                base_poll = (
                     min(poll_interval_seconds, 5.0)
                     if ctrl.get("cadenceMode") == "turbo"
                     else poll_interval_seconds
                 )
+                interaction_ts = float(ctrl.get("lastCeoInteractionAt") or 0.0)
+                had_activity = (
+                    any(sched_summary.values())
+                    or interaction_ts > last_seen_interaction
+                    or any(item.get("status") not in {"idle", "cooldown", "paused"} for item in batch_outcomes)
+                    or any(item.get("status") not in {"cooldown", "noop", "skipped", "quota_deferred", "empty_no_evidence"} for item in living_outcomes)
+                )
+                last_seen_interaction = max(last_seen_interaction, interaction_ts)
+                backoff = await asyncio.to_thread(
+                    step_idle_backoff,
+                    db,
+                    had_activity=had_activity,
+                    base_delay=base_poll,
+                    max_delay=max(base_poll * 16.0, 300.0),
+                )
+                effective_poll = float(backoff["nextDelaySeconds"])
                 if stop_event is None:
                     await asyncio.sleep(effective_poll)
                 else:

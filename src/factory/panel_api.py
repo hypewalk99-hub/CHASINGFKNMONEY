@@ -27,10 +27,11 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import FileResponse, StreamingResponse
 
 from .backup import create_backup
+from .collaboration_hall import register_hall_routes
 from .db import initialize_db
 from .estudioso import run_study_cycle
 from .nightly_challenger import record_durable_lesson
-from .office_control import get_office_control, quarantine_target, record_target_outcome
+from .office_control import get_office_control, quarantine_target, record_target_outcome, reset_idle_backoff
 from .panel.catalog import _list_skills, _memory_count, register_catalog_routes
 from .panel.common import (
     _JSON, _MUTATIONS, _PROTECTED_PATHS, ApiError, ApprovalDecision,
@@ -295,6 +296,7 @@ def create_app(
     async def trigger_office_cycle(body: OfficeCycleRequest | None = None, force: bool = True):
         nonlocal manual_cycle_task
         effective_force = body.force if body is not None else force
+        await asyncio.to_thread(reset_idle_backoff, database)
         ctrl = await asyncio.to_thread(get_office_control, database, root)
         if ctrl["paused"]:
             return {"triggered": False, "status": "paused"}
@@ -432,6 +434,7 @@ def create_app(
 
     @app.post("/api/approvals/{approval_id}")
     async def decide_approval(approval_id: str, body: ApprovalDecision):
+        await asyncio.to_thread(reset_idle_backoff, database)
         return await apply_approval_decision(
             database,
             root,
@@ -472,6 +475,7 @@ def create_app(
                 ),
             )
             row = conn.execute("SELECT * FROM panel_tasks WHERE id=?", (task_id,)).fetchone()
+        reset_idle_backoff(database)
         return _task_json(row)
 
     @app.get("/api/tasks/{task_id}")
@@ -614,6 +618,7 @@ def create_app(
     register_control_routes(app, root, database)
     register_room_routes(app, root=root, database=database)
     register_idea_routes(app, database=database)
+    register_hall_routes(app, database=database)
 
     @app.get("/{page:path}", include_in_schema=False)
     def spa(page: str):

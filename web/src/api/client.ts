@@ -67,6 +67,83 @@ export type OfficeDeskStatus =
   | 'aguardando_aprovacao'
   | 'livre'
 
+export interface ContextPressureInfo {
+  agentName?: string
+  model?: string
+  tokensIn: number
+  tokensOut: number
+  usedTokens: number
+  contextWindowTokens: number
+  usagePercent: number
+  thresholdState: 'ok' | 'warn' | 'critical' | string
+  paceLabel: 'Estável' | 'Subindo' | 'Queima rápida' | string
+}
+
+export interface ContextPressureSummary {
+  highestPercent: number
+  highestAgent: string | null
+  warnCount: number
+  criticalCount: number
+  alertActive: boolean
+}
+
+export interface StalledRunsSummary {
+  status: 'healthy' | 'stalled' | 'healed' | string
+  stalledCount: number
+  healedTodayCount: number
+  recentHeals?: Array<{
+    targetType: string
+    targetId: string
+    agentName: string
+    status: string
+    evidenceAgeMs: number
+    lockAgeMs: number
+    actionTaken: string
+    createdAt: string
+  }>
+}
+
+export interface HallStructuredHandoff {
+  goal?: string
+  currentResult?: string
+  doneWhen?: string
+  blockers?: string[]
+  nextOwner?: string
+}
+
+export interface HallCard {
+  cardKey: string
+  ticketId: string | null
+  ideaId: number | null
+  title: string
+  stage: string
+  ownerAgent: string | null
+  lockedBy: string | null
+  lockedAt: string | null
+  completedSpeakers: string[]
+  nextSpeaker: string | null
+  updatedAt: string
+}
+
+export interface HallMessage {
+  id: number
+  cardKey: string
+  ticketId: string | null
+  ideaId: number | null
+  agentName: string
+  stage: string
+  summary: string
+  handoff: HallStructuredHandoff | null
+  createdAt: string
+}
+
+export interface OfficeHallResponse {
+  speakerOrder: string[]
+  cards: HallCard[]
+  messages: HallMessage[]
+  activeLocks: Array<{ cardKey: string; lockedBy: string; lockedAt: string | null }>
+}
+
 export interface OfficeDesk {
   agentName: string
   role: string
@@ -78,6 +155,7 @@ export interface OfficeDesk {
   lastHandoffSummary: string
   modelAlias: string
   updatedAt: string | null
+  contextPressure?: ContextPressureInfo
 }
 
 export interface OfficeHandoff {
@@ -136,6 +214,8 @@ export interface OfficeMetrics {
   activeSkillsToday: number
   totalSkills: number
   waitWallMsToday?: number
+  contextPressure?: ContextPressureSummary
+  stalledRuns?: StalledRunsSummary
   hourlyActivity?: HourlyActivityBucket[]
   litellmQuota: {
     requestsToday: number
@@ -846,6 +926,12 @@ export const apiClient = {
 
   getWorkProducts(limit = 30): Promise<{ workProducts: OfficeWorkProduct[] }> {
     return request<{ workProducts: OfficeWorkProduct[] }>(`/api/office/work-products?limit=${limit}`)
+  },
+
+  getOfficeHall(cardKey?: string, limit = 30): Promise<OfficeHallResponse> {
+    const params = new URLSearchParams({ limit: String(limit) })
+    if (cardKey) params.set('card_key', cardKey)
+    return request<OfficeHallResponse>(`/api/office/hall?${params.toString()}`)
   },
 
   approveOfficeIdea(ideaId: number): Promise<{ idea: OfficeIdea; task: unknown; alreadyApproved: boolean }> {

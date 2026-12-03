@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from .agent_memory import normalize_memory_agent
+from .collaboration_hall import post_hall_message
 from .db import SQLITE_TIMEOUT
 from .living_desk_runner import default_llm_desk_executor
 from .llm import CODE_MODEL, FAST_MODEL, MODEL_ALIASES, TRIAGE_MODEL
+from .office_control import reset_idle_backoff
 from .panel.common import _ensure_runtime_tables, _read_db, _tables
 from .run_liveness import classify_run_liveness
 from .secrets_scanner import mask_secrets
@@ -184,6 +186,7 @@ def enqueue_agent_wakeup(
             ),
         )
         wid = int(cur.lastrowid)
+    reset_idle_backoff(db_path, now=ts)
     return {"ok": True, "coalesced": False, "wakeupId": wid, "coalescedCount": 1, "taskId": clean_task}
 
 
@@ -564,6 +567,26 @@ async def run_desk_dispatch(
         ticket_title=title,
         payload={"workProductId": wp["id"], "type": wp["type"], "files": files[:10]},
         dedupe_key=f"wp-ev:{wp['id']}",
+        now=ts,
+    )
+    next_owner = str(out.get("nextOwner") or ("revisor" if canon == "coder" else "coder"))
+    post_hall_message(
+        db_path,
+        card_key=wp["ticketId"] or run_id,
+        agent_name=canon,
+        summary=f"{TEAM_ROSTER[canon]['displayName']}: {summary[:180]}",
+        ticket_id=wp["ticketId"] or "",
+        title=title,
+        stage="review" if wp["reviewState"] == "pending_review" else "discussion",
+        handoff={
+            "goal": title,
+            "currentResult": summary,
+            "doneWhen": str(out.get("doneWhen") or "Validado pelo revisor e aprovado pelo CEO"),
+            "blockers": list(out.get("blockers") or []),
+            "nextOwner": next_owner,
+        },
+        dedupe_key=f"hall-wp:{wp['id']}",
+        enforce_lock=False,
         now=ts,
     )
     return {

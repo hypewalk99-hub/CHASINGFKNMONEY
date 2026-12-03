@@ -277,6 +277,7 @@ export interface BridgeInput {
   relay: OfficeRelayStatus | null
   approvals: readonly Approval[]
   streamError?: string | null
+  paused?: boolean
   rev: number
   now?: number
 }
@@ -345,7 +346,9 @@ export function buildOfficeSnapshot(input: BridgeInput): OfficeSnapshot {
           ? truncateText(summaryHuman || ticketLabel || 'Voltou para ajuste')
           : rawStatus === 'aguardando_revisao'
             ? truncateText(ticketLabel || 'Aguardando revisão')
-            : truncateText(summaryHuman || 'Livre no escritório')
+            : input.paused
+              ? 'Fábrica pausada pelo CEO'
+              : truncateText(summaryHuman || 'Pronto e atento na sala')
 
     const waitingReason = humanizeSummary(
       pendingApprovals[0]?.summary ||
@@ -392,8 +395,8 @@ export function buildOfficeSnapshot(input: BridgeInput): OfficeSnapshot {
       tasks: [],
       model: desk?.modelAlias || undefined,
       startedAt: updatedMs,
-      lastEventAt: updatedMs,
-      statusSince: updatedMs,
+      lastEventAt: input.paused ? updatedMs : now,
+      statusSince: input.paused ? updatedMs : now,
       seed: hash32(`chasingfknmoney:${deskId}`),
       parts: preset.parts,
       seatRank: preset.seatRank,

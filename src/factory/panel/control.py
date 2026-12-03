@@ -49,6 +49,7 @@ class OfficeControlUpdate(BaseModel):
     focusMode: Literal["balanced", "evolution", "tools", "manual_only"] | None = None
     cadenceMode: Literal["economico", "normal", "turbo"] | None = None
     maxParallelTickets: Literal[1, 2, 3] | None = None
+    livingTeamMode: bool | None = None
 
 
 class CoreMemoryBlockInput(BaseModel):
@@ -518,6 +519,7 @@ def register_control_routes(app: FastAPI, root: Path, database: Path) -> None:
             focus_mode=body.focusMode,
             cadence_mode=body.cadenceMode,
             max_parallel_tickets=body.maxParallelTickets,
+            living_team_mode=body.livingTeamMode,
         )
 
     @app.get("/api/office/agents/{agent_name}/memory")

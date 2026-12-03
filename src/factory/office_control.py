@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS office_runtime_control (
     focus_mode TEXT NOT NULL DEFAULT 'balanced' CHECK (focus_mode IN ('balanced', 'evolution', 'tools', 'manual_only')),
     cadence_mode TEXT NOT NULL DEFAULT 'normal' CHECK (cadence_mode IN ('economico', 'normal', 'turbo')),
     max_parallel_tickets INTEGER NOT NULL DEFAULT 1 CHECK (max_parallel_tickets IN (1, 2, 3)),
+    living_team_mode INTEGER NOT NULL DEFAULT 0 CHECK (living_team_mode IN (0, 1)),
     pause_reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
@@ -84,6 +85,10 @@ def _open_wal(db_path: Path) -> sqlite3.Connection:
     if "max_parallel_tickets" not in cols:
         conn.execute(
             "ALTER TABLE office_runtime_control ADD COLUMN max_parallel_tickets INTEGER NOT NULL DEFAULT 1"
+        )
+    if "living_team_mode" not in cols:
+        conn.execute(
+            "ALTER TABLE office_runtime_control ADD COLUMN living_team_mode INTEGER NOT NULL DEFAULT 0"
         )
     return conn
 
@@ -238,6 +243,7 @@ def get_office_control(
     focus_mode = "balanced"
     cadence_mode = "normal"
     max_parallel = 1
+    living_team_mode = False
     updated_at: str | None = None
     conn = _open_ro(db_path)
     if conn is not None:
@@ -253,6 +259,7 @@ def get_office_control(
                     cadence_mode = raw_cadence if raw_cadence in CADENCE_MODES else "normal"
                     raw_parallel = row["max_parallel_tickets"] if "max_parallel_tickets" in row_keys else 1
                     max_parallel = int(raw_parallel) if raw_parallel in MAX_PARALLEL_TICKETS_CHOICES else 1
+                    living_team_mode = bool(row["living_team_mode"]) if "living_team_mode" in row_keys else False
                     updated_at = row["updated_at"] or None
     return {
         "paused": paused,
@@ -261,6 +268,7 @@ def get_office_control(
         "cadenceMode": cadence_mode,
         "cadenceSeconds": int(cadence_cooldown_seconds(cadence_mode)),
         "maxParallelTickets": max_parallel,
+        "livingTeamMode": living_team_mode,
         "effectivePriorities": list(resolve_effective_priorities(soul, focus_mode)),
         "updatedAt": updated_at,
         "quarantines": list_quarantined_targets(db_path, now=now),
@@ -276,9 +284,10 @@ def set_office_control(
     focus_mode: str | None = None,
     cadence_mode: str | None = None,
     max_parallel_tickets: int | None = None,
+    living_team_mode: bool | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Atualiza estado persistido de pausa, foco, marcha e paralelismo do Escritório."""
+    """Atualiza estado persistido de pausa, foco, marcha, paralelismo e Modo Equipe Viva."""
     if focus_mode is not None and focus_mode not in FOCUS_MODES:
         raise ValueError(f"focus_mode inválido: {focus_mode!r}")
     if cadence_mode is not None and cadence_mode not in CADENCE_MODES:
@@ -292,8 +301,8 @@ def set_office_control(
     with closing(_open_wal(db_path)) as conn, conn:
         conn.execute(
             """INSERT OR IGNORE INTO office_runtime_control
-               (id, dedupe_key, paused, focus_mode, cadence_mode, max_parallel_tickets, pause_reason, updated_at)
-               VALUES (1, 'office_control_singleton', 0, 'balanced', 'normal', 1, '', ?)""",
+               (id, dedupe_key, paused, focus_mode, cadence_mode, max_parallel_tickets, living_team_mode, pause_reason, updated_at)
+               VALUES (1, 'office_control_singleton', 0, 'balanced', 'normal', 1, 0, '', ?)""",
             (iso,),
         )
         row = conn.execute("SELECT * FROM office_runtime_control WHERE id = 1").fetchone()
@@ -311,6 +320,8 @@ def set_office_control(
             if max_parallel_tickets is not None
             else (int(raw_cur_parallel) if raw_cur_parallel in MAX_PARALLEL_TICKETS_CHOICES else 1)
         )
+        raw_cur_living = int(row["living_team_mode"]) if "living_team_mode" in row_keys else 0
+        new_living = int(bool(living_team_mode)) if living_team_mode is not None else raw_cur_living
         if pause_reason is not None:
             new_reason = mask_secrets(pause_reason)[:300]
         elif paused is False:
@@ -319,9 +330,9 @@ def set_office_control(
             new_reason = str(row["pause_reason"])
         conn.execute(
             """UPDATE office_runtime_control
-               SET paused = ?, focus_mode = ?, cadence_mode = ?, max_parallel_tickets = ?, pause_reason = ?, updated_at = ?
+               SET paused = ?, focus_mode = ?, cadence_mode = ?, max_parallel_tickets = ?, living_team_mode = ?, pause_reason = ?, updated_at = ?
                WHERE id = 1""",
-            (new_paused, new_focus, new_cadence, new_parallel, new_reason, iso),
+            (new_paused, new_focus, new_cadence, new_parallel, new_living, new_reason, iso),
         )
 
     if paused is True:

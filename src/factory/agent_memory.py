@@ -50,7 +50,7 @@ _AGENT_ALIASES: dict[str, str] = {
     "reviewer_agent": "revisor",
 }
 
-DEFAULT_CORE_BLOCKS: tuple[str, ...] = ("persona", "foco_ceo", "aprendizados")
+DEFAULT_CORE_BLOCKS: tuple[str, ...] = ("persona", "foco_ceo", "aprendizados", "equipe")
 MAX_CORE_BLOCK_CHARS = 1200
 _BLOCK_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 
@@ -199,7 +199,11 @@ def get_core_memory(db_path: Path, agent_name: str) -> list[dict[str, Any]]:
                 ):
                     stored[str(row["block_key"])] = row
 
-    defaults = _DEFAULT_BLOCK_TEXT.get(canon, {})
+    defaults = dict(_DEFAULT_BLOCK_TEXT.get(canon, {}))
+    if "equipe" not in stored:
+        from .team_roster import render_team_roster_block
+
+        defaults["equipe"] = render_team_roster_block(canon)
     seen: set[str] = set()
     blocks: list[dict[str, Any]] = []
     for key in DEFAULT_CORE_BLOCKS:

@@ -27,6 +27,7 @@ from ..memory import SQLiteMemoryService
 from ..office_control import get_office_control
 from ..runner import _read_workflow_progress
 from ..secrets_scanner import mask_secrets
+from ..team_roster import build_team_collaboration_tools
 from ..telemetry_budget import model_usage_scope
 from ..workflow import (
     APP_NAME,
@@ -191,6 +192,7 @@ def build_chat_specialist_app(
     extra_tools = [
         *_build_chat_office_tools(db_path, workspace),
         *build_agent_memory_tools(db_path, canonical),
+        *build_team_collaboration_tools(db_path, canonical),
     ]
     if "load_memory" not in existing_names:
         extra_tools.append(load_memory)
@@ -233,6 +235,8 @@ def build_chat_specialist_app(
                     "list_skills",
                     "update_my_core_memory",
                     "remember_fact",
+                    "delegate_to_teammate",
+                    "propose_office_idea",
                 ),
             )
         ],

@@ -30,7 +30,13 @@ from .compaction import MemoryLintReport, lint_memory_db
 from .db import SQLITE_TIMEOUT, initialize_db
 from .estudioso import MemorySyncReport, sync_radar_notes_to_memory
 from .evolution import Analysis, EvolutionJob, EvolutionResult, Mutation, evolution_job_key, run_evolution
-from .heartbeat_schema import load_heartbeats_config
+from .living_team import (
+    is_heartbeat_enabled as _is_heartbeat_enabled,
+    load_dotenv_if_present as _load_dotenv_if_present,
+    run_factory_loop_impl,
+    run_parallel_relay_batch_impl,
+    serve_cli_loop,
+)
 from .office_control import cadence_cooldown_seconds, get_office_control
 from .runner import RUN_ERRORS
 from .secrets_scanner import mask_secrets, scan_text
@@ -41,7 +47,6 @@ from .ticket_inbox import (
     get_active_ticket,
     get_relay_control,
     list_active_tickets,
-    reclaim_stale_locks,
     update_relay_control,
 )
 
@@ -439,90 +444,12 @@ async def run_parallel_relay_batch(
     caller: LlmCaller | None = None,
 ) -> list[dict[str, object]]:
     """Executa até maxParallelTickets (1..3) ciclos independentes sob Semaphore."""
-    db_path = Path(db_path).resolve()
-    office = Path(office_root).resolve()
-    await initialize_db(db_path)
-    ctrl = await asyncio.to_thread(get_office_control, db_path, office)
-    limit = max(1, min(3, int(max_parallel or ctrl.get("maxParallelTickets") or 1)))
-    if limit <= 1:
-        single = await run_relay_once(
-            db_path,
-            office_root=office,
-            sandbox_root=sandbox_root,
-            cooldown_seconds=cooldown_seconds,
-            step_pause_seconds=step_pause_seconds,
-            force=force,
-            ignore_pause=ignore_pause,
-            allow_live_study=allow_live_study,
-            caller=caller,
-            max_parallel=1,
-        )
-        return [single]
-
-    if not ignore_pause and ctrl["paused"]:
-        return [{"status": "paused", "reason": ctrl["pauseReason"] or "Fábrica pausada pelo operador."}]
-    now = time.time()
-    control = await asyncio.to_thread(get_relay_control, db_path)
-    if not force and control.next_allowed_at > now:
-        return [
-            {
-                "status": "cooldown",
-                "cooldown_remaining": round(control.next_allowed_at - now, 2),
-                "cycles_completed": control.cycles_completed,
-            }
-        ]
-
-    sem = asyncio.Semaphore(limit)
-
-    async def _run_slot(slot_idx: int) -> dict[str, object]:
-        async with sem:
-            if slot_idx > 0:
-                await asyncio.sleep(0.05 * slot_idx)
-            return await run_relay_once(
-                db_path,
-                office_root=office,
-                sandbox_root=sandbox_root,
-                cooldown_seconds=cooldown_seconds,
-                step_pause_seconds=step_pause_seconds,
-                force=True,
-                ignore_pause=ignore_pause,
-                allow_live_study=allow_live_study and slot_idx == 0,
-                caller=caller,
-                lock_name="relay.lock" if slot_idx == 0 else f"relay-slot-{slot_idx}.lock",
-                max_parallel=limit,
-            )
-
-    return list(await asyncio.gather(*(_run_slot(idx) for idx in range(limit))))
-
-
-def _is_heartbeat_enabled(db_path: Path, office_root: Path, name: str) -> bool:
-    from contextlib import closing
-
-    yaml_enabled = True
-    hb_path = Path(office_root) / "config" / "heartbeats.yaml"
-    if hb_path.is_file():
-        try:
-            for item in load_heartbeats_config(hb_path).heartbeats:
-                if item.name == name:
-                    yaml_enabled = bool(item.enabled)
-                    break
-        except (OSError, ValueError):
-            pass
-    if not Path(db_path).is_file():
-        return yaml_enabled
-    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn:
-        has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='panel_heartbeats'"
-        ).fetchone()
-        if not has_table:
-            return yaml_enabled
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(panel_heartbeats)")}
-        if "enabled" not in cols:
-            return yaml_enabled
-        row = conn.execute("SELECT enabled FROM panel_heartbeats WHERE name=?", (name,)).fetchone()
-        if row is not None and row[0] is not None:
-            return bool(row[0])
-    return yaml_enabled
+    return await run_parallel_relay_batch_impl(
+        db_path, office_root=office_root, sandbox_root=sandbox_root,
+        max_parallel=max_parallel, cooldown_seconds=cooldown_seconds,
+        step_pause_seconds=step_pause_seconds, force=force, ignore_pause=ignore_pause,
+        allow_live_study=allow_live_study, caller=caller, run_single_fn=run_relay_once,
+    )
 
 
 async def run_factory_loop(
@@ -536,77 +463,16 @@ async def run_factory_loop(
     backup_dir: Path | None = None,
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """Loop contínuo em background do serviço único da fábrica."""
-    db_path = Path(db_path).resolve()
-    office = Path(office_root).resolve()
-    sandbox = Path(sandbox_root).resolve() if sandbox_root else office / "sandbox"
-    effective_backup = backup_dir or (db_path.parent / ".factory-locks" / "backups")
-    locks = db_path.parent / ".factory-locks"
-    locks.mkdir(parents=True, exist_ok=True)
-    try:
-        with FileLock(locks / "relay-loop.lock", timeout=0):
-            if db_path.is_file():
-                try:
-                    with FileLock(locks / "relay.lock", timeout=0):
-                        reclaimed = await asyncio.to_thread(reclaim_stale_locks, db_path, ttl_seconds=0.0)
-                        relay_state = await asyncio.to_thread(get_relay_control, db_path)
-                        if reclaimed or relay_state.last_status == "running":
-                            await asyncio.to_thread(
-                                update_relay_control,
-                                db_path,
-                                last_status="recovered" if relay_state.last_status == "running" else relay_state.last_status,
-                                last_error="",
-                            )
-                            logger.info("Recuperação inicial do Escritório Vivo: reclaimed=%d", reclaimed)
-                except Timeout:
-                    logger.info("Outro worker detém relay.lock; recuperação inicial ignorada.")
-                except _RELAY_BOUNDARY_ERRORS as error:
-                    logger.warning("Recuperação inicial de locks falhou (%s).", mask_secrets(type(error).__name__))
-
-            next_backup_at = 0.0
-            while stop_event is None or not stop_event.is_set():
-                now_mono = time.monotonic()
-                backup_enabled = await asyncio.to_thread(_is_heartbeat_enabled, db_path, office, "backup-diario")
-                current_backup_dir = effective_backup if (backup_enabled and now_mono >= next_backup_at) else None
-                try:
-                    await run_cycle(
-                        db_path,
-                        office_root=office,
-                        sandbox_root=sandbox,
-                        backup_dir=current_backup_dir,
-                    )
-                except _RELAY_BOUNDARY_ERRORS as error:
-                    logger.warning("Manutenção do scheduler falhou (%s).", mask_secrets(type(error).__name__))
-                if current_backup_dir is not None:
-                    next_backup_at = now_mono + 600.0
-                try:
-                    outcomes = await run_parallel_relay_batch(
-                        db_path,
-                        office_root=office,
-                        sandbox_root=sandbox,
-                        cooldown_seconds=relay_cooldown_seconds,
-                        step_pause_seconds=step_pause_seconds,
-                    )
-                    for outcome in outcomes:
-                        if outcome.get("status") not in {"cooldown", "idle", "busy"}:
-                            logger.info("Ciclo do Escritório Vivo: %s", outcome)
-                except _RELAY_BOUNDARY_ERRORS as error:
-                    logger.warning("Loop do Escritório Vivo falhou (%s).", mask_secrets(type(error).__name__))
-                ctrl = await asyncio.to_thread(get_office_control, db_path, office)
-                effective_poll = (
-                    min(poll_interval_seconds, 5.0)
-                    if ctrl.get("cadenceMode") == "turbo"
-                    else poll_interval_seconds
-                )
-                if stop_event is None:
-                    await asyncio.sleep(effective_poll)
-                else:
-                    try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=effective_poll)
-                    except TimeoutError:
-                        continue
-    except Timeout:
-        logger.info("Outro processo já detém relay-loop.lock; loop secundário encerrado sem alterar locks.")
+    """Loop contínuo em background do serviço único da fábrica (inclui Modo Equipe Viva)."""
+    await run_factory_loop_impl(
+        db_path, office_root=office_root, sandbox_root=sandbox_root,
+        poll_interval_seconds=poll_interval_seconds,
+        relay_cooldown_seconds=relay_cooldown_seconds,
+        step_pause_seconds=step_pause_seconds,
+        backup_dir=backup_dir, stop_event=stop_event,
+        run_cycle_fn=run_cycle, parallel_batch_fn=run_parallel_relay_batch,
+        heartbeat_enabled_fn=_is_heartbeat_enabled,
+    )
 
 
 def _push_and_create_pr(repo: Path, branch: str, *, pr_title: str, pr_body: str) -> str:
@@ -756,53 +622,13 @@ def _load_job(
 
 
 async def _serve(args: argparse.Namespace) -> int:
-    backup_dir = args.backup_dir
-    if backup_dir is None:
-        backup_dir = args.db.resolve().parent / ".factory-locks" / "backups"
-    while True:
-        job = _load_job(args.job, repo_path=args.office, db_path=args.db,
-                        include_accepted=args.publish) if args.job else None
-        jobs = [job] if job is not None else []
-        with redirect_stdout(sys.stderr):
-            summary = await run_cycle(
-                args.db, jobs, office_root=args.office, sandbox_root=args.sandbox,
-                publisher=publish_github if args.publish else None,
-                backup_dir=backup_dir,
-                backup_keep_last=args.backup_keep_last,
-                backup_include_env=args.backup_include_env,
-            )
-            relay_outcome = None
-            if getattr(args, "relay", False):
-                relay_outcome = await run_relay_once(
-                    args.db,
-                    office_root=args.office,
-                    sandbox_root=args.sandbox,
-                    cooldown_seconds=args.relay_cooldown,
-                    force=args.once,
-                )
-        if args.once:
-            output = {**summary, "relay": relay_outcome} if relay_outcome is not None else summary
-            print(json.dumps(output, ensure_ascii=False))
-            relay_failed = isinstance(relay_outcome, dict) and relay_outcome.get("status") == "error"
-            return int(summary["failed"] > 0 or relay_failed)
-        if any(summary.values()) or relay_outcome is not None:
-            logger.info("Ciclo do agendador %s relay=%s", summary, relay_outcome)
-        await asyncio.sleep(args.interval)
-
-
-def _load_dotenv_if_present(root: Path) -> None:
-    env_file = Path(root) / ".env"
-    if not env_file.is_file():
-        return
-    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
+    return await serve_cli_loop(
+        args,
+        load_job_fn=_load_job,
+        run_cycle_fn=run_cycle,
+        publish_github_fn=publish_github,
+        run_relay_once_fn=run_relay_once,
+    )
 
 
 def main() -> None:

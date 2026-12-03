@@ -885,6 +885,7 @@ export class Renderer {
     head.depth = ch.depth();
     // ícone sobre a cabeça (desenhado depois da luz)
     let name: IconName | null = ch.info.cycleError ? 'alert' : ch.mode === 'wait' ? 'alert' : ch.icon;
+    if (name === 'zzz' && !this.sim.isPaused()) name = null;
     const shell = ch.mode === 'shell' && ch.shellSince > 0 && !ch.leaving;
     let badge = 0;
     if (shell && (!name || name === 'zzz') && !ch.info.reviewStatus) {
@@ -908,7 +909,7 @@ export class Renderer {
       // chuva: pingos caem da nuvem até a cabeça
       if (name === 'storm' && Math.random() < this.dt * 24) this.particles.rain(x - 3 + Math.floor(Math.random() * 7), head.y - 3 - lift, lift + 1);
     }
-    if (shell && ch.shellStage === 'nap' && ch.pose === 'sleep') {
+    if (shell && ch.shellStage === 'nap' && ch.pose === 'sleep' && this.sim.isPaused()) {
       // cochilando: "zzz" flutuando acima e à direita da ampulheta (o selo "×N" fica embaixo)
       this.pushIcon(x + 10, head.y - 13, 'zzz', Math.round(Math.sin(now / 500) * 1.5), ch.alpha, 0);
     }

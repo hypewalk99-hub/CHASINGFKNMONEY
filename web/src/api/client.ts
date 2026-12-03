@@ -333,6 +333,7 @@ export interface OfficeControlResponse {
   cadenceMode?: OfficeCadenceMode
   cadenceSeconds?: number
   maxParallelTickets?: 1 | 2 | 3
+  livingTeamMode?: boolean
   effectivePriorities: string[]
   updatedAt: string | null
   quarantines: QuarantinedTarget[]
@@ -441,6 +442,26 @@ export interface OfficeRoom {
 export interface OfficeRoomsResponse {
   rooms: OfficeRoom[]
   securityPosture: SecurityPosture
+}
+
+export type OfficeIdeaCategory =
+  | 'melhoria_escritorio'
+  | 'novo_agente'
+  | 'nova_ferramenta'
+  | 'nova_skill'
+
+export interface OfficeIdea {
+  id: number
+  proposedBy: string
+  category: OfficeIdeaCategory
+  title: string
+  benefit: string
+  effort: string
+  status: 'pending' | 'approved' | 'dismissed'
+  taskId: string | null
+  decisionReason: string
+  createdAt: string
+  decidedAt: string | null
 }
 
 export type TaskStatus = 'todo' | 'in_progress' | 'blocked' | 'done'
@@ -704,6 +725,7 @@ export const apiClient = {
     focusMode?: OfficeFocusMode
     cadenceMode?: OfficeCadenceMode
     maxParallelTickets?: 1 | 2 | 3
+    livingTeamMode?: boolean
   }): Promise<OfficeControlResponse> {
     return request<OfficeControlResponse>('/api/office/control', {
       method: 'POST',
@@ -764,6 +786,25 @@ export const apiClient = {
       method: 'POST',
       requireToken: true,
       body: JSON.stringify({ mode }),
+    })
+  },
+
+  getOfficeIdeas(status: 'all' | 'pending' | 'approved' | 'dismissed' = 'all'): Promise<{ ideas: OfficeIdea[] }> {
+    return request<{ ideas: OfficeIdea[] }>(`/api/office/ideas?status=${status}`)
+  },
+
+  approveOfficeIdea(ideaId: number): Promise<{ idea: OfficeIdea; task: unknown; alreadyApproved: boolean }> {
+    return request(`/api/office/ideas/${ideaId}/approve`, {
+      method: 'POST',
+      requireToken: true,
+    })
+  },
+
+  dismissOfficeIdea(ideaId: number, reason = ''): Promise<{ idea: OfficeIdea }> {
+    return request(`/api/office/ideas/${ideaId}/dismiss`, {
+      method: 'POST',
+      requireToken: true,
+      body: JSON.stringify({ reason }),
     })
   },
 

@@ -24,6 +24,7 @@ from ..nightly_challenger import record_durable_lesson
 from ..reviewer import review_diff
 from ..runner import run_task
 from ..secrets_scanner import scan_text
+from ..security_gate import run_security_gate
 from ..self_build import (
     consult_promoted_specialists,
     count_pending_approvals,
@@ -704,9 +705,13 @@ async def run_reviewer_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> di
     ast_violations, scan_findings, secret_findings, pytest_ok, pytest_detail = await asyncio.to_thread(
         _verify_sandbox_candidate_sync, project_dir, module_file, test_file, code, test_code,
     )
+    gate_report = await asyncio.to_thread(
+        run_security_gate, [module_file, test_file], target_dir=project_dir,
+    )
 
     extra = [f"AST: {v}" for v in ast_violations]
     extra.extend(f"Scanner: {f_msg}" for f_msg in scan_findings)
+    extra.extend(gate_report.get("blockingFindings") or [])
     if secret_findings:
         extra.append("Segredo detectado no código candidato.")
     if not pytest_ok:
@@ -716,21 +721,30 @@ async def run_reviewer_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> di
         "`requires_pytest` (bool), `summary` (str).\n"
         f"AST check: {ast_violations}\n"
         f"Scanner local: {scan_findings}\n"
+        f"Portão SAST: {gate_report.get('summary')}\n"
         f"Segredos: {len(secret_findings)}\n"
         f"Resultado pytest: ok={pytest_ok} ({pytest_detail})\n"
         f"Arquivo {module_file.name}:\n```python\n{code}\n```\n"
         f"Testes {test_file.name}:\n```python\n{test_code[:1800]}\n```"
     )
-    return await _llm_review(
+    review_result = await _llm_review(
         rt, prompt,
         invalid_fallback={
             "approved": False, "blocking_findings": ["Revisor não retornou JSON válido."],
             "requires_pytest": True, "summary": "JSON inválido do revisor.",
         },
         extra_blocking=extra,
-        gate_ok=bool(not ast_violations and not scan_findings and not secret_findings and pytest_ok),
+        gate_ok=bool(
+            not ast_violations
+            and not scan_findings
+            and not secret_findings
+            and pytest_ok
+            and gate_report.get("status") != "blocked"
+        ),
         pytest_ok=pytest_ok, pytest_detail=pytest_detail, ok_summary="Aprovado pelo Revisor.",
     )
+    review_result["securityGate"] = gate_report
+    return review_result
 
 
 async def run_approval_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> dict[str, Any]:

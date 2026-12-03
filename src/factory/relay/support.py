@@ -682,6 +682,7 @@ def _build_approval_payload(
         "files": file_list,
         "pytestDetail": pytest_detail,
         "reviewSummary": review_summary,
+        "securityGate": review.get("securityGate"),
         "evidenceUrl": opp.get("evidence_url", ""),
         "researchSources": research.get("sources", []),
     }

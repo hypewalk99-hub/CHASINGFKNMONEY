@@ -601,6 +601,40 @@ export function AgentInspector({
           </div>
         )}
 
+        {typeof desk?.trustScore === 'number' && (
+          <div className="p-2.5 rounded-lg bg-[#0C111D] border border-[#344054] text-xs space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1 text-[11px] uppercase tracking-wider font-semibold text-[#D0D5DD]">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#00FFA7]" />
+                Confiança do Especialista
+              </span>
+              <span
+                className={`font-mono text-[11px] font-bold ${
+                  desk.trustScore >= 0.9
+                    ? 'text-[#00FFA7]'
+                    : desk.trustScore >= 0.7
+                      ? 'text-sky-300'
+                      : 'text-amber-300'
+                }`}
+              >
+                {Math.round(desk.trustScore * 100)}%
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-[#182230] overflow-hidden">
+              <div
+                className={`h-full transition-all ${
+                  desk.trustScore >= 0.9
+                    ? 'bg-[#00FFA7]'
+                    : desk.trustScore >= 0.7
+                      ? 'bg-sky-400'
+                      : 'bg-amber-400'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(4, Math.round(desk.trustScore * 100)))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Erro de ciclo, se aplicável */}
         {hasStageError && (relay?.lastError || desk?.lastHandoffSummary) && (
           <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/40 text-red-200 text-xs flex items-start gap-2">

@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from .secrets_scanner import scan_text
+from .security_trust import run_posture_scan
+
+__all__ = ["run_posture_scan", "run_security_gate"]
 
 
 def _tool_bin(name: str) -> str | None:

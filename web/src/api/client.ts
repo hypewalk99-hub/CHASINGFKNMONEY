@@ -156,6 +156,7 @@ export interface OfficeDesk {
   modelAlias: string
   updatedAt: string | null
   contextPressure?: ContextPressureInfo
+  trustScore?: number
 }
 
 export interface OfficeHandoff {
@@ -216,6 +217,7 @@ export interface OfficeMetrics {
   waitWallMsToday?: number
   contextPressure?: ContextPressureSummary
   stalledRuns?: StalledRunsSummary
+  securityPostureScore?: number
   hourlyActivity?: HourlyActivityBucket[]
   litellmQuota: {
     requestsToday: number
@@ -572,6 +574,8 @@ export interface OfficeWorkProduct {
   branchOrUrl: string
   steps: number
   durationMs: number
+  payloadHash?: string | null
+  receiptVerified?: boolean
   createdAt: string
 }
 

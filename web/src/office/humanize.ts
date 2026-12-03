@@ -189,6 +189,8 @@ export interface RealDeliveryItem {
   workLine?: string
   typeLabel?: string
   branchOrUrl?: string
+  receiptVerified?: boolean
+  payloadHash?: string | null
 }
 
 const WORK_PRODUCT_TYPE_LABEL: Record<string, string> = {
@@ -239,6 +241,8 @@ export function buildRealDeliveries(
       workLine: formatWorkLine(wp.steps ?? 0, wp.filesCount ?? wp.filesChanged?.length ?? 0, wp.durationMs ?? 0),
       typeLabel: WORK_PRODUCT_TYPE_LABEL[wp.type] ?? wp.type,
       branchOrUrl: wp.branchOrUrl || undefined,
+      receiptVerified: Boolean(wp.receiptVerified),
+      payloadHash: wp.payloadHash ?? null,
     })
   }
 

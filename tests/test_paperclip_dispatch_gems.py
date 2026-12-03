@@ -209,6 +209,9 @@ def test_work_products_sqlite_wal_and_rest_endpoint(tmp_path: Path) -> None:
     )
     assert wp["filesCount"] == 2
     assert fake_gh not in wp["summary"]
+    from factory.governance_gate import record_quality_review
+
+    record_quality_review(db, "t-wal-1", reviewer="aegis", status="approved")
     assert update_work_product_review_state(db, ticket_id="t-wal-1", review_state="approved") == 1
 
     app = create_app(tmp_path, db_path=db, token="tok-paperclip", allow_test_host=True, enable_background_relay=False)

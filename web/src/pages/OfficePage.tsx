@@ -952,6 +952,21 @@ export function OfficePage() {
               </span>
             )}
 
+            {typeof metrics?.securityPostureScore === 'number' && (
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 text-xs font-medium rounded-full border ${
+                  metrics.securityPostureScore >= 85
+                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/35'
+                    : metrics.securityPostureScore >= 60
+                      ? 'bg-amber-500/10 text-amber-300 border-amber-500/35'
+                      : 'bg-red-500/10 text-red-300 border-red-500/35'
+                }`}
+              >
+                <ShieldCheck className="w-3 h-3" />
+                Postura: {metrics.securityPostureScore}/100
+              </span>
+            )}
+
             {metrics?.contextPressure?.alertActive && metrics.contextPressure.highestAgent && (
               <button
                 type="button"
@@ -2094,6 +2109,15 @@ export function OfficePage() {
                               {item.typeLabel && (
                                 <span className="px-1.5 py-0.5 rounded bg-[#182230] border border-[#344054] text-[10px] text-[#00FFA7] shrink-0">
                                   {item.typeLabel}
+                                </span>
+                              )}
+                              {item.receiptVerified && (
+                                <span
+                                  title={item.payloadHash ? `SHA-256: ${item.payloadHash.slice(0, 12)}...` : 'Recibo criptográfico verificado'}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/35 text-[10px] font-semibold text-emerald-300 shrink-0"
+                                >
+                                  <ShieldCheck className="w-2.5 h-2.5" />
+                                  Recibo verificado
                                 </span>
                               )}
                               <span className="font-semibold text-[#F9FAFB] truncate">{item.title}</span>

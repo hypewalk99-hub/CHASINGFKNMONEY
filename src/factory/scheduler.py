@@ -24,6 +24,7 @@ import httpx
 from filelock import FileLock, Timeout
 from pydantic import ValidationError
 
+from .agent_memory import AGENT_NAMES as _MEMORY_AGENTS, run_sleeptime_consolidation
 from .backup import create_backup
 from .benchmark_eval import LlmCaller
 from .compaction import MemoryLintReport, lint_memory_db
@@ -240,6 +241,13 @@ def run_memory_lint(db_path: Path, *, force: bool = False) -> MemoryLintReport |
     return lint_memory_db(db_path)
 
 
+def run_sleeptime_maintenance(db_path: Path, *, force: bool = False) -> list[dict[str, object]] | None:
+    """Executa consolidação sleep-time periódica nos 6 especialistas (máx 1x por hora, salvo force=True)."""
+    if not force and not _due_for_maintenance(db_path, "sleeptime_consolidation", 3600):
+        return None
+    return [run_sleeptime_consolidation(db_path, agent) for agent in _MEMORY_AGENTS]
+
+
 async def run_cycle(
     db_path: Path,
     jobs: Sequence[EvolutionJob] = (),
@@ -313,6 +321,7 @@ async def run_cycle(
             try:
                 await asyncio.to_thread(run_memory_sync, db_path)
                 await asyncio.to_thread(run_memory_lint, db_path)
+                await asyncio.to_thread(run_sleeptime_maintenance, db_path)
             except (OSError, sqlite3.Error, ValueError) as error:
                 logger.warning("Manutenção de memória falhou (%s).", type(error).__name__)
     except Timeout:

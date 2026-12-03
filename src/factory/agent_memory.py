@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,8 +52,18 @@ _AGENT_ALIASES: dict[str, str] = {
 }
 
 DEFAULT_CORE_BLOCKS: tuple[str, ...] = ("persona", "foco_ceo", "aprendizados", "equipe")
+ALWAYS_READ_ONLY_BLOCKS: frozenset[str] = frozenset({"equipe"})
 MAX_CORE_BLOCK_CHARS = 1200
+_MIN_BLOCK_LIMIT = 100
+_MAX_BLOCK_LIMIT = 4000
 _BLOCK_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
+
+DEFAULT_BLOCK_DESCRIPTIONS: dict[str, str] = {
+    "persona": "Identidade, papel técnico e postura esperada deste especialista.",
+    "foco_ceo": "Prioridades e diretrizes definidas pelo CEO; quando travado, é somente leitura para o agente.",
+    "aprendizados": "Lições práticas, regras verificadas e erros a evitar no trabalho diário.",
+    "equipe": "Diretório vivo dos 6 colegas da Holding e quando delegar ou propor ideias.",
+}
 
 TRUST_LEVELS: tuple[str, ...] = ("ceo_verified", "internal_tool", "untrusted_external")
 TRUST_RANK: dict[str, int] = {
@@ -109,10 +120,27 @@ CREATE TABLE IF NOT EXISTS agent_core_memory (
     block_key TEXT NOT NULL,
     dedupe_key TEXT NOT NULL UNIQUE,
     content TEXT NOT NULL DEFAULT '',
+    read_only INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    char_limit INTEGER NOT NULL DEFAULT 1200,
     updated_at TEXT NOT NULL,
     updated_by TEXT NOT NULL DEFAULT 'agent',
     PRIMARY KEY (agent_name, block_key)
 );
+
+CREATE TABLE IF NOT EXISTS agent_core_memory_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_name TEXT NOT NULL,
+    block_key TEXT NOT NULL,
+    sequence_number INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    actor_type TEXT NOT NULL DEFAULT 'ceo',
+    actor_id TEXT NOT NULL DEFAULT 'ceo',
+    created_at TEXT NOT NULL,
+    UNIQUE (agent_name, block_key, sequence_number)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_core_history_lookup
+    ON agent_core_memory_history(agent_name, block_key, sequence_number DESC);
 
 CREATE TABLE IF NOT EXISTS agent_memory_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -120,6 +148,7 @@ CREATE TABLE IF NOT EXISTS agent_memory_entries (
     agent_scope TEXT NOT NULL,
     fact_key TEXT NOT NULL DEFAULT '',
     fact TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
     trust_level TEXT NOT NULL CHECK(trust_level IN ('ceo_verified', 'internal_tool', 'untrusted_external')),
     source TEXT NOT NULL DEFAULT '',
     valid_from TEXT NOT NULL,
@@ -131,12 +160,36 @@ CREATE INDEX IF NOT EXISTS idx_agent_memory_scope_valid
     ON agent_memory_entries(agent_scope, valid_to, id DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_memory_fact_key
     ON agent_memory_entries(agent_scope, fact_key);
+
+CREATE TABLE IF NOT EXISTS agent_memory_sleeptime_state (
+    agent_name TEXT PRIMARY KEY,
+    last_processed_entry_id INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT,
+    last_status TEXT NOT NULL DEFAULT 'idle'
+);
 """
 
 
 def _iso_now(now: float | None = None) -> str:
     ts = time.time() if now is None else now
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _ensure_memory_columns(conn: sqlite3.Connection) -> None:
+    core_cols = _table_columns(conn, "agent_core_memory")
+    if "read_only" not in core_cols:
+        conn.execute("ALTER TABLE agent_core_memory ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
+    if "description" not in core_cols:
+        conn.execute("ALTER TABLE agent_core_memory ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+    if "char_limit" not in core_cols:
+        conn.execute("ALTER TABLE agent_core_memory ADD COLUMN char_limit INTEGER NOT NULL DEFAULT 1200")
+    entry_cols = _table_columns(conn, "agent_memory_entries")
+    if "tags_json" not in entry_cols:
+        conn.execute("ALTER TABLE agent_memory_entries ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
 
 
 def _open_wal(db_path: Path) -> sqlite3.Connection:
@@ -148,6 +201,7 @@ def _open_wal(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(_MEMORY_SCHEMA)
+    _ensure_memory_columns(conn)
     return conn
 
 
@@ -185,119 +239,276 @@ def normalize_memory_scope(scope: str) -> str:
     return normalize_memory_agent(key)
 
 
+def _normalize_block_key(block_key: str) -> str:
+    key = (block_key or "").strip().casefold()
+    if not _BLOCK_KEY_RE.fullmatch(key):
+        raise ValueError("block_key inválido (use 2-40 caracteres a-z, 0-9, _).")
+    return key
+
+
+def _default_block_content(canon: str, key: str) -> str:
+    if key == "equipe":
+        from .team_roster import render_team_roster_block
+
+        return render_team_roster_block(canon)
+    return _DEFAULT_BLOCK_TEXT.get(canon, {}).get(key, "")
+
+
+def _default_block_description(key: str) -> str:
+    return DEFAULT_BLOCK_DESCRIPTIONS.get(key, f"Bloco de memória nuclear '{key}'.")
+
+
 def get_core_memory(db_path: Path, agent_name: str) -> list[dict[str, Any]]:
     """Lê blocos de Memória Nuclear do agente sem criar banco inexistente."""
     canon = normalize_memory_agent(agent_name)
     stored: dict[str, sqlite3.Row] = {}
+    history_counts: dict[str, int] = {}
+    has_ro_col = False
+    has_desc_col = False
+    has_limit_col = False
+
     conn = _open_ro(db_path)
     if conn is not None:
         with closing(conn):
-            if "agent_core_memory" in _existing_tables(conn):
+            tables = _existing_tables(conn)
+            if "agent_core_memory" in tables:
+                cols = _table_columns(conn, "agent_core_memory")
+                has_ro_col = "read_only" in cols
+                has_desc_col = "description" in cols
+                has_limit_col = "char_limit" in cols
                 for row in conn.execute(
                     "SELECT * FROM agent_core_memory WHERE agent_name = ? ORDER BY block_key ASC",
                     (canon,),
                 ):
                     stored[str(row["block_key"])] = row
+            if "agent_core_memory_history" in tables:
+                for row in conn.execute(
+                    "SELECT block_key, COUNT(*) AS cnt FROM agent_core_memory_history WHERE agent_name = ? GROUP BY block_key",
+                    (canon,),
+                ):
+                    history_counts[str(row["block_key"])] = int(row["cnt"] or 0)
 
-    defaults = dict(_DEFAULT_BLOCK_TEXT.get(canon, {}))
-    if "equipe" not in stored:
-        from .team_roster import render_team_roster_block
+    def _build_entry(key: str, row: sqlite3.Row | None) -> dict[str, Any]:
+        content = mask_secrets(row["content"]) if row is not None else _default_block_content(canon, key)
+        raw_desc = str(row["description"]) if (row is not None and has_desc_col) else ""
+        desc = mask_secrets(raw_desc.strip()) or _default_block_description(key)
+        raw_limit = int(row["char_limit"] or 0) if (row is not None and has_limit_col) else 0
+        char_limit = raw_limit if raw_limit >= _MIN_BLOCK_LIMIT else MAX_CORE_BLOCK_CHARS
+        read_only = True if key in ALWAYS_READ_ONLY_BLOCKS else (bool(row["read_only"]) if (row is not None and has_ro_col) else False)
+        total_hist = history_counts.get(key, 0)
+        return {
+            "agentName": canon,
+            "blockKey": key,
+            "content": content,
+            "description": desc,
+            "readOnly": read_only,
+            "charLimit": char_limit,
+            "charCount": len(content),
+            "canUndo": total_hist > 1,
+            "historyCount": max(0, total_hist - 1),
+            "updatedAt": row["updated_at"] if row is not None else None,
+            "updatedBy": row["updated_by"] if row is not None else "default",
+            "isDefault": row is None,
+        }
 
-        defaults["equipe"] = render_team_roster_block(canon)
     seen: set[str] = set()
     blocks: list[dict[str, Any]] = []
     for key in DEFAULT_CORE_BLOCKS:
         seen.add(key)
-        row = stored.get(key)
-        blocks.append(
-            {
-                "agentName": canon,
-                "blockKey": key,
-                "content": mask_secrets(row["content"]) if row is not None else defaults.get(key, ""),
-                "updatedAt": row["updated_at"] if row is not None else None,
-                "updatedBy": row["updated_by"] if row is not None else "default",
-                "isDefault": row is None,
-            }
-        )
+        blocks.append(_build_entry(key, stored.get(key)))
     for key, row in sorted(stored.items()):
-        if key in seen:
-            continue
-        blocks.append(
-            {
-                "agentName": canon,
-                "blockKey": key,
-                "content": mask_secrets(row["content"]),
-                "updatedAt": row["updated_at"],
-                "updatedBy": row["updated_by"],
-                "isDefault": False,
-            }
-        )
+        if key not in seen:
+            blocks.append(_build_entry(key, row))
     return blocks
-
-
-def render_core_memory_prompt(db_path: Path, agent_name: str) -> str:
-    """Renderiza a Memória Nuclear estilo Letta pronta para injeção no contexto do agente."""
-    canon = normalize_memory_agent(agent_name)
-    blocks = get_core_memory(db_path, canon)
-    facts = recall_agent_facts(db_path, canon, include_holding=True, limit=6)
-    lines = [f"[MEMÓRIA NUCLEAR | {canon}]"]
-    for block in blocks:
-        text = str(block["content"] or "").strip()
-        if text:
-            lines.append(f"- {block['blockKey']}: {text}")
-    if facts:
-        lines.append("[FATOS ATIVOS]")
-        for item in facts:
-            lines.append(f"- ({item['agentScope']} | {item['trustLevel']}): {item['fact']}")
-    return "\n".join(lines)
 
 
 def set_core_memory_block(
     db_path: Path,
     agent_name: str,
     block_key: str,
-    content: str,
+    content: str | None = None,
     *,
+    read_only: bool | None = None,
+    description: str | None = None,
+    char_limit: int | None = None,
     updated_by: str = "ceo",
     caller_agent: str | None = None,
+    actor_type: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Atualiza bloco de Memória Nuclear com isolamento estrito por agente e sanitização."""
+    """Atualiza bloco de Memória Nuclear com isolamento por agente, metadados e histórico undo."""
     canon = normalize_memory_agent(agent_name)
     if caller_agent is not None and normalize_memory_agent(caller_agent) != canon:
         raise PermissionError("Um agente só pode modificar sua própria Memória Nuclear.")
-    key = (block_key or "").strip().casefold()
-    if not _BLOCK_KEY_RE.fullmatch(key):
-        raise ValueError("block_key inválido (use 2-40 caracteres a-z, 0-9, _).")
-    if not isinstance(content, str):
+    key = _normalize_block_key(block_key)
+    if caller_agent is not None and (read_only is not None or char_limit is not None):
+        raise PermissionError("Somente o CEO pode alterar read_only ou char_limit do bloco.")
+    if key in ALWAYS_READ_ONLY_BLOCKS:
+        if caller_agent is not None:
+            raise PermissionError(f"O bloco '{key}' é somente leitura (read_only=True).")
+        if read_only is False:
+            raise PermissionError(f"O bloco '{key}' é sempre somente leitura (read_only=True).")
+
+    if content is None and read_only is None and description is None and char_limit is None:
+        raise ValueError("Informe content ou metadados para atualizar o bloco.")
+    if content is not None and not isinstance(content, str):
         raise ValueError("content deve ser texto.")
-    cleaned = mask_secrets(content.strip())
-    if _has_injection(cleaned):
-        raise ValueError("Conteúdo bloqueado por padrão suspeito de prompt injection.")
-    if len(cleaned) > MAX_CORE_BLOCK_CHARS:
-        cleaned = cleaned[:MAX_CORE_BLOCK_CHARS]
+
     iso = _iso_now(now)
     dedupe_key = f"core:{canon}:{key}"
     safe_by = mask_secrets((updated_by or "ceo").strip())[:64] or "ceo"
+    eff_actor_type = actor_type or ("agent" if caller_agent is not None else ("sleeptime" if safe_by == "sleeptime" else "ceo"))
 
     with closing(_open_wal(db_path)) as conn, conn:
+        existing = conn.execute(
+            "SELECT * FROM agent_core_memory WHERE agent_name = ? AND block_key = ?",
+            (canon, key),
+        ).fetchone()
+        prev_content = str(existing["content"]) if existing is not None else _default_block_content(canon, key)
+        prev_ro = True if key in ALWAYS_READ_ONLY_BLOCKS else (bool(existing["read_only"]) if existing is not None else False)
+        if caller_agent is not None and prev_ro:
+            raise PermissionError(f"O bloco '{key}' está travado em modo somente leitura (read_only=True).")
+
+        prev_limit = int(existing["char_limit"] or MAX_CORE_BLOCK_CHARS) if existing is not None else MAX_CORE_BLOCK_CHARS
+        next_limit = prev_limit if char_limit is None else max(_MIN_BLOCK_LIMIT, min(int(char_limit), _MAX_BLOCK_LIMIT))
+        next_ro = True if key in ALWAYS_READ_ONLY_BLOCKS else (prev_ro if read_only is None else bool(read_only))
+        prev_desc = str(existing["description"]) if existing is not None else ""
+        next_desc = (
+            mask_secrets(description.strip())[:300]
+            if isinstance(description, str)
+            else (prev_desc or _default_block_description(key))
+        )
+
+        if content is None:
+            cleaned = prev_content[:next_limit]
+        else:
+            cleaned = mask_secrets(content.strip())
+            if _has_injection(cleaned):
+                raise ValueError("Conteúdo bloqueado por padrão suspeito de prompt injection.")
+            if len(cleaned) > next_limit:
+                cleaned = cleaned[:next_limit]
+
+        should_record_history = content is not None and cleaned != prev_content
+        if should_record_history:
+            max_row = conn.execute(
+                "SELECT MAX(sequence_number) AS max_seq FROM agent_core_memory_history WHERE agent_name = ? AND block_key = ?",
+                (canon, key),
+            ).fetchone()
+            max_seq = int(max_row["max_seq"]) if max_row and max_row["max_seq"] is not None else None
+            if max_seq is None:
+                prev_actor_id = str(existing["updated_by"]) if existing is not None else "default"
+                prev_actor_type = "system" if existing is None else ("agent" if prev_actor_id in AGENT_NAMES else "ceo")
+                prev_ts = str(existing["updated_at"]) if existing is not None else iso
+                conn.execute(
+                    """INSERT INTO agent_core_memory_history
+                       (agent_name, block_key, sequence_number, value, actor_type, actor_id, created_at)
+                       VALUES (?, ?, 1, ?, ?, ?, ?)""",
+                    (canon, key, prev_content, prev_actor_type, prev_actor_id, prev_ts),
+                )
+                next_seq = 2
+            else:
+                next_seq = max_seq + 1
+            conn.execute(
+                """INSERT INTO agent_core_memory_history
+                   (agent_name, block_key, sequence_number, value, actor_type, actor_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (canon, key, next_seq, cleaned, eff_actor_type, safe_by, iso),
+            )
+
         conn.execute(
             """INSERT INTO agent_core_memory
-               (agent_name, block_key, dedupe_key, content, updated_at, updated_by)
-               VALUES (?, ?, ?, ?, ?, ?)
+               (agent_name, block_key, dedupe_key, content, read_only, description, char_limit, updated_at, updated_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(agent_name, block_key) DO UPDATE SET
                    content = excluded.content,
+                   read_only = excluded.read_only,
+                   description = excluded.description,
+                   char_limit = excluded.char_limit,
                    updated_at = excluded.updated_at,
                    updated_by = excluded.updated_by""",
-            (canon, key, dedupe_key, cleaned, iso, safe_by),
+            (canon, key, dedupe_key, cleaned, 1 if next_ro else 0, next_desc, next_limit, iso, safe_by),
         )
+        hist_cnt_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM agent_core_memory_history WHERE agent_name = ? AND block_key = ?",
+            (canon, key),
+        ).fetchone()
+        total_hist = int(hist_cnt_row["cnt"] or 0) if hist_cnt_row else 0
+
     return {
         "agentName": canon,
         "blockKey": key,
         "content": cleaned,
+        "description": next_desc,
+        "readOnly": next_ro,
+        "charLimit": next_limit,
+        "charCount": len(cleaned),
+        "canUndo": total_hist > 1,
+        "historyCount": max(0, total_hist - 1),
         "updatedAt": iso,
         "updatedBy": safe_by,
         "isDefault": False,
+    }
+
+
+def _normalize_tags(tags: Sequence[str] | str | None) -> list[str]:
+    if not tags:
+        return []
+    raw_items = tags.split(",") if isinstance(tags, str) else list(tags)
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in raw_items:
+        norm = mask_secrets(str(item).strip()).casefold()[:40]
+        if norm and norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+        if len(cleaned) >= 16:
+            break
+    return cleaned
+
+
+def _parse_tags_json(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [mask_secrets(str(t).strip().casefold()) for t in parsed if str(t).strip()]
+
+
+def _normalize_iso_bound(value: str, *, end_of_day: bool = False) -> str:
+    text = (value or "").strip()
+    if not text:
+        raise ValueError("Filtro de data/hora não pode ser vazio.")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return f"{text}T23:59:59.999999Z" if end_of_day else f"{text}T00:00:00Z"
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as err:
+        raise ValueError(f"Data/hora ISO inválida: {value!r}") from err
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _serialize_fact_row(row: sqlite3.Row) -> dict[str, Any]:
+    cols = set(row.keys())
+    return {
+        "id": int(row["id"]),
+        "agentScope": row["agent_scope"],
+        "factKey": row["fact_key"],
+        "fact": mask_secrets(row["fact"]),
+        "tags": _parse_tags_json(row["tags_json"]) if "tags_json" in cols else [],
+        "trustLevel": row["trust_level"],
+        "source": mask_secrets(row["source"]),
+        "validFrom": row["valid_from"],
+        "validTo": row["valid_to"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
     }
 
 
@@ -308,6 +519,7 @@ def remember_fact(
     scope: str = "holding",
     trust_level: str = "internal_tool",
     fact_key: str = "",
+    tags: Sequence[str] | str | None = None,
     source: str = "",
     valid_from: str | None = None,
     valid_to: str | None = None,
@@ -323,6 +535,7 @@ def remember_fact(
     if _has_injection(clean_fact):
         raise ValueError("Fato bloqueado por padrão suspeito de prompt injection.")
     clean_fact = clean_fact[:800]
+    tags_json = json.dumps(_normalize_tags(tags), ensure_ascii=False)
     norm_key = re.sub(r"[^a-z0-9_:-]+", "-", (fact_key or "").strip().casefold()).strip("-")[:80]
     iso = _iso_now(now)
     effective_from = (valid_from or iso).strip()
@@ -357,13 +570,14 @@ def remember_fact(
         dedupe_key = f"fact:{norm_scope}:{digest}"
         conn.execute(
             """INSERT OR IGNORE INTO agent_memory_entries
-               (dedupe_key, agent_scope, fact_key, fact, trust_level, source, valid_from, valid_to, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (dedupe_key, agent_scope, fact_key, fact, tags_json, trust_level, source, valid_from, valid_to, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 dedupe_key,
                 norm_scope,
                 norm_key,
                 clean_fact,
+                tags_json,
                 trust_level,
                 mask_secrets((source or "").strip())[:160],
                 effective_from,
@@ -377,112 +591,7 @@ def remember_fact(
             (dedupe_key,),
         ).fetchone()
     assert row is not None
-    return {
-        "id": int(row["id"]),
-        "agentScope": row["agent_scope"],
-        "factKey": row["fact_key"],
-        "fact": mask_secrets(row["fact"]),
-        "trustLevel": row["trust_level"],
-        "source": mask_secrets(row["source"]),
-        "validFrom": row["valid_from"],
-        "validTo": row["valid_to"],
-        "createdAt": row["created_at"],
-        "updatedAt": row["updated_at"],
-    }
-
-
-def recall_agent_facts(
-    db_path: Path,
-    scope: str,
-    *,
-    include_holding: bool = True,
-    as_of: str | None = None,
-    limit: int = 20,
-) -> list[dict[str, Any]]:
-    """Recupera fatos temporais válidos na data informada sem criar banco."""
-    norm_scope = normalize_memory_scope(scope)
-    conn = _open_ro(db_path)
-    if conn is None:
-        return []
-    check_at = as_of or _iso_now()
-    scopes = [norm_scope]
-    if include_holding and norm_scope != "holding":
-        scopes.append("holding")
-    placeholders = ", ".join("?" for _ in scopes)
-    safe_limit = max(1, min(int(limit or 20), 100))
-    with closing(conn):
-        if "agent_memory_entries" not in _existing_tables(conn):
-            return []
-        rows = conn.execute(
-            f"""SELECT * FROM agent_memory_entries
-                WHERE agent_scope IN ({placeholders})
-                  AND valid_from <= ?
-                  AND (valid_to IS NULL OR valid_to > ?)
-                ORDER BY CASE trust_level WHEN 'ceo_verified' THEN 3 WHEN 'internal_tool' THEN 2 ELSE 1 END DESC,
-                         id DESC
-                LIMIT ?""",
-            (*scopes, check_at, check_at, safe_limit),
-        ).fetchall()
-    return [
-        {
-            "id": int(row["id"]),
-            "agentScope": row["agent_scope"],
-            "factKey": row["fact_key"],
-            "fact": mask_secrets(row["fact"]),
-            "trustLevel": row["trust_level"],
-            "source": mask_secrets(row["source"]),
-            "validFrom": row["valid_from"],
-            "validTo": row["valid_to"],
-            "createdAt": row["created_at"],
-            "updatedAt": row["updated_at"],
-        }
-        for row in rows
-    ]
-
-
-def build_agent_memory_tools(db_path: Path, agent_name: str) -> list[Callable]:
-    """Cria ferramentas seguras de Memória Nuclear e Fatos vinculadas ao próprio agente."""
-    owner_agent = normalize_memory_agent(agent_name)
-
-    def update_my_core_memory(block_key: str, content: str) -> dict[str, Any]:
-        """Atualiza um bloco curto da própria Memória Nuclear (`persona`, `foco_ceo`, `aprendizados`)."""
-        try:
-            saved = set_core_memory_block(
-                db_path,
-                owner_agent,
-                block_key,
-                content,
-                updated_by=owner_agent,
-                caller_agent=owner_agent,
-            )
-            return {"updated": True, **saved}
-        except (PermissionError, ValueError) as err:
-            return {"updated": False, "error": str(err)}
-
-    def remember_fact_tool(
-        fact: str,
-        scope: str = "holding",
-        trust_level: str = "internal_tool",
-        fact_key: str = "",
-    ) -> dict[str, Any]:
-        """Grava um fato com escopo e nível de confiança (`internal_tool` ou `untrusted_external`)."""
-        # Agentes autônomos não podem forjar fatos ceo_verified pelo chat.
-        effective_trust = "internal_tool" if trust_level == "ceo_verified" else trust_level
-        try:
-            stored = remember_fact(
-                db_path,
-                fact,
-                scope=scope,
-                trust_level=effective_trust,
-                fact_key=fact_key,
-                source=owner_agent,
-            )
-            return {"stored": True, **stored}
-        except (PermissionError, ValueError) as err:
-            return {"stored": False, "error": str(err)}
-
-    remember_fact_tool.__name__ = "remember_fact"
-    return [update_my_core_memory, remember_fact_tool]
+    return _serialize_fact_row(row)
 
 
 def build_events_compaction_config(
@@ -502,3 +611,17 @@ def build_events_compaction_config(
     except (ImportError, TypeError, ValueError) as err:
         logger.debug("EventsCompactionConfig indisponível nesta versão do ADK (%s).", type(err).__name__)
         return None
+
+
+from .agent_memory_ops import (  # noqa: E402, F401
+    build_agent_memory_tools,
+    build_surgical_memory_tools,
+    get_core_memory_history,
+    insert_core_memory_block,
+    recall_agent_facts,
+    render_core_memory_prompt,
+    replace_core_memory_block,
+    rethink_core_memory_block,
+    run_sleeptime_consolidation,
+    undo_core_memory_block,
+)

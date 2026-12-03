@@ -77,7 +77,7 @@ def test_core_memory_isolation_trust_level_and_temporal_validity(tmp_path: Path)
     # Leitura em banco inexistente não cria arquivo e entrega blocos padrão
     initial = get_core_memory(db, "coder")
     assert not db.exists()
-    assert [b["blockKey"] for b in initial] == ["persona", "foco_ceo", "aprendizados"]
+    assert [b["blockKey"] for b in initial] == ["persona", "foco_ceo", "aprendizados", "equipe"]
 
     # Isolamento estrito: coder não pode alterar core memory do revisor
     with pytest.raises(PermissionError):

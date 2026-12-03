@@ -123,6 +123,10 @@ export class Sim {
     for (const s of this.spots.ofKind('elevator')) this.elevators.push(new Elevator(this.elevators.length, s.id));
   }
 
+  isPaused(): boolean {
+    return Boolean(this.options().paused);
+  }
+
   // =================================================================== snapshot
 
   applySnapshot(input: OfficeSnapshot, now: number): void {
@@ -535,7 +539,9 @@ export class Sim {
       if (ch.info.kind === 'sub' && !ch.leaving) this.refreshMode(ch);
       // comando em primeiro plano passou dos 10 s (ou a espera acabou): muda de modo sem snapshot novo
       else if (!ch.leaving && (ch.mode === 'shell' || (ch.info.status === 'working' && ch.info.shells?.length))) this.refreshMode(ch);
-      if (ch.mode === 'idle' && this.longIdle(ch, now) && ch.atSpot === ch.homeSpot && ch.pose === 'sleep' && ch.icon !== 'zzz') {
+      if (!this.options().paused) {
+        if (ch.icon === 'zzz') ch.setIcon(null, 0, now);
+      } else if (ch.mode === 'idle' && this.longIdle(ch, now) && ch.atSpot === ch.homeSpot && ch.pose === 'sleep' && ch.icon !== 'zzz') {
         ch.setIcon('zzz', 1e12, now);
       }
     }
@@ -1474,7 +1480,7 @@ export class Sim {
         if (!s || !this.reserveTemp(ch, s)) return false;
         this.pushLeave(ch, steps);
         steps.push({ t: 'go', tx: s.tx, ty: s.ty }, { t: 'enter', spot: s.id });
-        if (rng() < 0.25) steps.push({ t: 'act', pose: 'sit', ms: between(rng, 3000, 6000) }, { t: 'act', pose: 'sleep', ms: between(rng, 8000, 16000), icon: 'zzz' });
+        if (this.options().paused && rng() < 0.25) steps.push({ t: 'act', pose: 'sit', ms: between(rng, 3000, 6000) }, { t: 'act', pose: 'sleep', ms: between(rng, 8000, 16000), icon: 'zzz' });
         else steps.push({ t: 'act', pose: 'sit', ms: between(rng, 9000, 22000), icon: rng() < 0.3 ? 'music' : undefined });
         steps.push({ t: 'exit' });
         release(s);
@@ -1584,7 +1590,7 @@ export class Sim {
     if (atHome && ch.mode === 'work') ch.setPose('type', laptop ? 'laptop' : 'none');
     else if (atHome && ch.mode === 'wait') ch.setPose('raise_hand');
     else if (atHome && ch.mode === 'shell') this.shellPose(ch, spot, now);
-    else if (ch.mode === 'idle' && this.longIdle(ch, now)) ch.setPose('sleep');
+    else if (this.options().paused && ch.mode === 'idle' && this.longIdle(ch, now)) ch.setPose('sleep');
     else ch.setPose('sit');
   }
 
@@ -1622,7 +1628,7 @@ export class Sim {
         return;
       }
       case 'nap':
-        ch.setPose('sleep');
+        ch.setPose(this.options().paused ? 'sleep' : 'wait');
         return;
     }
   }

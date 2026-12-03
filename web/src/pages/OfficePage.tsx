@@ -13,6 +13,7 @@ import {
   Flame,
   Gauge,
   GitPullRequest,
+  Lightbulb,
   List,
   Lock,
   Map as MapIcon,
@@ -26,9 +27,11 @@ import {
   ShieldCheck,
   Sparkles,
   Unlock,
+  Users,
   Volume2,
   VolumeX,
   Wrench,
+  X,
 } from 'lucide-react'
 import {
   apiClient,
@@ -42,6 +45,7 @@ import {
   type OfficeDeskStatus,
   type OfficeFocusMode,
   type OfficeHandoff,
+  type OfficeIdea,
   type OfficeMetrics,
   type OfficeRelayStatus,
   type OfficeRoom,
@@ -169,6 +173,8 @@ export function OfficePage() {
   const [recentTasks, setRecentTasks] = useState<Task[]>([])
   const [capabilities, setCapabilities] = useState<PromotedCapability[]>([])
   const [rooms, setRooms] = useState<OfficeRoom[]>([])
+  const [ideas, setIdeas] = useState<OfficeIdea[]>([])
+  const [ideaBusyId, setIdeaBusyId] = useState<number | null>(null)
   const [securityPosture, setSecurityPosture] = useState<SecurityPosture | null>(null)
   const [roomBusyId, setRoomBusyId] = useState<string | null>(null)
   const [capBusyId, setCapBusyId] = useState<number | null>(null)
@@ -194,13 +200,14 @@ export function OfficePage() {
 
   const refreshApprovalsAndHealth = useCallback(async () => {
     try {
-      const [approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes] = await Promise.all([
+      const [approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes] = await Promise.all([
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
         apiClient.getOfficeControl(),
         apiClient.getTasks(),
         apiClient.getCapabilities(),
         apiClient.getOfficeRooms(),
+        apiClient.getOfficeIdeas('pending'),
       ])
       setAllApprovals(approvalsRes.approvals)
       setLitellmStatus(overviewRes.services.litellm.status)
@@ -209,6 +216,7 @@ export function OfficePage() {
       setCapabilities(capsRes.capabilities)
       setRooms(roomsRes.rooms)
       setSecurityPosture(roomsRes.securityPosture)
+      setIdeas(ideasRes.ideas)
     } catch {
       // mantém estado atual em falha pontual de polling
     }
@@ -218,7 +226,7 @@ export function OfficePage() {
     setLoading(true)
     setError(null)
     try {
-      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes] = await Promise.all([
+      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes] = await Promise.all([
         apiClient.getActiveAgents(),
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
@@ -226,6 +234,7 @@ export function OfficePage() {
         apiClient.getTasks(),
         apiClient.getCapabilities(),
         apiClient.getOfficeRooms(),
+        apiClient.getOfficeIdeas('pending'),
       ])
       setDesks(activeRes.desks ?? [])
       setHandoffs(activeRes.handoffs ?? [])
@@ -240,6 +249,7 @@ export function OfficePage() {
       setCapabilities(capsRes.capabilities)
       setRooms(roomsRes.rooms)
       setSecurityPosture(roomsRes.securityPosture)
+      setIdeas(ideasRes.ideas)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao carregar estado do Escritório.')
     } finally {
@@ -399,6 +409,57 @@ export function OfficePage() {
       setError(err instanceof Error ? err.message : 'Falha ao ajustar paralelismo da fábrica.')
     } finally {
       setControlBusy(false)
+    }
+  }
+
+  const toggleLivingTeamMode = async () => {
+    if (controlBusy) return
+    const nextEnabled = !(control?.livingTeamMode ?? false)
+    setControlBusy(true)
+    setError(null)
+    setFeedback(null)
+    try {
+      const updated = await apiClient.updateOfficeControl({ livingTeamMode: nextEnabled })
+      setControl(updated)
+      setFeedback(
+        nextEnabled
+          ? 'Modo Equipe Viva ativado! As 6 mesas agora operam em paralelo com freio automático de cota.'
+          : 'Modo Equipe Viva desligado (apenas fila principal de encomendas e esteira).',
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao alternar Modo Equipe Viva.')
+    } finally {
+      setControlBusy(false)
+    }
+  }
+
+  const handleApproveIdea = async (idea: OfficeIdea) => {
+    if (ideaBusyId !== null) return
+    setIdeaBusyId(idea.id)
+    setError(null)
+    try {
+      await apiClient.approveOfficeIdea(idea.id)
+      setFeedback(`Ideia "${idea.title}" aprovada e enviada como encomenda imediata!`)
+      await refreshApprovalsAndHealth()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao aprovar ideia.')
+    } finally {
+      setIdeaBusyId(null)
+    }
+  }
+
+  const handleDismissIdea = async (idea: OfficeIdea) => {
+    if (ideaBusyId !== null) return
+    setIdeaBusyId(idea.id)
+    setError(null)
+    try {
+      await apiClient.dismissOfficeIdea(idea.id, 'Descartada pelo CEO no painel.')
+      setFeedback(`Ideia "${idea.title}" descartada e registrada para evitar repetição.`)
+      await refreshApprovalsAndHealth()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao descartar ideia.')
+    } finally {
+      setIdeaBusyId(null)
     }
   }
 
@@ -1127,6 +1188,25 @@ export function OfficePage() {
                 })}
               </div>
             </div>
+
+            <div className="space-y-1">
+              <div className="text-[11px] uppercase tracking-wider text-[#667085] font-semibold">
+                Equipe Autônoma
+              </div>
+              <button
+                type="button"
+                disabled={controlBusy}
+                onClick={() => void toggleLivingTeamMode()}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                  control?.livingTeamMode
+                    ? 'bg-[#00FFA7]/15 border-[#00FFA7]/60 text-[#00FFA7]'
+                    : 'bg-[#0C111D] border-[#344054] text-[#D0D5DD] hover:bg-[#1e2d3d]'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                Modo Equipe Viva (6 mesas) {control?.livingTeamMode ? 'ON' : 'OFF'}
+              </button>
+            </div>
           </div>
 
           <form
@@ -1178,6 +1258,67 @@ export function OfficePage() {
             })}
           </div>
         )}
+
+        {/* Mural de Ideias da Equipe */}
+        <div className="pt-2 border-t border-[#344054]/60 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#D0D5DD]">
+              <Lightbulb className="w-3.5 h-3.5 text-amber-300" />
+              Mural de Ideias da Equipe ({ideas.length})
+            </div>
+            <span className="text-[11px] text-[#98A2B3]">
+              Sugestões livres da equipe — só executam com o seu OK
+            </span>
+          </div>
+          {ideas.length === 0 ? (
+            <div className="px-3 py-2 rounded-lg bg-[#0C111D] border border-[#344054] text-xs text-[#98A2B3]">
+              Nenhuma ideia pendente no momento.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {ideas.slice(0, 6).map((idea) => (
+                <div
+                  key={idea.id}
+                  className="p-2.5 rounded-lg bg-[#0C111D] border border-[#344054] flex flex-col justify-between gap-2 text-xs"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                        {friendlyAgentName(idea.proposedBy)}
+                      </span>
+                      <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-[#182230] text-[#D0D5DD] border border-[#344054]">
+                        {idea.category.replace('_', ' ')}
+                      </span>
+                      <span className="text-[10px] text-[#98A2B3]">esforço {idea.effort}</span>
+                    </div>
+                    <div className="font-semibold text-[#F9FAFB]">{idea.title}</div>
+                    <div className="text-[11px] text-[#D0D5DD]">{idea.benefit}</div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={ideaBusyId === idea.id}
+                      onClick={() => void handleApproveIdea(idea)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00FFA7] text-[#0C111D] text-[11px] font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3 h-3" />
+                      Aprovar e Executar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={ideaBusyId === idea.id}
+                      onClick={() => void handleDismissIdea(idea)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#182230] border border-[#344054] text-[#D0D5DD] hover:text-red-300 text-[11px] disabled:opacity-50 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                      Descartar
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Detector de loop em falso */}
@@ -1319,6 +1460,7 @@ export function OfficePage() {
                 streamError={error}
                 daylightMode={daylightMode}
                 onDaylightModeChange={setDaylightMode}
+                paused={Boolean(control?.paused)}
               />
             </div>
 

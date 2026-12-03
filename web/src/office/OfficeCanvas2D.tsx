@@ -25,6 +25,7 @@ interface OfficeCanvas2DProps {
   streamError?: string | null
   daylightMode: DaylightMode
   onDaylightModeChange: (mode: DaylightMode) => void
+  paused?: boolean
 }
 
 export function OfficeCanvas2D({
@@ -40,6 +41,7 @@ export function OfficeCanvas2D({
   streamError,
   daylightMode,
   onDaylightModeChange,
+  paused = false,
 }: OfficeCanvas2DProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const worldRef = useRef<OfficeWorldApi | null>(null)
@@ -65,6 +67,7 @@ export function OfficeCanvas2D({
       dayNight: daylightMode !== 'day',
       daylight: daylightMode,
       theme: 'none',
+      paused,
     })
     worldRef.current = world
 
@@ -104,8 +107,9 @@ export function OfficeCanvas2D({
     worldRef.current?.setOptions({
       dayNight: daylightMode !== 'day',
       daylight: daylightMode,
+      paused,
     })
-  }, [daylightMode])
+  }, [daylightMode, paused])
 
   useEffect(() => {
     const world = worldRef.current
@@ -130,6 +134,7 @@ export function OfficeCanvas2D({
       relay,
       approvals,
       streamError,
+      paused,
       rev: revRef.current,
     })
     world.applySnapshot(snapshot)
@@ -179,7 +184,7 @@ export function OfficeCanvas2D({
       if (soundEnabled) soundBoardRef.current?.play('pop', { gain: 0.7 })
     }
     prevCyclesRef.current = completed
-  }, [desks, handoffs, activeTicket, relay, approvals, streamError, soundEnabled, notificationsEnabled])
+  }, [desks, handoffs, activeTicket, relay, approvals, streamError, paused, soundEnabled, notificationsEnabled])
 
   const cycleDaylight = () => {
     const order: DaylightMode[] = ['auto', 'day', 'night']

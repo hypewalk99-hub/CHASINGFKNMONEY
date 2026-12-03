@@ -30,6 +30,11 @@ from .backup import create_backup
 from .collaboration_hall import register_hall_routes
 from .db import initialize_db
 from .estudioso import run_study_cycle
+from .governance_gate import (
+    AegisGateError,
+    assert_aegis_gate_for_delivery,
+    register_governance_routes,
+)
 from .nightly_challenger import record_durable_lesson
 from .office_control import get_office_control, quarantine_target, record_target_outcome, reset_idle_backoff
 from .panel.catalog import _list_skills, _memory_count, register_catalog_routes
@@ -498,6 +503,11 @@ def create_app(
         changes = body.model_dump(exclude_unset=True)
         if not changes:
             return task_detail(task_id)
+        if changes.get("status") == "done":
+            try:
+                assert_aegis_gate_for_delivery(database, task_id, ticket_id=task_id)
+            except AegisGateError as exc:
+                raise ApiError(403, "AEGIS_APPROVAL_REQUIRED", str(exc)) from exc
         columns = {
             "title": "title", "description": "description", "status": "status",
             "priority": "priority", "assignedAgent": "assigned_agent",
@@ -619,6 +629,7 @@ def create_app(
     register_room_routes(app, root=root, database=database)
     register_idea_routes(app, database=database)
     register_hall_routes(app, database=database)
+    register_governance_routes(app, root=root, database=database)
 
     @app.get("/{page:path}", include_in_schema=False)
     def spa(page: str):

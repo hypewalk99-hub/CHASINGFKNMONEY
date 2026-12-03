@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from .db import SQLITE_TIMEOUT
+from .governance_gate import (
+    assert_aegis_gate_for_delivery,
+    sign_delivery_receipt,
+    verify_delivery_receipt,
+)
 from .secrets_scanner import mask_secrets
 
 VALID_REVIEW_STATES: tuple[str, ...] = (
@@ -38,6 +43,8 @@ CREATE TABLE IF NOT EXISTS office_work_products (
     branch_or_url TEXT NOT NULL DEFAULT '',
     steps INTEGER NOT NULL DEFAULT 1,
     duration_ms INTEGER NOT NULL DEFAULT 0,
+    payload_hash TEXT NOT NULL DEFAULT '',
+    receipt_signature TEXT NOT NULL DEFAULT '',
     created_at_epoch REAL NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -61,6 +68,11 @@ def _open_wal(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(WORK_PRODUCTS_SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(office_work_products)").fetchall()}
+    if "payload_hash" not in cols:
+        conn.execute("ALTER TABLE office_work_products ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''")
+    if "receipt_signature" not in cols:
+        conn.execute("ALTER TABLE office_work_products ADD COLUMN receipt_signature TEXT NOT NULL DEFAULT ''")
     return conn
 
 
@@ -102,21 +114,67 @@ def _parse_files_json(raw: Any) -> list[str]:
     return [mask_secrets(str(x).strip()) for x in parsed if str(x).strip()]
 
 
-def _serialize_row(row: sqlite3.Row) -> dict[str, Any]:
+def _receipt_payload(
+    *,
+    product_type: str,
+    agent_name: str,
+    ticket_id: str,
+    title: str,
+    summary: str,
+    files_changed: Sequence[str],
+    branch_or_url: str,
+) -> dict[str, Any]:
+    return {
+        "type": product_type,
+        "agentName": agent_name,
+        "ticketId": ticket_id,
+        "title": title,
+        "summary": summary,
+        "filesChanged": list(files_changed),
+        "branchOrUrl": branch_or_url,
+    }
+
+
+def _serialize_row(row: sqlite3.Row, *, db_path: Path | None = None) -> dict[str, Any]:
     files = _parse_files_json(row["files_changed"])
+    keys = set(row.keys())
+    payload_hash = str(row["payload_hash"] or "") if "payload_hash" in keys else ""
+    signature = str(row["receipt_signature"] or "") if "receipt_signature" in keys else ""
+    title = mask_secrets(str(row["title"]))
+    summary = mask_secrets(str(row["summary"] or ""))
+    branch_or_url = mask_secrets(str(row["branch_or_url"] or ""))
+    ticket_id = str(row["ticket_id"] or "")
+    verified = False
+    if db_path is not None and payload_hash and signature:
+        verified = verify_delivery_receipt(
+            db_path,
+            _receipt_payload(
+                product_type=str(row["type"]),
+                agent_name=str(row["agent_name"]),
+                ticket_id=ticket_id,
+                title=title,
+                summary=summary,
+                files_changed=files,
+                branch_or_url=branch_or_url,
+            ),
+            payload_hash,
+            signature,
+        )
     return {
         "id": int(row["id"]),
         "type": str(row["type"]),
         "agentName": str(row["agent_name"]),
-        "ticketId": str(row["ticket_id"] or ""),
-        "title": mask_secrets(str(row["title"])),
-        "summary": mask_secrets(str(row["summary"] or "")),
+        "ticketId": ticket_id,
+        "title": title,
+        "summary": summary,
         "filesChanged": files,
         "filesCount": len(files),
         "reviewState": str(row["review_state"]),
-        "branchOrUrl": mask_secrets(str(row["branch_or_url"] or "")),
+        "branchOrUrl": branch_or_url,
         "steps": int(row["steps"] or 1),
         "durationMs": int(row["duration_ms"] or 0),
+        "payloadHash": payload_hash or None,
+        "receiptVerified": verified,
         "createdAt": str(row["created_at"]),
     }
 
@@ -137,7 +195,7 @@ def record_work_product(
     dedupe_key: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Grava entrega tipada real em `office_work_products` (SQLite WAL idempotente)."""
+    """Grava entrega tipada real em `office_work_products` (SQLite WAL idempotente) com recibo assinado."""
     clean_type = mask_secrets(" ".join((product_type or "task_delivery").split()))[:48] or "task_delivery"
     clean_agent = mask_secrets(" ".join((agent_name or "").split())).casefold()[:40]
     clean_title = mask_secrets(" ".join((title or "").split()))[:200]
@@ -149,6 +207,8 @@ def record_work_product(
     clean_summary = mask_secrets(" ".join((summary or "").split()))[:500]
     clean_branch = mask_secrets((branch_or_url or "").strip())[:240]
     clean_ticket = mask_secrets((ticket_id or "").strip())[:100]
+    if review_state == "approved":
+        assert_aegis_gate_for_delivery(db_path, clean_ticket or clean_title, ticket_id=clean_ticket)
     files = _normalize_files(files_changed)
     files_json = json.dumps(files, ensure_ascii=False)
     safe_steps = max(1, int(steps or 1))
@@ -164,19 +224,35 @@ def record_work_product(
         ).hexdigest()[:24]
         effective_key = f"wp:{digest}"
 
+    receipt = sign_delivery_receipt(
+        db_path,
+        _receipt_payload(
+            product_type=clean_type,
+            agent_name=clean_agent,
+            ticket_id=clean_ticket,
+            title=clean_title,
+            summary=clean_summary,
+            files_changed=files,
+            branch_or_url=clean_branch,
+        ),
+    )
+
     with closing(_open_wal(db_path)) as conn, conn:
         conn.execute(
             """INSERT INTO office_work_products
                (dedupe_key, type, agent_name, ticket_id, title, summary, files_changed,
-                review_state, branch_or_url, steps, duration_ms, created_at_epoch, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                review_state, branch_or_url, steps, duration_ms, payload_hash, receipt_signature,
+                created_at_epoch, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(dedupe_key) DO UPDATE SET
                    summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE office_work_products.summary END,
                    files_changed = CASE WHEN excluded.files_changed != '[]' THEN excluded.files_changed ELSE office_work_products.files_changed END,
                    review_state = excluded.review_state,
                    branch_or_url = CASE WHEN excluded.branch_or_url != '' THEN excluded.branch_or_url ELSE office_work_products.branch_or_url END,
                    steps = MAX(office_work_products.steps, excluded.steps),
-                   duration_ms = MAX(office_work_products.duration_ms, excluded.duration_ms)""",
+                   duration_ms = MAX(office_work_products.duration_ms, excluded.duration_ms),
+                   payload_hash = excluded.payload_hash,
+                   receipt_signature = excluded.receipt_signature""",
             (
                 effective_key,
                 clean_type,
@@ -189,6 +265,8 @@ def record_work_product(
                 clean_branch,
                 safe_steps,
                 safe_dur,
+                receipt["payloadHash"],
+                receipt["signature"],
                 ts,
                 iso,
             ),
@@ -198,7 +276,7 @@ def record_work_product(
             (effective_key,),
         ).fetchone()
     assert row is not None
-    return _serialize_row(row)
+    return _serialize_row(row, db_path=db_path)
 
 
 def list_work_products(
@@ -237,7 +315,7 @@ def list_work_products(
                 LIMIT ?""",
             (*params, safe_limit),
         ).fetchall()
-    return [_serialize_row(row) for row in rows]
+    return [_serialize_row(row, db_path=db_path) for row in rows]
 
 
 def update_work_product_review_state(
@@ -247,13 +325,28 @@ def update_work_product_review_state(
     product_id: int | None = None,
     ticket_id: str | None = None,
 ) -> int:
-    """Atualiza estado de revisão de work_product por id ou ticket_id."""
+    """Atualiza estado de revisão de work_product por id ou ticket_id exigindo portão Aegis."""
     if review_state not in VALID_REVIEW_STATES:
         raise ValueError(f"review_state inválido: {review_state!r}")
     if product_id is None and not ticket_id:
         return 0
     if not Path(db_path).is_file():
         return 0
+    if review_state == "approved":
+        resolved_ticket = str(ticket_id or "").strip()
+        if not resolved_ticket and product_id is not None:
+            with closing(_open_wal(db_path)) as conn:
+                r = conn.execute(
+                    "SELECT ticket_id FROM office_work_products WHERE id = ?",
+                    (int(product_id),),
+                ).fetchone()
+                resolved_ticket = str(r["ticket_id"] or "") if r is not None else ""
+        assert_aegis_gate_for_delivery(
+            db_path,
+            resolved_ticket or f"wp:{product_id}",
+            ticket_id=resolved_ticket,
+            work_product_id=product_id,
+        )
     with closing(_open_wal(db_path)) as conn, conn:
         if product_id is not None:
             cur = conn.execute(

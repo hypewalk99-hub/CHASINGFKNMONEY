@@ -15,6 +15,13 @@ import yaml
 
 from .db import SQLITE_TIMEOUT
 from .secrets_scanner import mask_secrets
+from .security_trust import (
+    AllowlistConflictError,
+    UnsafeAllowlistPatternError,
+    get_exec_allowlist,
+    is_sandbox_command_allowed,
+    set_exec_allowlist,
+)
 from .ticket_inbox import get_relay_control, update_relay_control
 
 FOCUS_MODES: tuple[str, ...] = ("balanced", "evolution", "tools", "manual_only")

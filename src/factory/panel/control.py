@@ -26,6 +26,7 @@ from ..agent_memory import (
     undo_core_memory_block,
 )
 from ..benchmark_eval import parse_skill_document
+from ..governance_gate import record_ceo_decision_governance
 from ..nightly_challenger import record_durable_lesson
 from ..office_control import (
     get_office_control,
@@ -490,6 +491,17 @@ async def apply_approval_decision(
         f"Decisão humana ({decision}): {row['summary']}",
     )
     ticket_ref = str(payload_dict.get("ticketId") or source_task_id or "").strip()
+    await asyncio.to_thread(
+        record_ceo_decision_governance,
+        database,
+        approval_id=approval_id,
+        agent_name=str(row["agent_name"] or "coder"),
+        decision=decision,
+        title=title_label,
+        comment=clean_comment,
+        ticket_id=ticket_ref,
+        source_task_id=source_task_id,
+    )
     if ticket_ref:
         await asyncio.to_thread(
             update_work_product_review_state,

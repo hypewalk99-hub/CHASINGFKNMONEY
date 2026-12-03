@@ -149,6 +149,36 @@ function formatTime(iso: string | null): string {
   return date.toLocaleTimeString('pt-BR', { hour12: false })
 }
 
+function formatWaitDuration(ms: number | undefined): string {
+  if (!ms || ms < 1000) return '0 min'
+  if (ms < 60_000) return `${Math.floor(ms / 1000)} s`
+  const min = Math.floor(ms / 60_000)
+  if (min < 60) return `${min} min`
+  const hr = Math.floor(min / 60)
+  const rem = min % 60
+  return rem > 0 ? `${hr}h ${rem}m` : `${hr}h`
+}
+
+const LAST_VISIT_KEY = 'habblaud.office.lastVisitAt'
+const DELIVERIES_SEEN_KEY = 'habblaud.office.deliveriesSeenAt'
+const AWAY_MIN_MS = 10 * 60 * 1000
+
+function readStoredTs(key: string): number {
+  try {
+    return Number(localStorage.getItem(key)) || 0
+  } catch {
+    return 0
+  }
+}
+
+function writeStoredTs(key: string, ts: number): void {
+  try {
+    localStorage.setItem(key, String(ts))
+  } catch {
+    // ignora restrição de storage
+  }
+}
+
 function isSameLocalDay(iso: string | null | undefined, now: Date): boolean {
   if (!iso) return false
   const d = new Date(iso)
@@ -241,6 +271,27 @@ export function OfficePage() {
   const [notificationsEnabled, setNotificationsEnabled] = useState(false)
   const [daylightMode, setDaylightMode] = useState<DaylightMode>('auto')
   const [showTechnicalDetails, setShowTechnicalDetails] = useState(false)
+  const [awaySinceMs, setAwaySinceMs] = useState<number | null>(() => {
+    const prev = readStoredTs(LAST_VISIT_KEY)
+    const now = Date.now()
+    if (prev > 0 && now - prev > AWAY_MIN_MS) return prev
+    writeStoredTs(LAST_VISIT_KEY, now)
+    return null
+  })
+  const [deliveriesSeenAt, setDeliveriesSeenAt] = useState<number>(() => {
+    const seen = readStoredTs(DELIVERIES_SEEN_KEY)
+    if (seen > 0) return seen
+    const prevVisit = readStoredTs(LAST_VISIT_KEY)
+    return prevVisit > 0 ? prevVisit : Date.now()
+  })
+
+  useEffect(() => {
+    const markDeparture = () => {
+      if (awaySinceMs === null) writeStoredTs(LAST_VISIT_KEY, Date.now())
+    }
+    window.addEventListener('beforeunload', markDeparture)
+    return () => window.removeEventListener('beforeunload', markDeparture)
+  }, [awaySinceMs])
 
   const refreshApprovalsAndHealth = useCallback(async () => {
     try {
@@ -721,6 +772,25 @@ export function OfficePage() {
     () => buildRealDeliveries(allApprovals, handoffs, 6),
     [allApprovals, handoffs],
   )
+  const unseenDeliveriesCount = useMemo(
+    () => realDeliveries.filter((d) => Date.parse(d.atIso) > deliveriesSeenAt).length,
+    [realDeliveries, deliveriesSeenAt],
+  )
+  const awayNewIdeasCount = useMemo(() => {
+    if (awaySinceMs === null) return 0
+    return ideas.filter((i) => Date.parse(i.createdAt) > awaySinceMs).length
+  }, [ideas, awaySinceMs])
+  const showAwayCard =
+    awaySinceMs !== null &&
+    (unseenDeliveriesCount > 0 || awayNewIdeasCount > 0 || pendingApprovals.length > 0)
+
+  const acknowledgeAwayAndDeliveries = () => {
+    const now = Date.now()
+    writeStoredTs(LAST_VISIT_KEY, now)
+    writeStoredTs(DELIVERIES_SEEN_KEY, now)
+    setAwaySinceMs(null)
+    setDeliveriesSeenAt(now)
+  }
 
   const firstWaitingAgent =
     desks.find((d) => d.status === 'aguardando_aprovacao')?.agentName ??
@@ -1073,6 +1143,12 @@ export function OfficePage() {
                     {metrics.activeSkillsToday}/{metrics.totalSkills || '—'}
                   </strong>
                 </span>
+                <span>
+                  Esperando você hoje:{' '}
+                  <strong className="font-mono text-purple-300">
+                    {formatWaitDuration(metrics.waitWallMsToday)}
+                  </strong>
+                </span>
               </div>
             </div>
 
@@ -1143,9 +1219,87 @@ export function OfficePage() {
                 </div>
               </div>
             </div>
+
+            {/* Mini gráfico 24h (atividade vs espera pelo CEO) */}
+            {metrics.hourlyActivity && metrics.hourlyActivity.length === 24 && (() => {
+              const buckets = metrics.hourlyActivity
+              const maxMin = Math.max(
+                10,
+                ...buckets.map((b) => b.activeMinutes + b.waitingMinutes),
+              )
+              return (
+                <div className="p-2 rounded-lg bg-[#0C111D] border border-[#344054] space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-[#98A2B3]">
+                    <span>Atividade por hora hoje (00h–23h)</span>
+                    <div className="flex items-center gap-3">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-sm bg-[#00FFA7]" /> Trabalho
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-sm bg-purple-400" /> Esperando você
+                      </span>
+                    </div>
+                  </div>
+                  <div className="h-9 flex items-end gap-1" role="img" aria-label="Atividade por hora do dia">
+                    {buckets.map((b) => {
+                      const actH = Math.round((b.activeMinutes / maxMin) * 100)
+                      const waitH = Math.round((b.waitingMinutes / maxMin) * 100)
+                      const hh = String(b.hour).padStart(2, '0')
+                      return (
+                        <div
+                          key={b.hour}
+                          title={`${hh}h: ${b.activeMinutes} min ativos · ${b.waitingMinutes} min esperando você`}
+                          className="flex-1 h-full flex flex-col justify-end rounded-sm bg-[#182230]/80 overflow-hidden"
+                        >
+                          {waitH > 0 && (
+                            <div
+                              className="w-full bg-purple-400/90"
+                              style={{ height: `${Math.max(6, Math.min(100, waitH))}%` }}
+                            />
+                          )}
+                          {actH > 0 && (
+                            <div
+                              className="w-full bg-[#00FFA7]/90"
+                              style={{ height: `${Math.max(6, Math.min(100 - waitH, actH))}%` }}
+                            />
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })()}
           </div>
         )}
       </section>
+
+      {/* Card Enquanto você esteve fora */}
+      {showAwayCard && awaySinceMs !== null && (
+        <section className="p-3.5 rounded-xl bg-[#1a2744] border border-[#00FFA7]/40 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#00FFA7]">
+              <Bell className="w-4 h-4" />
+              <span>
+                Enquanto você esteve fora (desde{' '}
+                {new Date(awaySinceMs).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })})
+              </span>
+            </div>
+            <div className="text-xs text-[#F9FAFB]">
+              <strong>{unseenDeliveriesCount}</strong> entrega(s) concluída(s) ·{' '}
+              <strong>{awayNewIdeasCount}</strong> ideia(s) nova(s) no Mural ·{' '}
+              <strong>{pendingApprovals.length}</strong> aprovação(ões) esperando seu OK
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={acknowledgeAwayAndDeliveries}
+            className="px-3 py-1.5 rounded-lg bg-[#00FFA7] text-[#0C111D] text-xs font-semibold hover:opacity-90 cursor-pointer"
+          >
+            Ok, vi
+          </button>
+        </section>
+      )}
 
       {/* Volante do CEO: Foco da equipe + Marcha + Nova Encomenda */}
       <section className="p-3.5 rounded-xl bg-[#182230] border border-[#344054] space-y-3">
@@ -1734,14 +1888,30 @@ export function OfficePage() {
           {/* Grid inferior: O que já entregaram de verdade + Resumo Recente */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <section className="p-4 rounded-xl bg-[#182230] border border-[#344054] space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-[#00FFA7]" />
                   <h2 className="text-xs uppercase tracking-wider font-semibold text-[#D0D5DD]">
                     O que já entregaram de verdade
                   </h2>
+                  {unseenDeliveriesCount > 0 && (
+                    <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-[#00FFA7]/15 text-[#00FFA7] border border-[#00FFA7]/40">
+                      {unseenDeliveriesCount} nova(s)
+                    </span>
+                  )}
                 </div>
-                <span className="text-xs text-[#667085]">{realDeliveries.length} recente(s)</span>
+                <div className="flex items-center gap-2">
+                  {unseenDeliveriesCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={acknowledgeAwayAndDeliveries}
+                      className="text-[11px] text-[#00FFA7] hover:underline cursor-pointer"
+                    >
+                      Ok, vi
+                    </button>
+                  )}
+                  <span className="text-xs text-[#667085]">{realDeliveries.length} recente(s)</span>
+                </div>
               </div>
 
               {realDeliveries.length === 0 ? (
@@ -1750,20 +1920,34 @@ export function OfficePage() {
                 </div>
               ) : (
                 <div className="divide-y divide-[#344054]/60 rounded-lg bg-[#0C111D] border border-[#344054]">
-                  {realDeliveries.map((item) => (
-                    <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-3 text-xs">
-                      <div className="flex items-center gap-2 min-w-0 flex-1">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                        <div className="truncate">
-                          <span className="font-semibold text-[#F9FAFB]">{item.title}</span>
-                          <span className="text-[#667085]"> — {item.summary}</span>
+                  {realDeliveries.map((item) => {
+                    const isUnseen = Date.parse(item.atIso) > deliveriesSeenAt
+                    return (
+                      <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-3 text-xs">
+                        <div className="flex items-start gap-2 min-w-0 flex-1">
+                          <CheckCircle2
+                            className={`w-4 h-4 shrink-0 mt-0.5 ${
+                              isUnseen ? 'text-[#00FFA7]' : 'text-emerald-400'
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate">
+                              <span className="font-semibold text-[#F9FAFB]">{item.title}</span>
+                              <span className="text-[#667085]"> — {item.summary}</span>
+                            </div>
+                            {item.workLine && (
+                              <div className="text-[11px] text-[#98A2B3] font-mono mt-0.5">
+                                {item.workLine}
+                              </div>
+                            )}
+                          </div>
                         </div>
+                        <span className="font-mono text-[11px] text-[#667085] shrink-0">
+                          {formatTime(item.atIso)}
+                        </span>
                       </div>
-                      <span className="font-mono text-[11px] text-[#667085] shrink-0">
-                        {formatTime(item.atIso)}
-                      </span>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </section>

@@ -120,6 +120,12 @@ export interface OfficeBottleneckStage {
   samples: number
 }
 
+export interface HourlyActivityBucket {
+  hour: number
+  activeMinutes: number
+  waitingMinutes: number
+}
+
 export interface OfficeMetrics {
   powerStatus: 'A todo vapor' | 'Ritmo normal' | 'Devagar' | 'Quase parados' | 'Pausada' | string
   activePercentLastHour: number
@@ -129,6 +135,8 @@ export interface OfficeMetrics {
   totalAgents: number
   activeSkillsToday: number
   totalSkills: number
+  waitWallMsToday?: number
+  hourlyActivity?: HourlyActivityBucket[]
   litellmQuota: {
     requestsToday: number
     tokensToday: number

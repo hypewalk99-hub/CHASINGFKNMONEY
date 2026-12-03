@@ -186,6 +186,18 @@ export interface RealDeliveryItem {
   summary: string
   atIso: string
   kind: 'aprovada' | 'concluida'
+  workLine?: string
+}
+
+export function formatWorkLine(steps: number, filesCount: number, durationMs: number): string | undefined {
+  const parts: string[] = []
+  if (steps > 0) parts.push(steps === 1 ? '1 passo' : `${steps} passos`)
+  if (filesCount > 0) parts.push(filesCount === 1 ? '1 arquivo' : `${filesCount} arquivos`)
+  if (durationMs >= 60_000) {
+    const mins = Math.max(1, Math.round(durationMs / 60_000))
+    parts.push(mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)}h ${mins % 60}m`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : undefined
 }
 
 export function buildRealDeliveries(
@@ -196,18 +208,45 @@ export function buildRealDeliveries(
   const seen = new Set<string>()
   const items: RealDeliveryItem[] = []
 
+  const ticketStats = new Map<string, { steps: number; firstMs: number; lastMs: number }>()
+  for (const h of handoffs) {
+    const tid = h.ticketId
+    if (!tid) continue
+    const ms = Date.parse(h.createdAt)
+    const cur = ticketStats.get(tid) ?? { steps: 0, firstMs: Number.isFinite(ms) ? ms : 0, lastMs: Number.isFinite(ms) ? ms : 0 }
+    cur.steps += 1
+    if (Number.isFinite(ms)) {
+      cur.firstMs = cur.firstMs ? Math.min(cur.firstMs, ms) : ms
+      cur.lastMs = Math.max(cur.lastMs, ms)
+    }
+    ticketStats.set(tid, cur)
+  }
+
   for (const ap of approvals) {
     if (ap.status !== 'approved') continue
     const cleanSummary = humanizeSummary(ap.summary)
     const key = normalizeTargetName(cleanSummary) || ap.id
     if (seen.has(key)) continue
     seen.add(key)
+    const payload = (ap.payload && typeof ap.payload === 'object' ? ap.payload : {}) as Record<string, unknown>
+    const filesCount = Array.isArray(payload.files) ? payload.files.length : 0
+    const tid = typeof payload.ticketId === 'string' ? payload.ticketId : ''
+    const tStat = tid ? ticketStats.get(tid) : undefined
+    const cMs = Date.parse(ap.createdAt)
+    const dMs = ap.decidedAt ? Date.parse(ap.decidedAt) : NaN
+    const durMs =
+      tStat && tStat.lastMs > tStat.firstMs
+        ? tStat.lastMs - tStat.firstMs
+        : Number.isFinite(cMs) && Number.isFinite(dMs) && dMs > cMs
+          ? dMs - cMs
+          : 0
     items.push({
       id: `ap:${ap.id}`,
       title: cleanSummary,
       summary: `Aprovado por você (${friendlyAgentName(ap.agentName)})`,
       atIso: ap.decidedAt || ap.createdAt,
       kind: 'aprovada',
+      workLine: formatWorkLine(tStat?.steps ?? 0, filesCount, durMs),
     })
   }
 
@@ -218,12 +257,15 @@ export function buildRealDeliveries(
     const key = normalizeTargetName(title) || `h:${h.ticketId}`
     if (seen.has(key)) continue
     seen.add(key)
+    const tStat = h.ticketId ? ticketStats.get(h.ticketId) : undefined
+    const durMs = tStat && tStat.lastMs > tStat.firstMs ? tStat.lastMs - tStat.firstMs : 0
     items.push({
       id: `h:${h.id}`,
       title,
       summary: humanizeSummary(h.summary, h.stage),
       atIso: h.createdAt,
       kind: 'concluida',
+      workLine: formatWorkLine(tStat?.steps ?? 0, 0, durMs),
     })
   }
 

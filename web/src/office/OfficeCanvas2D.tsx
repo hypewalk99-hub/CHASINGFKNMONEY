@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Maximize2, Moon, Sun, SunMoon, ZoomIn, ZoomOut } from 'lucide-react'
 import type {
   Approval,
@@ -9,7 +9,9 @@ import type {
 } from '../api/client'
 import { SoundBoard } from './audio/board'
 import { DEFAULT_SOUND_SETTINGS } from './audio/scheduler'
-import { buildOfficeSnapshot, OFFICE_PIPELINE_DESKS } from './factoryBridge'
+import { buildOfficeSnapshot, CHARACTER_PRESETS, OFFICE_PIPELINE_DESKS, type PipelineDeskId } from './factoryBridge'
+import { formatRelativeSeconds } from './humanize'
+import type { AgentInfo, OfficeSnapshot } from './shared/types'
 import { createOfficeWorld, type DaylightMode, type OfficeWorldApi } from './world'
 
 interface OfficeCanvas2DProps {
@@ -49,6 +51,9 @@ export function OfficeCanvas2D({
   const revRef = useRef(0)
   const prevWaitingRef = useRef<Set<string>>(new Set())
   const prevCyclesRef = useRef<number | null>(null)
+  const latestSnapshotRef = useRef<OfficeSnapshot | null>(null)
+  const hoveredIdRef = useRef<string | null>(null)
+  const [hoverTip, setHoverTip] = useState<{ agent: AgentInfo; x: number; y: number } | null>(null)
   const onSelectRef = useRef(onSelectAgent)
   onSelectRef.current = onSelectAgent
 
@@ -75,6 +80,30 @@ export function OfficeCanvas2D({
       onSelectRef.current(sel?.type === 'agent' ? sel.id : null)
     })
 
+    let hoverRaf = 0
+    const syncHoverPos = () => {
+      const id = hoveredIdRef.current
+      if (!id) {
+        setHoverTip(null)
+        return
+      }
+      const agent = latestSnapshotRef.current?.agents.find((a) => a.id === id)
+      const pos = world.screenPositionOf(id)
+      if (agent && pos) {
+        setHoverTip({ agent, x: pos.x, y: pos.y })
+      } else {
+        setHoverTip(null)
+      }
+      hoverRaf = requestAnimationFrame(syncHoverPos)
+    }
+
+    const offHover = world.onHover((id) => {
+      hoveredIdRef.current = id
+      cancelAnimationFrame(hoverRaf)
+      if (id) syncHoverPos()
+      else setHoverTip(null)
+    })
+
     const offSound = world.onSound?.((cue) => {
       board.play(cue.kind, cue)
     })
@@ -85,8 +114,10 @@ export function OfficeCanvas2D({
     canvas.addEventListener('pointerdown', unlockAudio, { passive: true })
 
     return () => {
+      cancelAnimationFrame(hoverRaf)
       canvas.removeEventListener('pointerdown', unlockAudio)
       offSound?.()
+      offHover()
       offSelect()
       world.destroy()
       worldRef.current = null
@@ -137,6 +168,7 @@ export function OfficeCanvas2D({
       paused,
       rev: revRef.current,
     })
+    latestSnapshotRef.current = snapshot
     world.applySnapshot(snapshot)
 
     // Detecta novos agentes aguardando aprovação para chime + notificação opcional
@@ -195,6 +227,54 @@ export function OfficeCanvas2D({
   return (
     <div className="relative w-full h-[540px] rounded-xl overflow-hidden border border-[#344054] bg-[#0C111D] select-none">
       <canvas ref={canvasRef} className="w-full h-full block" />
+
+      {/* HoverTip flutuante sobre o boneco sob o cursor */}
+      {hoverTip && (() => {
+        const a = hoverTip.agent
+        const preset = CHARACTER_PRESETS[a.id as PipelineDeskId]
+        const statusText =
+          a.status === 'waiting'
+            ? `Esperando seu OK${a.waitingFor ? `: ${a.waitingFor}` : ''}`
+            : a.status === 'working'
+              ? 'Trabalhando agora'
+              : a.status === 'shell'
+                ? 'Em revisão'
+                : paused
+                  ? 'Pausado'
+                  : 'Pronto para próxima'
+        const taskText = a.activity?.text || a.title || preset?.role || ''
+        const canvasW = canvasRef.current?.clientWidth || 720
+        const clampedX = Math.max(120, Math.min(canvasW - 120, hoverTip.x))
+        const showBelow = hoverTip.y < 95
+        const clampedY = showBelow ? hoverTip.y + 38 : Math.max(8, hoverTip.y - 10)
+        return (
+          <div
+            className="pointer-events-none absolute z-20 w-56 rounded-lg border border-[#344054] bg-[#0C111D]/95 px-2.5 py-2 text-xs shadow-xl backdrop-blur-sm"
+            style={{
+              left: `${clampedX}px`,
+              top: `${clampedY}px`,
+              transform: showBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: preset?.color || '#00FFA7' }}
+                />
+                <span className="font-semibold text-[#F9FAFB] truncate">{a.name}</span>
+              </div>
+              <span className="font-mono text-[10px] text-[#98A2B3] shrink-0">
+                {formatRelativeSeconds(a.statusSince)}
+              </span>
+            </div>
+            <div className="text-[11px] font-medium text-[#00FFA7] mt-0.5 truncate">{statusText}</div>
+            {taskText && (
+              <div className="text-[11px] text-[#D0D5DD] line-clamp-2 mt-0.5 leading-snug">{taskText}</div>
+            )}
+          </div>
+        )
+      })()}
 
       {/* Controles de câmera e iluminação */}
       <div className="absolute bottom-3 right-3 flex items-center gap-1.5 bg-[#0C111D]/85 backdrop-blur-sm border border-[#344054] rounded-lg p-1 shadow-lg">

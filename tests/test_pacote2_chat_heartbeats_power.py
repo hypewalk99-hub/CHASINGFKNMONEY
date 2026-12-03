@@ -437,3 +437,34 @@ def test_winsw_errors_ignores_normal_uvicorn_info_lines(tmp_path: Path):
     errs = cockpit._winsw_errors(tmp_path)
     assert "chasingfknmoney-factory.err.log" not in errs
     assert errs == {"real-failure.err.log": "ERROR:    Database locked"}
+
+
+def test_office_metrics_wait_wall_and_hourly_buckets(tmp_path: Path):
+    from datetime import datetime, timezone
+    from factory.panel.common import _ensure_runtime_tables, _open_wal
+    from factory.panel.office_metrics import _office_metrics
+
+    db = tmp_path / "factory.db"
+    _ensure_runtime_tables(db)
+    now_ts = time.time()
+    # Garante duas aprovações sobrepostas no mesmo dia local: 10m atras e 5m atras -> waitWallMsTotal ~ 10m (nao 15m)
+    local_mid = datetime.fromtimestamp(now_ts).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    start_a = max(local_mid + 5.0, now_ts - 600.0)
+    start_b = max(local_mid + 5.0, now_ts - 300.0)
+    iso_a = datetime.fromtimestamp(start_a, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    iso_b = datetime.fromtimestamp(start_b, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    with closing(_open_wal(db)) as conn, conn:
+        for idx, created in enumerate((iso_a, iso_b), start=1):
+            conn.execute(
+                """INSERT INTO panel_approvals
+                   (id, dedupe_key, user_id, session_id, invocation_id, call_id, agent_name, tool_name, summary, payload_json, status, created_at)
+                   VALUES (?, ?, 'local', ?, 'inv', 'call', 'revisor', 'req', 'Teste waitWall', '{}', 'pending', ?)""",
+                (f"apr-{idx}", f"dk-{idx}", f"s-{idx}", created),
+            )
+
+    metrics = _office_metrics(db, root=tmp_path, now=now_ts)
+    expected_ms = round((now_ts - start_a) * 1000.0)
+    assert abs(metrics["waitWallMsToday"] - expected_ms) <= 1500
+    assert len(metrics["hourlyActivity"]) == 24
+    assert sum(b["waitingMinutes"] for b in metrics["hourlyActivity"]) > 0

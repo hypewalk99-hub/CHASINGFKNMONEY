@@ -59,6 +59,40 @@ def _merge_intervals(intervals: list[tuple[float, float]]) -> float:
     return total
 
 
+def _parse_iso_epoch(raw: str | None) -> float | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _clip_to_hourly_buckets(
+    intervals: list[tuple[float, float]],
+    day_start: float,
+    buckets: list[float],
+) -> None:
+    """Distribui intervalos [start, end] pelos 24 baldes horarios a partir de day_start."""
+    day_end = day_start + 86400.0
+    for start, end in intervals:
+        lo = max(day_start, float(start))
+        hi = min(day_end, float(end))
+        if hi <= lo:
+            continue
+        first_h = max(0, min(23, int((lo - day_start) // 3600.0)))
+        last_h = max(0, min(23, int((hi - day_start - 1e-6) // 3600.0)))
+        for h in range(first_h, last_h + 1):
+            b_lo = day_start + h * 3600.0
+            b_hi = b_lo + 3600.0
+            overlap = min(hi, b_hi) - max(lo, b_lo)
+            if overlap > 0:
+                buckets[h] += overlap
+
+
 def _office_metrics(
     db_path: Path,
     *,
@@ -73,6 +107,7 @@ def _office_metrics(
     now_iso = now_dt.isoformat()
     today_prefix = now_dt.date().isoformat()
     today_epoch = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    local_day_start = datetime.fromtimestamp(ts).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     hour_ago = ts - 3600.0
     day_ago = ts - 86400.0
     iso_day_ago = _iso_time(day_ago) or ""
@@ -82,6 +117,11 @@ def _office_metrics(
     paused = False
     active_percent = 0.0
     useful_deliveries_24h = 0
+    wait_wall_ms_today = 0
+    active_hour_secs = [0.0] * 24
+    waiting_hour_secs = [0.0] * 24
+    day_active_intervals: list[tuple[float, float]] = []
+    day_wait_intervals: list[tuple[float, float]] = []
     bottleneck_stage: dict | None = None
     active_agents: set[str] = set()
     active_skills: set[str] = set()
@@ -109,12 +149,19 @@ def _office_metrics(
                         start = max(hour_ago, float(row["locked_at"]))
                         if ts > start:
                             intervals.append((start, ts))
-                    elif row["completed_at"] and float(row["completed_at"]) >= hour_ago:
+                        d_start = max(local_day_start, float(row["locked_at"]))
+                        if ts > d_start:
+                            day_active_intervals.append((d_start, ts))
+                    elif row["completed_at"] and float(row["completed_at"]) >= local_day_start:
                         end = min(ts, float(row["completed_at"]))
                         raw_start = float(row["locked_at"] or row["created_at"])
-                        start = max(hour_ago, raw_start)
-                        if end > start and (end - start) <= 3600.0:
-                            intervals.append((start, end))
+                        d_start = max(local_day_start, raw_start)
+                        if end > d_start and (end - d_start) <= 86400.0:
+                            day_active_intervals.append((d_start, end))
+                        if float(row["completed_at"]) >= hour_ago:
+                            start = max(hour_ago, raw_start)
+                            if end > start and (end - start) <= 3600.0:
+                                intervals.append((start, end))
 
             if relay is not None and relay.last_cycle_started_at > 0:
                 start = relay.last_cycle_started_at
@@ -263,6 +310,40 @@ def _office_metrics(
                 ):
                     active_skills.add(str(row["name"]))
 
+            # Gargalo humano (tempo esperando o CEO hoje) e mapa por hora
+            if "panel_approvals" in tables:
+                for row in conn.execute(
+                    "SELECT status, created_at, decided_at FROM panel_approvals WHERE created_at >= ? OR status='pending' OR COALESCE(decided_at, '') >= ?",
+                    (iso_day_ago, today_prefix),
+                ):
+                    c_ep = _parse_iso_epoch(row["created_at"])
+                    if c_ep is None:
+                        continue
+                    d_ep = _parse_iso_epoch(row["decided_at"]) if row["decided_at"] else ts
+                    if d_ep is None:
+                        d_ep = ts
+                    lo = max(local_day_start, c_ep)
+                    hi = min(ts, d_ep)
+                    if hi > lo:
+                        day_wait_intervals.append((lo, hi))
+                wait_wall_ms_today = int(round(_merge_intervals(day_wait_intervals) * 1000.0))
+
+            if "office_handoffs" in tables:
+                by_ticket_day: dict[str, list[float]] = {}
+                for row in conn.execute(
+                    "SELECT ticket_id, created_at FROM office_handoffs WHERE created_at >= ?",
+                    (local_day_start,),
+                ):
+                    by_ticket_day.setdefault(str(row["ticket_id"]), []).append(float(row["created_at"]))
+                for times in by_ticket_day.values():
+                    lo = max(local_day_start, min(times) - 2.0)
+                    hi = min(ts, max(times) + 2.0)
+                    if hi > lo:
+                        day_active_intervals.append((lo, hi))
+
+            _clip_to_hourly_buckets(day_active_intervals, local_day_start, active_hour_secs)
+            _clip_to_hourly_buckets(day_wait_intervals, local_day_start, waiting_hour_secs)
+
             with open_model_usage(db_path) as usage_conn:
                 if usage_conn is not None:
                     row = usage_conn.execute(
@@ -311,6 +392,15 @@ def _office_metrics(
         "totalAgents": len(OFFICE_DESK_ROLES),
         "activeSkillsToday": len(active_skills),
         "totalSkills": total_skills,
+        "waitWallMsToday": wait_wall_ms_today,
+        "hourlyActivity": [
+            {
+                "hour": h,
+                "activeMinutes": round(active_hour_secs[h] / 60.0, 1),
+                "waitingMinutes": round(waiting_hour_secs[h] / 60.0, 1),
+            }
+            for h in range(24)
+        ],
         "litellmQuota": {
             "requestsToday": requests_today,
             "tokensToday": tokens_today,

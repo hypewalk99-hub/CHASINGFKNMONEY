@@ -90,3 +90,54 @@ def test_modular_files_stay_under_size_budget_and_pass_ast_scan() -> None:
     ]
     findings = scan_files(scan_targets)
     assert findings == [], f"Findings inesperados: {findings}"
+
+
+def test_evolution_resolves_noncanonical_temp_directory(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    import tempfile
+
+    from factory.evolution import Analysis, Mutation, run_evolution
+
+    repo = tmp_path / "repo"
+    skill_dir = repo / "src" / "factory" / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    skill = skill_dir / "SKILL.md"
+    skill.write_text("---\nname: demo\ndescription: Demo\n---\n\nTexto inicial.\n", encoding="utf-8", newline="\n")
+
+    for cmd in (
+        ["git", "-C", str(repo), "init"],
+        ["git", "-C", str(repo), "config", "user.name", "Factory Test"],
+        ["git", "-C", str(repo), "config", "user.email", "test@localhost"],
+        ["git", "-C", str(repo), "add", "."],
+        ["git", "-C", str(repo), "commit", "-m", "init"],
+    ):
+        subprocess.run(cmd, check=True, capture_output=True)
+
+    real_tmp = tmp_path / "real_tmp"
+    (real_tmp / "nested").mkdir(parents=True)
+    noncanonical = str(real_tmp / "nested" / "..")
+
+    class _FakeTempDir:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self) -> str:
+            return noncanonical
+
+        def __exit__(self, *args) -> None:
+            return None
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _FakeTempDir)
+
+    result = run_evolution(
+        repo,
+        Path("src/factory/skills/demo/SKILL.md"),
+        lambda _wt: {"ok": True},
+        lambda _out: Analysis(summary="Melhora", improve=True),
+        lambda _an, _txt: Mutation(old="Texto inicial.", new="Texto melhorado."),
+        lambda wt: 1.0 if "Texto melhorado." in (wt / "src/factory/skills/demo/SKILL.md").read_text(encoding="utf-8") else 0.5,
+        max_attempts=1,
+    )
+    assert result.accepted is True
+    assert result.branch is not None
+

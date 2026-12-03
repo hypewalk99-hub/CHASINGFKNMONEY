@@ -208,12 +208,12 @@ def run_evolution(
     feedback_notes = _load_recent_durable_lessons(db_path)
 
     with tempfile.TemporaryDirectory(prefix="factory-evolution-") as directory:
-        worktree = Path(directory) / "worktree"
+        worktree = Path(directory).resolve() / "worktree"
         try:
             _git(repo, "worktree", "add", "-b", branch, str(worktree), baseline_commit)
             branch_created = True
             skill = worktree / relative_skill
-            if skill.is_symlink() or not skill.is_file() or not skill.resolve().is_relative_to(worktree):
+            if skill.is_symlink() or not skill.is_file() or not skill.resolve().is_relative_to(worktree.resolve()):
                 raise ValueError("A skill precisa ser um arquivo regular.")
             initial = skill.read_text(encoding="utf-8", newline="")
             seen_hashes: set[str] = {_candidate_hash(initial)}
@@ -267,7 +267,7 @@ def run_evolution(
                         )
                         continue
 
-                if skill.is_symlink() or not skill.resolve().is_relative_to(worktree):
+                if skill.is_symlink() or not skill.resolve().is_relative_to(worktree.resolve()):
                     raise RuntimeError("A skill mudou de localização durante a evolução.")
                 skill.write_text(updated, encoding="utf-8", newline="")
                 if not _only_skill_changed(worktree, relative_skill):

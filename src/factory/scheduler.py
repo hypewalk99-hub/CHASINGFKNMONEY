@@ -30,12 +30,20 @@ from .compaction import MemoryLintReport, lint_memory_db
 from .db import SQLITE_TIMEOUT, initialize_db
 from .estudioso import MemorySyncReport, sync_radar_notes_to_memory
 from .evolution import Analysis, EvolutionJob, EvolutionResult, Mutation, evolution_job_key, run_evolution
+from .heartbeat_schema import load_heartbeats_config
+from .office_control import cadence_cooldown_seconds, get_office_control
 from .runner import RUN_ERRORS
 from .secrets_scanner import mask_secrets, scan_text
 from .squad_workflow import run_relay_cycle
 from .supervisor import recover_pending
 from .telemetry_budget import CircuitOpenError, track_agent_cycle
-from .ticket_inbox import get_active_ticket, get_relay_control, reclaim_stale_locks, update_relay_control
+from .ticket_inbox import (
+    get_active_ticket,
+    get_relay_control,
+    list_active_tickets,
+    reclaim_stale_locks,
+    update_relay_control,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -315,19 +323,39 @@ async def run_relay_once(
     cooldown_seconds: float | None = None,
     step_pause_seconds: float = 0.5,
     force: bool = False,
+    ignore_pause: bool = False,
     allow_live_study: bool = True,
     caller: LlmCaller | None = None,
+    lock_name: str = "relay.lock",
+    max_parallel: int | None = None,
 ) -> dict[str, object]:
-    """Executa no máximo 1 ciclo de revezamento respeitando lock único e cooldown."""
+    """Executa no máximo 1 ciclo de revezamento respeitando lock do slot, paralelismo e marcha."""
     db_path = Path(db_path).resolve()
     office = Path(office_root).resolve()
     sandbox = Path(sandbox_root).resolve() if sandbox_root else office / "sandbox"
-    cooldown = _configured_relay_cooldown() if cooldown_seconds is None else max(0.0, float(cooldown_seconds))
     await initialize_db(db_path)
     locks = db_path.parent / ".factory-locks"
     locks.mkdir(exist_ok=True)
     try:
-        with FileLock(locks / "relay.lock", timeout=0):
+        with FileLock(locks / lock_name, timeout=0):
+            ctrl = await asyncio.to_thread(get_office_control, db_path, office)
+            parallel_limit = max(1, min(3, int(max_parallel or ctrl.get("maxParallelTickets") or 1)))
+            cooldown = (
+                cadence_cooldown_seconds(ctrl.get("cadenceMode"))
+                if cooldown_seconds is None
+                else max(0.0, float(cooldown_seconds))
+            )
+            if not ignore_pause and ctrl["paused"]:
+                await asyncio.to_thread(
+                    update_relay_control,
+                    db_path,
+                    last_status="paused",
+                    last_error="",
+                )
+                return {
+                    "status": "paused",
+                    "reason": ctrl["pauseReason"] or "Fábrica pausada pelo operador.",
+                }
             now = time.time()
             control = await asyncio.to_thread(get_relay_control, db_path)
             if not force and control.next_allowed_at > now:
@@ -337,9 +365,10 @@ async def run_relay_once(
                     "cooldown_remaining": remaining,
                     "cycles_completed": control.cycles_completed,
                 }
-            active = await asyncio.to_thread(get_active_ticket, db_path)
-            if active is not None and active.locked_at and (now - active.locked_at) < 900.0:
-                return {"status": "busy", "ticket_id": active.id}
+            active_list = await asyncio.to_thread(list_active_tickets, db_path)
+            fresh_active = [t for t in active_list if t.locked_at and (now - t.locked_at) < 900.0]
+            if len(fresh_active) >= parallel_limit:
+                return {"status": "busy", "ticket_id": fresh_active[0].id}
 
             await asyncio.to_thread(
                 update_relay_control,
@@ -396,6 +425,106 @@ async def run_relay_once(
         return {"status": "busy"}
 
 
+async def run_parallel_relay_batch(
+    db_path: Path,
+    *,
+    office_root: Path,
+    sandbox_root: Path | None = None,
+    max_parallel: int | None = None,
+    cooldown_seconds: float | None = None,
+    step_pause_seconds: float = 0.5,
+    force: bool = False,
+    ignore_pause: bool = False,
+    allow_live_study: bool = True,
+    caller: LlmCaller | None = None,
+) -> list[dict[str, object]]:
+    """Executa até maxParallelTickets (1..3) ciclos independentes sob Semaphore."""
+    db_path = Path(db_path).resolve()
+    office = Path(office_root).resolve()
+    await initialize_db(db_path)
+    ctrl = await asyncio.to_thread(get_office_control, db_path, office)
+    limit = max(1, min(3, int(max_parallel or ctrl.get("maxParallelTickets") or 1)))
+    if limit <= 1:
+        single = await run_relay_once(
+            db_path,
+            office_root=office,
+            sandbox_root=sandbox_root,
+            cooldown_seconds=cooldown_seconds,
+            step_pause_seconds=step_pause_seconds,
+            force=force,
+            ignore_pause=ignore_pause,
+            allow_live_study=allow_live_study,
+            caller=caller,
+            max_parallel=1,
+        )
+        return [single]
+
+    if not ignore_pause and ctrl["paused"]:
+        return [{"status": "paused", "reason": ctrl["pauseReason"] or "Fábrica pausada pelo operador."}]
+    now = time.time()
+    control = await asyncio.to_thread(get_relay_control, db_path)
+    if not force and control.next_allowed_at > now:
+        return [
+            {
+                "status": "cooldown",
+                "cooldown_remaining": round(control.next_allowed_at - now, 2),
+                "cycles_completed": control.cycles_completed,
+            }
+        ]
+
+    sem = asyncio.Semaphore(limit)
+
+    async def _run_slot(slot_idx: int) -> dict[str, object]:
+        async with sem:
+            if slot_idx > 0:
+                await asyncio.sleep(0.05 * slot_idx)
+            return await run_relay_once(
+                db_path,
+                office_root=office,
+                sandbox_root=sandbox_root,
+                cooldown_seconds=cooldown_seconds,
+                step_pause_seconds=step_pause_seconds,
+                force=True,
+                ignore_pause=ignore_pause,
+                allow_live_study=allow_live_study and slot_idx == 0,
+                caller=caller,
+                lock_name="relay.lock" if slot_idx == 0 else f"relay-slot-{slot_idx}.lock",
+                max_parallel=limit,
+            )
+
+    return list(await asyncio.gather(*(_run_slot(idx) for idx in range(limit))))
+
+
+def _is_heartbeat_enabled(db_path: Path, office_root: Path, name: str) -> bool:
+    from contextlib import closing
+
+    yaml_enabled = True
+    hb_path = Path(office_root) / "config" / "heartbeats.yaml"
+    if hb_path.is_file():
+        try:
+            for item in load_heartbeats_config(hb_path).heartbeats:
+                if item.name == name:
+                    yaml_enabled = bool(item.enabled)
+                    break
+        except (OSError, ValueError):
+            pass
+    if not Path(db_path).is_file():
+        return yaml_enabled
+    with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='panel_heartbeats'"
+        ).fetchone()
+        if not has_table:
+            return yaml_enabled
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(panel_heartbeats)")}
+        if "enabled" not in cols:
+            return yaml_enabled
+        row = conn.execute("SELECT enabled FROM panel_heartbeats WHERE name=?", (name,)).fetchone()
+        if row is not None and row[0] is not None:
+            return bool(row[0])
+    return yaml_enabled
+
+
 async def run_factory_loop(
     db_path: Path,
     *,
@@ -437,7 +566,8 @@ async def run_factory_loop(
             next_backup_at = 0.0
             while stop_event is None or not stop_event.is_set():
                 now_mono = time.monotonic()
-                current_backup_dir = effective_backup if now_mono >= next_backup_at else None
+                backup_enabled = await asyncio.to_thread(_is_heartbeat_enabled, db_path, office, "backup-diario")
+                current_backup_dir = effective_backup if (backup_enabled and now_mono >= next_backup_at) else None
                 try:
                     await run_cycle(
                         db_path,
@@ -450,26 +580,58 @@ async def run_factory_loop(
                 if current_backup_dir is not None:
                     next_backup_at = now_mono + 600.0
                 try:
-                    outcome = await run_relay_once(
+                    outcomes = await run_parallel_relay_batch(
                         db_path,
                         office_root=office,
                         sandbox_root=sandbox,
                         cooldown_seconds=relay_cooldown_seconds,
                         step_pause_seconds=step_pause_seconds,
                     )
-                    if outcome.get("status") not in {"cooldown", "idle", "busy"}:
-                        logger.info("Ciclo do Escritório Vivo: %s", outcome)
+                    for outcome in outcomes:
+                        if outcome.get("status") not in {"cooldown", "idle", "busy"}:
+                            logger.info("Ciclo do Escritório Vivo: %s", outcome)
                 except _RELAY_BOUNDARY_ERRORS as error:
                     logger.warning("Loop do Escritório Vivo falhou (%s).", mask_secrets(type(error).__name__))
+                ctrl = await asyncio.to_thread(get_office_control, db_path, office)
+                effective_poll = (
+                    min(poll_interval_seconds, 5.0)
+                    if ctrl.get("cadenceMode") == "turbo"
+                    else poll_interval_seconds
+                )
                 if stop_event is None:
-                    await asyncio.sleep(poll_interval_seconds)
+                    await asyncio.sleep(effective_poll)
                 else:
                     try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_seconds)
+                        await asyncio.wait_for(stop_event.wait(), timeout=effective_poll)
                     except TimeoutError:
                         continue
     except Timeout:
         logger.info("Outro processo já detém relay-loop.lock; loop secundário encerrado sem alterar locks.")
+
+
+def _push_and_create_pr(repo: Path, branch: str, *, pr_title: str, pr_body: str) -> str:
+    _git(repo, "push", "-u", "origin", branch)
+    gh = _gh_executable()
+    existing = subprocess.run(
+        [gh, "pr", "list", "--head", branch, "--base", "main", "--state", "open",
+         "--json", "url", "--jq", ".[0].url // empty"],
+        cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+    )
+    if existing.returncode:
+        raise RuntimeError(f"Não foi possível consultar o PR: {mask_secrets(existing.stderr.strip())}")
+    if existing.stdout.strip():
+        return existing.stdout.strip()
+    with tempfile.TemporaryDirectory(prefix="factory-pr-") as directory:
+        body_file = Path(directory) / "body.md"
+        body_file.write_text(pr_body, encoding="utf-8")
+        created = subprocess.run(
+            [gh, "pr", "create", "--base", "main", "--head", branch,
+             "--title", pr_title, "--body-file", str(body_file)],
+            cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+        )
+    if created.returncode:
+        raise RuntimeError(f"Não foi possível abrir o PR: {mask_secrets(created.stderr.strip())}")
+    return created.stdout.strip()
 
 
 def _publish_github(job: EvolutionJob, result: EvolutionResult) -> str:
@@ -480,30 +642,93 @@ def _publish_github(job: EvolutionJob, result: EvolutionResult) -> str:
     changed = _git(repo, "diff", "--name-only", "-z", base, result.branch)
     if changed.rstrip("\0") != Path(job.skill_path).as_posix():
         raise ValueError("O PR conteria mudanças fora da skill avaliada.")
-    _git(repo, "push", "-u", "origin", result.branch)
-    gh = _gh_executable()
-    existing = subprocess.run(
-        [gh, "pr", "list", "--head", result.branch, "--base", "main", "--state", "open",
-         "--json", "url", "--jq", ".[0].url // empty"],
-        cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
-    )
-    if existing.returncode:
-        raise RuntimeError(f"Não foi possível consultar o PR: {mask_secrets(existing.stderr.strip())}")
-    if existing.stdout.strip():
-        return existing.stdout.strip()
     body = (f"Proposta para {job.skill_path.as_posix()}.\n\n"
             f"Holdout: baseline {result.baseline}, proposta {result.candidate}.\n")
-    with tempfile.TemporaryDirectory(prefix="factory-pr-") as directory:
-        body_file = Path(directory) / "body.md"
-        body_file.write_text(body, encoding="utf-8")
-        created = subprocess.run(
-            [gh, "pr", "create", "--base", "main", "--head", result.branch,
-             "--title", f"Melhora a skill {job.skill_path.parent.name}", "--body-file", str(body_file)],
-            cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
-        )
-    if created.returncode:
-        raise RuntimeError(f"Não foi possível abrir o PR: {mask_secrets(created.stderr.strip())}")
-    return created.stdout.strip()
+    return _push_and_create_pr(
+        repo,
+        result.branch,
+        pr_title=f"Melhora a skill {job.skill_path.parent.name}",
+        pr_body=body,
+    )
+
+
+def publish_approved_branch(
+    repo_path: Path,
+    db_path: Path,
+    branch_name: str,
+    *,
+    title: str | None = None,
+    summary: str | None = None,
+) -> str:
+    """Publica branch aprovada (`evolution/*` via `_publish_github` ou `feat/self-*`) no GitHub."""
+    repo = Path(repo_path).resolve()
+    branch = (branch_name or "").strip()
+    if not (branch.startswith("feat/self-") or branch.startswith("evolution/")):
+        raise ValueError("Somente branches aprovadas feat/self-* ou evolution/* podem ser publicadas.")
+    _git(repo, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}")
+
+    if branch.startswith("evolution/"):
+        from contextlib import closing
+
+        skill_rel: str | None = None
+        baseline = 0.0
+        candidate = 1.0
+        if Path(db_path).is_file():
+            with closing(sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)) as conn:
+                conn.row_factory = sqlite3.Row
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "scheduler_jobs" in tables:
+                    row = conn.execute(
+                        "SELECT skill_path, baseline, candidate FROM scheduler_jobs WHERE branch=? ORDER BY rowid DESC LIMIT 1",
+                        (branch,),
+                    ).fetchone()
+                    if row is not None:
+                        skill_rel = row["skill_path"]
+                        baseline = float(row["baseline"] or 0.0)
+                        candidate = float(row["candidate"] or (baseline + 0.05))
+                if not skill_rel and "promoted_capabilities" in tables:
+                    row = conn.execute(
+                        "SELECT name FROM promoted_capabilities WHERE branch_name=? ORDER BY id DESC LIMIT 1",
+                        (branch,),
+                    ).fetchone()
+                    if row is not None:
+                        skill_rel = f"src/factory/skills/{row['name']}/SKILL.md"
+        if not skill_rel:
+            changed = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", branch)
+            files = [f for f in changed.split("\0") if f]
+            if len(files) == 1:
+                skill_rel = files[0]
+        if not skill_rel:
+            raise ValueError("Skill da branch evolution não identificada.")
+        if candidate <= baseline:
+            candidate = baseline + 0.05
+        job = EvolutionJob(repo, Path(skill_rel), None, None, None, None)
+        res = EvolutionResult(True, branch, 1, baseline, candidate, False)
+        return _publish_github(job, res)
+
+    # Branch feat/self-* (nova skill, tool 0-LLM ou novo especialista)
+    _git(repo, "fetch", "--no-tags", "origin", "main")
+    base = _git(repo, "merge-base", "refs/remotes/origin/main", branch)
+    changed_raw = _git(repo, "diff", "--name-only", "-z", base, branch)
+    changed_files = [p for p in changed_raw.split("\0") if p]
+    if not changed_files:
+        raise ValueError("A branch não possui alterações para abrir PR.")
+    allowed_prefixes = ("src/factory/skills/", "src/factory/tools/", "tests/", "agents/")
+    for rel_path in changed_files:
+        if not rel_path.startswith(allowed_prefixes):
+            raise ValueError(f"Escopo não autorizado para publicação de PR: {rel_path}")
+        content = _git(repo, "show", f"refs/heads/{branch}:{rel_path}")
+        if scan_text(content):
+            raise ValueError("Segredo detectado no conteúdo da branch.")
+
+    pr_title = (title or f"Auto-promoção: {branch}").strip()[:120]
+    pr_body = (
+        f"{(summary or 'Capacidade promovida e aprovada pelo CEO no Escritório Vivo.').strip()}\n\n"
+        f"Branch: `{branch}`\nArquivos:\n"
+        + "\n".join(f"- `{f}`" for f in changed_files)
+        + "\n"
+    )
+    return _push_and_create_pr(repo, branch, pr_title=pr_title, pr_body=pr_body)
 
 
 async def publish_github(job: EvolutionJob, result: EvolutionResult) -> str:

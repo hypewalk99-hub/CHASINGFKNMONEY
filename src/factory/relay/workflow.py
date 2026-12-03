@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -17,15 +18,22 @@ from google.adk.sessions import InMemorySessionService
 from google.adk.workflow import RetryConfig, Workflow, node
 from google.genai import types
 
+from ..agent_memory import build_events_compaction_config
 from ..benchmark_eval import LlmCaller, default_llm_caller
 from ..estudioso import IterModelCall, SearchBackend, StudySource, TextFetcher
 from ..guardrails import LocalGuardrailPlugin
 from ..llm import CODE_MODEL, FAST_MODEL
 from ..nightly_challenger import record_durable_lesson
-from ..self_build import configured_max_pending_approvals
+from ..office_control import (
+    get_office_control,
+    normalize_target_key,
+    record_target_outcome,
+    resolve_effective_priorities,
+)
+from ..self_build import configured_max_pending_approvals, update_manual_panel_task_state
 from ..state_gates import StateTransitionGuard
 from ..telemetry_budget import model_usage_scope
-from ..ticket_inbox import get_active_ticket
+from ..ticket_inbox import get_active_ticket, get_ticket
 from .stages import (
     run_agent_proposal_stage,
     run_approval_stage,
@@ -85,6 +93,8 @@ def build_relay_app(
         sandbox_targets_enabled = bool(office_soul.get("allow_sandbox_targets", False))
     locks_dir = db.parent / ".factory-locks"
     locks_dir.mkdir(parents=True, exist_ok=True)
+    office_ctrl = get_office_control(db, repo)
+    effective_priorities = resolve_effective_priorities(office_soul, office_ctrl["focusMode"])
     rt = RelayRuntime(
         repo=repo,
         db=db,
@@ -92,7 +102,7 @@ def build_relay_app(
         office_soul=office_soul,
         sandbox_targets_enabled=sandbox_targets_enabled,
         blocked_sandbox=tuple(str(x) for x in (office_soul.get("blocked_sandbox_projects") or ())),
-        office_priorities=tuple(str(x) for x in (office_soul.get("priorities") or ())),
+        office_priorities=effective_priorities,
         max_pending_approvals=configured_max_pending_approvals(office_soul),
         llm=caller if caller is not None else default_llm_caller,
         transition_guard=StateTransitionGuard(locks_dir / "state-transitions.jsonl"),
@@ -111,6 +121,7 @@ def build_relay_app(
         coder_skill=_load_skill_body(repo, "holding-coder"),
         reviewer_skill=_load_skill_body(repo, "holding-reviewer"),
         agent_factory_skill=_load_skill_body(repo, "agent-factory"),
+        max_parallel_tickets=max(1, min(3, int(office_ctrl.get("maxParallelTickets") or 1))),
     )
 
     @node(name="relay_estudioso", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
@@ -175,6 +186,12 @@ def build_relay_app(
                     node_input={"ticket_id": ticket_id, "opportunity": opportunity},
                 )
                 if not triage_out["proceed"]:
+                    if opportunity.get("source_kind") == "manual_task" and opportunity.get("source_id"):
+                        await asyncio.to_thread(
+                            update_manual_panel_task_state, db, str(opportunity["source_id"]),
+                            status="blocked", locked_by=None,
+                            summary=f"Descartado na triagem: {triage_out['triage']['reason']}",
+                        )
                     yield Event(output={
                         "status": "skipped",
                         "ticket_id": ticket_id,
@@ -210,6 +227,29 @@ def build_relay_app(
                                 "triage": triage_out["triage"],
                             },
                         )
+                        if candidate.get("saturated"):
+                            sat_summary = f"Skill {candidate.get('skill_name')} já atingiu teto de qualidade ({candidate.get('baseline', 1.0):.0%}); pulada."
+                            await rt.finish_ticket(
+                                ticket_id, "evolution",
+                                final_agent="arquivo", final_status="livre", stage="triagem_pular",
+                                summary=sat_summary, ticket_title=title,
+                                dedupe_key=f"{ticket_id}:97:evolution:saturated",
+                            )
+                            await asyncio.to_thread(_mirror_activity, db, "evolution", "livre", summary=sat_summary)
+                            await asyncio.to_thread(_mirror_activity, db, "estudioso", "livre", summary=title)
+                            if opportunity.get("source_kind") == "manual_task" and opportunity.get("source_id"):
+                                await asyncio.to_thread(
+                                    update_manual_panel_task_state, db, str(opportunity["source_id"]),
+                                    status="done", locked_by=None, summary=sat_summary,
+                                )
+                            yield Event(output={
+                                "status": "skipped",
+                                "reason": "skill_saturated",
+                                "ticket_id": ticket_id,
+                                "title": title,
+                                "approved": False,
+                            })
+                            return
                     elif target_exec == "new_skill":
                         if returns_used > 0:
                             await rt.desk_state(
@@ -292,18 +332,44 @@ def build_relay_app(
                         continue
 
                     reason = "; ".join(review.get("blocking_findings") or ["Reprovado na revisão."])
-                    try:
-                        await asyncio.to_thread(
-                            record_durable_lesson,
-                            db,
-                            root_cause=f"Ticket {ticket_id} ({title}) reprovado após {returns_used} devoluções: {reason[:300]}",
-                            fix_applied="Encerrado no Revisor para evitar loop infinito e liberar fila.",
-                            preventive_rule="Validar AST, pytest e contrato do Revisor dentro de 2 devoluções.",
-                            source="relay_reviewer",
-                            dedupe_key=f"relay-fail:{ticket_id}:{returns_used}",
+                    target_key = normalize_target_key(
+                        str(
+                            opportunity.get("target_key")
+                            or candidate.get("skill_name")
+                            or candidate.get("module_name")
+                            or triage_out["triage"].get("module_name")
+                            or title
                         )
-                    except ValueError:
-                        pass
+                    )
+                    is_holdout_no_gain = (
+                        target_exec == "evolution"
+                        or "holdout" in reason.casefold()
+                        or "ganho mínimo" in reason.casefold()
+                    )
+                    if not is_holdout_no_gain:
+                        try:
+                            reason_hash = hashlib.sha256(reason.encode("utf-8")).hexdigest()[:12]
+                            await asyncio.to_thread(
+                                record_durable_lesson,
+                                db,
+                                root_cause=f"Ticket {ticket_id} ({title}) reprovado após {returns_used} devoluções: {reason[:300]}",
+                                fix_applied="Encerrado no Revisor para evitar loop infinito e liberar fila.",
+                                preventive_rule="Validar AST, pytest e contrato do Revisor dentro de 2 devoluções.",
+                                source="relay_reviewer",
+                                dedupe_key=f"relay-fail:{target_key or ticket_id}:{reason_hash}",
+                            )
+                        except ValueError:
+                            pass
+                    if target_key:
+                        await asyncio.to_thread(
+                            record_target_outcome, db, target_key,
+                            target_label=title, target_kind=target_exec, succeeded=False, reason=reason,
+                        )
+                    if opportunity.get("source_kind") == "manual_task" and opportunity.get("source_id"):
+                        await asyncio.to_thread(
+                            update_manual_panel_task_state, db, str(opportunity["source_id"]),
+                            status="blocked", locked_by=None, summary=f"Reprovado na revisão: {reason[:240]}",
+                        )
                     await rt.finish_ticket(
                         ticket_id, "revisor",
                         final_agent="arquivo", final_status="livre", stage="revisor_rejeitado",
@@ -345,8 +411,8 @@ def build_relay_app(
                     "approved": True,
                 })
             except _RELAY_ERRORS as err:
-                active = await asyncio.to_thread(get_active_ticket, db)
-                if active is not None and active.id == ticket_id:
+                active = await asyncio.to_thread(get_ticket, db, ticket_id)
+                if active is not None and active.status == "locked":
                     owner = active.locked_by or "estudioso"
                     await rt.finish_ticket(
                         ticket_id, owner,
@@ -355,15 +421,25 @@ def build_relay_app(
                         ticket_title=title,
                         dedupe_key=f"{ticket_id}:err:{type(err).__name__}",
                     )
-                for desk in ("estudioso", "triagem", "pesquisador", "coder", "evolution", "revisor"):
-                    await asyncio.to_thread(_mirror_activity, db, desk, "livre")
+                if rt.max_parallel_tickets == 1:
+                    for desk in ("estudioso", "triagem", "pesquisador", "coder", "evolution", "revisor"):
+                        await asyncio.to_thread(_mirror_activity, db, desk, "livre")
+                if opportunity.get("source_kind") == "manual_task" and opportunity.get("source_id"):
+                    await asyncio.to_thread(
+                        update_manual_panel_task_state, db, str(opportunity["source_id"]),
+                        status="blocked", locked_by=None, summary=f"Erro técnico na esteira: {type(err).__name__}",
+                    )
                 raise
 
-    return App(
-        name="holding_relay_app",
-        root_agent=Workflow(name="holding_relay_workflow", edges=[("START", orchestrate)]),
-        plugins=[LocalGuardrailPlugin(repo)],
-    )
+    app_kwargs: dict[str, Any] = {
+        "name": "holding_relay_app",
+        "root_agent": Workflow(name="holding_relay_workflow", edges=[("START", orchestrate)]),
+        "plugins": [LocalGuardrailPlugin(repo)],
+    }
+    compaction_cfg = build_events_compaction_config()
+    if compaction_cfg is not None:
+        app_kwargs["events_compaction_config"] = compaction_cfg
+    return App(**app_kwargs)
 
 
 async def run_relay_cycle(

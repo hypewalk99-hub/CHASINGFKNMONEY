@@ -575,26 +575,42 @@ def get_active_ticket(db_path: Path) -> Ticket | None:
         return _decode(row)
 
 
+def list_active_tickets(db_path: Path) -> list[Ticket]:
+    """Lista todos os tickets atualmente em execução (`status='locked'`)."""
+    conn = _read_only_connect(db_path)
+    if conn is None:
+        return []
+    with closing(conn):
+        if "swarm_tickets" not in _existing_tables(conn):
+            return []
+        rows = conn.execute(
+            "SELECT * FROM swarm_tickets WHERE status = 'locked' ORDER BY locked_at ASC, id ASC"
+        ).fetchall()
+        return [t for row in rows if (t := _decode(row)) is not None]
+
+
 def checkout_single_active(
     db_path: Path,
     agent_name: str,
     *,
     ttl_seconds: float = 900.0,
+    max_parallel: int = 1,
     now: float | None = None,
 ) -> Ticket | None:
-    """Reserva o próximo ticket da fila apenas se não houver outro ticket ativo."""
+    """Reserva o próximo ticket da fila respeitando o teto max_parallel de tickets ativos."""
     if not agent_name.strip():
         raise ValueError("agent_name não pode ser vazio.")
     if ttl_seconds < 0:
         raise ValueError("ttl_seconds não pode ser negativo.")
+    limit = max(1, int(max_parallel))
     timestamp = time.time() if now is None else now
     with closing(_connect(Path(db_path))) as connection:
         _begin(connection)
         _reclaim_stale_in_tx(connection, ttl_seconds, timestamp)
-        already = connection.execute(
-            "SELECT id FROM swarm_tickets WHERE status = 'locked' LIMIT 1"
-        ).fetchone()
-        if already is not None:
+        active_count = int(
+            connection.execute("SELECT COUNT(*) FROM swarm_tickets WHERE status = 'locked'").fetchone()[0]
+        )
+        if active_count >= limit:
             connection.commit()
             return None
         row = connection.execute(
@@ -623,13 +639,15 @@ def enqueue_and_checkout_active(
     ticket_id: str | None = None,
     dedupe_key: str | None = None,
     ttl_seconds: float = 900.0,
+    max_parallel: int = 1,
     now: float | None = None,
 ) -> tuple[Ticket | None, bool]:
-    """Insere e reserva 1 ticket atomicamente somente se nenhum outro estiver ativo."""
+    """Insere e reserva 1 ticket atomicamente respeitando o teto max_parallel."""
     if not agent_name.strip():
         raise ValueError("agent_name não pode ser vazio.")
     if ttl_seconds < 0:
         raise ValueError("ttl_seconds não pode ser negativo.")
+    limit = max(1, int(max_parallel))
     payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     key = dedupe_key or hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
     identifier = ticket_id or uuid.uuid4().hex
@@ -639,12 +657,12 @@ def enqueue_and_checkout_active(
     with closing(_connect(Path(db_path))) as connection:
         _begin(connection)
         _reclaim_stale_in_tx(connection, ttl_seconds, timestamp)
-        already = connection.execute(
-            "SELECT * FROM swarm_tickets WHERE status = 'locked' LIMIT 1"
-        ).fetchone()
-        if already is not None:
+        locked_rows = connection.execute(
+            "SELECT * FROM swarm_tickets WHERE status = 'locked' ORDER BY locked_at ASC, id ASC"
+        ).fetchall()
+        if len(locked_rows) >= limit:
             connection.commit()
-            return _decode(already), False
+            return _decode(locked_rows[0]), False
         connection.execute(
             """INSERT INTO swarm_tickets
                (id, dedupe_key, payload_json, status, created_at, updated_at)
@@ -897,9 +915,13 @@ def finish_relay_ticket(
                 else "livre"
             )
             existing = connection.execute(
-                "SELECT 1 FROM office_agent_states WHERE agent_name = ?",
+                "SELECT ticket_id, status FROM office_agent_states WHERE agent_name = ?",
                 (desk_name,),
             ).fetchone()
+            if existing is not None:
+                cur_tid = str(existing["ticket_id"] or "")
+                if cur_tid and cur_tid != ticket_id and desk_name != owner_agent:
+                    continue
             if existing is not None or desk_name == owner_agent:
                 _upsert_desk_in_tx(
                     connection,

@@ -7,46 +7,34 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import yaml
 from filelock import Timeout
-from google.adk.agents.run_config import RunConfig, StreamingMode
-from google.adk.runners import Runner
-from google.genai import types
 
 from ..ceo_panel import list_pending
-from ..db import initialize_db, save_task_run
 from ..heartbeat_schema import HeartbeatsConfig, load_heartbeats_config
 from ..llm import DEFAULT_LITELLM_BASE_URL, resolve_litellm_config_path
-from ..runner import _read_workflow_progress, _task_lock
+from ..runner import _task_lock
 from ..secrets_scanner import mask_secrets
-from ..telemetry_budget import get_office_activity, model_usage_scope
-from ..ticket_inbox import (
-    OFFICE_DESK_ROLES,
-    get_active_ticket,
-    get_office_desks,
-    get_relay_control,
-    list_recent_handoffs,
+from ..telemetry_budget import get_office_activity
+from ..workflow import APP_NAME
+from .chat_runtime import (
+    _build_chat_office_tools,
+    _default_chat_events,
+    build_chat_specialist_app,
 )
-from ..workflow import (
-    APP_NAME,
-    WITH_AGENTS_STATE_KEY,
-    WITH_ESTUDIOSO_STATE_KEY,
-    build_app,
-    open_session_service,
-)
-from .common import (
-    _CORE_AGENTS,
-    _agent_name,
-    _ensure_runtime_tables,
-    _iso_time,
-    _read_db,
-    _save_approval,
-    _tables,
+from .common import _CORE_AGENTS, _agent_name, _iso_time, _read_db, _tables
+from .office_metrics import (
+    _SPECIALIST_CHAT_MAP,
+    _SPECIALIST_DISPLAY,
+    _merge_intervals,
+    _office_digest,
+    _office_metrics,
+    _office_snapshot,
+    get_agent_skill_wallet,
 )
 
 
@@ -78,17 +66,26 @@ def _read_heartbeats(root: Path, db_path: Path) -> list[dict]:
                 last = {row["name"]: row for row in conn.execute("SELECT * FROM panel_heartbeats")}
     for item in config.heartbeats:
         previous = last.get(item.name)
+        enabled = item.enabled
+        last_run_at = None
+        last_status = None
+        if previous is not None:
+            keys = set(previous.keys())
+            if "enabled" in keys and previous["enabled"] is not None:
+                enabled = bool(previous["enabled"])
+            last_run_at = previous["triggered_at"] or None
+            last_status = previous["last_status"] or None
         result.append(
             {
                 "name": mask_secrets(item.name),
                 "trigger": item.trigger,
                 "schedule": item.schedule,
                 "agentName": mask_secrets(item.agentName),
-                "enabled": item.enabled,
+                "enabled": enabled,
                 "maxTurns": item.maxTurns,
                 "timeoutSeconds": item.timeoutSeconds,
-                "lastRunAt": previous["triggered_at"] if previous else None,
-                "lastStatus": previous["last_status"] if previous else None,
+                "lastRunAt": last_run_at,
+                "lastStatus": last_status,
             }
         )
     return result
@@ -368,163 +365,30 @@ def _origin_matches(value: str, origins: set[str], *, referer: bool = False) -> 
     except ValueError:
         return False
 
-
-def _office_snapshot(db_path: Path, *, handoff_limit: int = 30) -> dict:
-    """Agrega o estado ao vivo das mesas, passagens de bastão e cadência sem criar banco."""
-    now = time.time()
-    desks_raw = get_office_desks(db_path)
-    handoffs_raw = list_recent_handoffs(db_path, limit=handoff_limit)
-    active_ticket = get_active_ticket(db_path)
-    relay = get_relay_control(db_path)
-
-    desks = []
-    for desk in desks_raw:
-        role_desc, default_model = OFFICE_DESK_ROLES.get(
-            desk.agent_name, ("Agente do escritório", desk.model_alias)
-        )
-        desks.append(
-            {
-                "agentName": mask_secrets(desk.agent_name),
-                "role": mask_secrets(role_desc),
-                "status": desk.status,
-                "ticketId": mask_secrets(desk.ticket_id) or None,
-                "ticketTitle": mask_secrets(desk.ticket_title) or None,
-                "stage": mask_secrets(desk.stage) or None,
-                "lastHandoffId": desk.last_handoff_id,
-                "lastHandoffSummary": mask_secrets(desk.last_handoff_summary),
-                "modelAlias": mask_secrets(desk.model_alias or default_model),
-                "updatedAt": desk.updated_at_iso or None,
-            }
-        )
-
-    handoffs = [
-        {
-            "id": item.id,
-            "ticketId": mask_secrets(item.ticket_id),
-            "ticketTitle": mask_secrets(item.ticket_title),
-            "fromAgent": mask_secrets(item.from_agent),
-            "toAgent": mask_secrets(item.to_agent),
-            "stage": mask_secrets(item.stage),
-            "status": item.status,
-            "summary": mask_secrets(item.summary),
-            "attempt": item.attempt,
-            "createdAt": item.created_at_iso,
-        }
-        for item in handoffs_raw
-    ]
-
-    ticket_json = None
-    if active_ticket is not None:
-        payload = active_ticket.payload if isinstance(active_ticket.payload, dict) else {}
-        ticket_json = {
-            "id": mask_secrets(active_ticket.id),
-            "title": mask_secrets(str(payload.get("title") or active_ticket.id)),
-            "stage": mask_secrets(str(payload.get("current_stage") or payload.get("stage") or "")),
-            "currentAgent": mask_secrets(
-                str(payload.get("current_agent") or active_ticket.locked_by or "")
-            ),
-            "track": mask_secrets(str(payload.get("track") or "")),
-            "reviewReturns": int(payload.get("review_returns") or 0),
-            "status": active_ticket.status,
-            "updatedAt": _iso_time(active_ticket.updated_at),
-        }
-
-    cooldown_remaining = (
-        max(0, int(round(relay.next_allowed_at - now))) if relay.next_allowed_at > now else 0
-    )
-    return {
-        "desks": desks,
-        "handoffs": handoffs,
-        "activeTicket": ticket_json,
-        "relay": {
-            "lastStatus": relay.last_status,
-            "lastTicketId": mask_secrets(relay.last_ticket_id) or None,
-            "lastError": mask_secrets(relay.last_error) or None,
-            "cyclesCompleted": relay.cycles_completed,
-            "nextAllowedAt": _iso_time(relay.next_allowed_at) if relay.next_allowed_at > 0 else None,
-            "cooldownRemainingSeconds": cooldown_remaining,
-            "updatedAt": relay.updated_at_iso or None,
-        },
-    }
-
-
-def _office_digest(payload: Mapping) -> str:
-    relay = dict(payload.get("relay") or {})
-    relay.pop("cooldownRemainingSeconds", None)
-    stable = {
-        "active": payload.get("active", []),
-        "desks": payload.get("desks", []),
-        "handoffs": payload.get("handoffs", []),
-        "activeTicket": payload.get("activeTicket"),
-        "relay": relay,
-    }
-    return json.dumps(stable, ensure_ascii=False, sort_keys=True)
-
-
-async def _default_chat_events(
-    db_path: Path, workspace: Path, session_id: str, agent_name: str, message: str
-) -> AsyncIterator[dict]:
-    """Executa o workflow real do ADK e traduz seus eventos para o protocolo SSE local."""
-    await initialize_db(db_path)
-    _ensure_runtime_tables(db_path)
-    async with open_session_service(db_path) as sessions:
-        key = {"app_name": APP_NAME, "user_id": "local", "session_id": session_id}
-        session = await sessions.get_session(**key)
-        if session is None:
-            session = await sessions.create_session(
-                **key, state={WITH_AGENTS_STATE_KEY: False, WITH_ESTUDIOSO_STATE_KEY: False}
-            )
-        async with Runner(
-            app=build_app(db_path, workspace=workspace), session_service=sessions
-        ) as runner:
-            with model_usage_scope(db_path, session_id):
-                async for event in runner.run_async(
-                    user_id="local",
-                    session_id=session_id,
-                    new_message=types.Content(
-                        role="user", parts=[types.Part.from_text(text=message)]
-                    ),
-                    run_config=RunConfig(streaming_mode=StreamingMode.SSE),
-                ):
-                    for call in event.get_function_calls():
-                        if not call.name:
-                            continue
-                        args = dict(call.args or {})
-                        yield {
-                            "type": "tool_call",
-                            "id": call.id or "",
-                            "name": call.name,
-                            "args": args,
-                        }
-                    for response in event.get_function_responses():
-                        if response.name:
-                            output = json.dumps(response.response or {}, ensure_ascii=False)
-                            yield {
-                                "type": "tool_result",
-                                "id": response.id or "",
-                                "name": response.name,
-                                "output": mask_secrets(output),
-                            }
-                    content = event.content
-                    if content is not None:
-                        for part in content.parts or []:
-                            if part.text:
-                                yield {"type": "message", "content": mask_secrets(part.text)}
-        session = await sessions.get_session(**key)
-    progress = _read_workflow_progress(session) if session is not None else None
-    if progress is not None:
-        await save_task_run(db_path, progress)
-    if progress is not None and progress.status == "paused":
-        approval = await _save_approval(db_path, session, progress, agent_name)
-        yield {
-            "type": "needs_approval",
-            "approvalId": approval["id"],
-            "sessionId": session_id,
-            "agentName": agent_name,
-            "toolName": approval["toolName"],
-            "summary": approval["summary"],
-            "payload": approval["payload"],
-        }
-        yield {"type": "done", "sessionId": session_id, "status": "paused"}
-    else:
-        yield {"type": "done", "sessionId": session_id, "status": "completed"}
+__all__ = [
+    "_SPECIALIST_CHAT_MAP",
+    "_SPECIALIST_DISPLAY",
+    "_active_runs",
+    "_agent_catalog",
+    "_build_chat_office_tools",
+    "_default_chat_events",
+    "_fallback_aliases",
+    "_heartbeat_defaults",
+    "_merge_intervals",
+    "_office_digest",
+    "_office_metrics",
+    "_office_snapshot",
+    "_origin_matches",
+    "_pending_approval_count",
+    "_pending_sessions",
+    "_probe_service",
+    "_public_session",
+    "_read_heartbeats",
+    "_running_session",
+    "_service_base",
+    "_service_health",
+    "_session_rows",
+    "_session_status",
+    "build_chat_specialist_app",
+    "get_agent_skill_wallet",
+]

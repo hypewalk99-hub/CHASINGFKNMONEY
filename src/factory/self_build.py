@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -36,6 +36,11 @@ from .benchmark_eval import parse_skill_document, validate_skill_integrity
 from .db import SQLITE_TIMEOUT
 from .estudioso import _unsafe, canonical_url
 from .llm import CODE_MODEL, FAST_MODEL, MODEL_ALIASES, TRIAGE_MODEL
+from .office_control import (
+    get_target_reset_count,
+    is_target_quarantined,
+    normalize_target_key,
+)
 from .secrets_scanner import mask_secrets, scan_paths, scan_text
 from .ticket_inbox import has_ticket_dedupe_key
 
@@ -206,7 +211,7 @@ def reject_pending_approvals(
         if "panel_approvals" not in tables:
             return 0
         pending_rows = conn.execute(
-            "SELECT id, user_id, session_id FROM panel_approvals WHERE status='pending'"
+            "SELECT id, user_id, session_id, payload_json FROM panel_approvals WHERE status='pending'"
         ).fetchall()
         if not pending_rows:
             return 0
@@ -233,7 +238,58 @@ def reject_pending_approvals(
             conn.execute(
                 "UPDATE agent_activity SET status='idle' WHERE status='waiting_approval'"
             )
+        if "panel_tasks" in tables:
+            task_cols = {r[1] for r in conn.execute("PRAGMA table_info(panel_tasks)").fetchall()}
+            if "result_summary" not in task_cols:
+                conn.execute("ALTER TABLE panel_tasks ADD COLUMN result_summary TEXT")
+            for row in pending_rows:
+                try:
+                    parsed = json.loads(row["payload_json"] or "{}")
+                except (TypeError, ValueError):
+                    parsed = {}
+                source_task_id = str(parsed.get("sourceTaskId") or "").strip() if isinstance(parsed, dict) else ""
+                if source_task_id:
+                    conn.execute(
+                        """UPDATE panel_tasks
+                           SET status='blocked', locked_by=NULL, locked_at=NULL,
+                               result_summary=?, updated_at=?
+                           WHERE id=?""",
+                        (f"Rejeitado em lote: {safe_comment}"[:500], decided_at, source_task_id),
+                    )
     return int(rejected)
+
+
+def update_manual_panel_task_state(
+    db_path: Path,
+    task_id: str,
+    *,
+    status: Literal["in_progress", "blocked", "done"],
+    locked_by: str | None = None,
+    summary: str = "",
+) -> bool:
+    """Atualiza status, trava e resumo de entrega de uma tarefa criada no Painel."""
+    path = Path(db_path)
+    if not task_id or not path.is_file():
+        return False
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    safe_summary = mask_secrets(summary or "")[:500]
+    with closing(_open_wal(path)) as conn, conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='panel_tasks'"
+        ).fetchone()
+        if not has_table:
+            return False
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(panel_tasks)").fetchall()}
+        if "result_summary" not in cols:
+            conn.execute("ALTER TABLE panel_tasks ADD COLUMN result_summary TEXT")
+        locked_at = now if locked_by else None
+        changed = conn.execute(
+            """UPDATE panel_tasks
+               SET status=?, locked_by=?, locked_at=?, result_summary=?, updated_at=?
+               WHERE id=?""",
+            (status, mask_secrets(locked_by) if locked_by else None, locked_at, safe_summary, now, task_id),
+        ).rowcount
+    return changed > 0
 
 
 def dequeue_manual_panel_task(db_path: Path) -> dict[str, Any] | None:
@@ -273,8 +329,10 @@ def dequeue_manual_panel_task(db_path: Path) -> dict[str, Any] | None:
             if has_ticket_dedupe_key(path, opp_key):
                 continue
             changed = conn.execute(
-                "UPDATE panel_tasks SET status='in_progress', updated_at=? WHERE id=? AND status='todo'",
-                (now, row["id"]),
+                """UPDATE panel_tasks
+                   SET status='in_progress', locked_by='estudioso', locked_at=?, updated_at=?
+                   WHERE id=? AND status='todo'""",
+                (now, now, row["id"]),
             ).rowcount
             if not changed:
                 continue
@@ -293,6 +351,7 @@ def dequeue_manual_panel_task(db_path: Path) -> dict[str, Any] | None:
                 "dedupe_key": opp_key,
                 "source_kind": "manual_task",
                 "source_id": str(row["id"]),
+                "target_key": slug,
                 "target_partner": assigned or "coder",
                 "preferred_route": preferred_route,
                 "title": str(row["title"])[:140],
@@ -400,6 +459,105 @@ def _office_diagnostics(db_path: Path) -> dict[str, Any]:
     return info
 
 
+def has_pending_approval_for_target(db_path: Path, target_key: str) -> bool:
+    """Verifica em modo somente leitura se já existe aprovação pendente para o mesmo alvo."""
+    key = normalize_target_key(target_key)
+    path = Path(db_path)
+    if not key or not path.is_file():
+        return False
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=SQLITE_TIMEOUT)) as conn:
+        conn.row_factory = sqlite3.Row
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='panel_approvals'"
+        ).fetchone()
+        if not has_table:
+            return False
+        rows = conn.execute(
+            "SELECT summary, payload_json FROM panel_approvals WHERE status='pending'"
+        ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        candidates: list[str] = [str(row["summary"] or "")]
+        if isinstance(payload, dict):
+            for field in ("targetKey", "skillName", "module_name", "title"):
+                if payload.get(field):
+                    candidates.append(str(payload[field]))
+            agent_spec = payload.get("agentSpec")
+            if isinstance(agent_spec, dict) and agent_spec.get("name"):
+                candidates.append(str(agent_spec["name"]))
+        if any(normalize_target_key(c) == key for c in candidates if c):
+            return True
+    return False
+
+
+def effective_skill_content_and_hash(repo_path: Path, skill_name: str) -> tuple[str, str]:
+    """Lê o conteúdo efetivo da skill (overlay promovido se existir, senão base do repo)."""
+    repo = Path(repo_path).resolve()
+    candidates = [
+        overlay_root(repo) / "skills" / skill_name / "SKILL.md",
+        repo / "src" / "factory" / "skills" / skill_name / "SKILL.md",
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and not _is_reparse(candidate):
+            try:
+                content = candidate.read_text(encoding="utf-8")
+                digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
+                return content, digest
+            except (OSError, UnicodeError):
+                continue
+    return "", "empty"
+
+
+def is_skill_saturated_in_db(
+    db_path: Path,
+    repo_path: Path,
+    skill_name: str,
+    *,
+    threshold: float = 0.97,
+) -> bool:
+    """Verifica se a skill já atingiu o teto de nota (>= 0.97) no overlay/histórico atual."""
+    path = Path(db_path)
+    if not path.is_file():
+        return False
+    _, current_hash = effective_skill_content_and_hash(repo_path, skill_name)
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=SQLITE_TIMEOUT)) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "lab_rounds" in tables:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(lab_rounds)").fetchall()}
+            if {"skill_name", "holdout_baseline"}.issubset(cols):
+                row = conn.execute(
+                    "SELECT holdout_baseline FROM lab_rounds WHERE skill_name=? ORDER BY id DESC LIMIT 1",
+                    (skill_name,),
+                ).fetchone()
+                if row is not None and float(row["holdout_baseline"]) >= threshold:
+                    return True
+        if "promoted_capabilities" in tables:
+            row = conn.execute(
+                """SELECT metadata_json FROM promoted_capabilities
+                   WHERE kind='evolution' AND name=? ORDER BY id DESC LIMIT 1""",
+                (skill_name,),
+            ).fetchone()
+            if row is not None:
+                try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                except (TypeError, ValueError):
+                    meta = {}
+                if isinstance(meta, dict):
+                    cand = meta.get("candidate")
+                    meta_hash = meta.get("skill_hash")
+                    if isinstance(cand, (int, float)) and float(cand) >= threshold:
+                        if not meta_hash or meta_hash == current_hash:
+                            return True
+    return False
+
+
 def diagnose_office_opportunities(
     repo_path: Path,
     db_path: Path,
@@ -416,7 +574,6 @@ def diagnose_office_opportunities(
     diag = _office_diagnostics(db)
     counts: dict[str, int] = diag["priority_counts"]
     lessons_context = "; ".join(diag["lessons"][:2] or diag["rejected_handoffs"][:2])
-    lesson_tag = f"l{diag['latest_lesson_id']}"
 
     ordered = sorted(
         normalized_priorities,
@@ -434,13 +591,24 @@ def diagnose_office_opportunities(
             for skill_name in SKILL_ORDER:
                 if skill_name not in active_skills:
                     continue
-                opp_key = f"self:evolution:{skill_name}:{lesson_tag}"
+                if is_target_quarantined(db, skill_name) or has_pending_approval_for_target(db, skill_name):
+                    continue
+                if is_skill_saturated_in_db(db, repo, skill_name):
+                    continue
+                _, skill_hash = effective_skill_content_and_hash(repo, skill_name)
+                reset_count = get_target_reset_count(db, skill_name)
+                opp_key = (
+                    f"self:evolution:{skill_name}:{skill_hash}"
+                    if reset_count == 0
+                    else f"self:evolution:{skill_name}:{skill_hash}:r{reset_count}"
+                )
                 if has_ticket_dedupe_key(db, opp_key):
                     continue
                 return {
                     "dedupe_key": opp_key,
                     "source_kind": "self_audit",
                     "source_id": skill_name,
+                    "target_key": skill_name,
                     "target_partner": skill_name,
                     "preferred_route": "evolution",
                     "skill_name": skill_name,
@@ -459,13 +627,16 @@ def diagnose_office_opportunities(
             for slug, desc, goal in _SEED_SKILL_BLUEPRINTS:
                 if slug in active_skills:
                     continue
-                opp_key = f"self:{priority}:{slug}"
+                if is_target_quarantined(db, slug) or has_pending_approval_for_target(db, slug):
+                    continue
+                opp_key = f"self:new_skill:{slug}"
                 if has_ticket_dedupe_key(db, opp_key):
                     continue
                 return {
                     "dedupe_key": opp_key,
                     "source_kind": "self_audit",
                     "source_id": slug,
+                    "target_key": slug,
                     "target_partner": "skills",
                     "preferred_route": "new_skill",
                     "proposed_skill_name": slug,
@@ -485,6 +656,8 @@ def diagnose_office_opportunities(
             for agent_name, alias, desc, instr in _SEED_AGENT_BLUEPRINTS:
                 if agent_name in active_agents:
                     continue
+                if is_target_quarantined(db, agent_name) or has_pending_approval_for_target(db, agent_name):
+                    continue
                 opp_key = f"self:agent_proposals:{agent_name}"
                 if has_ticket_dedupe_key(db, opp_key):
                     continue
@@ -492,6 +665,7 @@ def diagnose_office_opportunities(
                     "dedupe_key": opp_key,
                     "source_kind": "self_audit",
                     "source_id": agent_name,
+                    "target_key": agent_name,
                     "target_partner": "agent-factory",
                     "preferred_route": "agent_proposal",
                     "proposed_agent_name": agent_name,
@@ -513,6 +687,8 @@ def diagnose_office_opportunities(
             for tool_name, desc, goal in _SEED_TOOL_BLUEPRINTS:
                 if tool_name in active_tools:
                     continue
+                if is_target_quarantined(db, tool_name) or has_pending_approval_for_target(db, tool_name):
+                    continue
                 opp_key = f"self:office_tools:{tool_name}"
                 if has_ticket_dedupe_key(db, opp_key):
                     continue
@@ -520,6 +696,7 @@ def diagnose_office_opportunities(
                     "dedupe_key": opp_key,
                     "source_kind": "self_audit",
                     "source_id": tool_name,
+                    "target_key": tool_name,
                     "target_partner": "office_tools",
                     "preferred_route": "office_tool",
                     "title": f"[Nova Tool 0-LLM] Implementar src/factory/tools/{tool_name}.py",
@@ -535,14 +712,20 @@ def diagnose_office_opportunities(
                 }
 
     # Caso todos os blueprints iniciais já tenham sido criados, sintetiza nova skill/tool guiada pela última lição.
-    if diag["latest_lesson_id"] > 0:
+    if diag["latest_lesson_id"] > 0 and any(p in {"office_tools", "new_tool"} for p in ordered):
         dyn_tool = f"auto_guard_lesson_{diag['latest_lesson_id']}"
         opp_key = f"self:office_tools:{dyn_tool}"
-        if dyn_tool not in active_tools and not has_ticket_dedupe_key(db, opp_key):
+        if (
+            dyn_tool not in active_tools
+            and not is_target_quarantined(db, dyn_tool)
+            and not has_pending_approval_for_target(db, dyn_tool)
+            and not has_ticket_dedupe_key(db, opp_key)
+        ):
             return {
                 "dedupe_key": opp_key,
                 "source_kind": "self_audit",
                 "source_id": dyn_tool,
+                "target_key": dyn_tool,
                 "target_partner": "office_tools",
                 "preferred_route": "office_tool",
                 "title": f"[Auto-Cura #{diag['latest_lesson_id']}] Utilitário preventivo {dyn_tool}",
@@ -1044,7 +1227,12 @@ def promote_approved_capability(
         cap_name = slug
         overlay_rel = skill_file.relative_to(repo).as_posix()
         branch_target = evo_branch or branch_target
-        meta = {"source_branch": evo_branch}
+        skill_hash = hashlib.sha256(skill_content.encode("utf-8")).hexdigest()[:12]
+        meta = {
+            "source_branch": evo_branch,
+            "candidate": payload.get("scoreAfter"),
+            "skill_hash": skill_hash,
+        }
 
     elif route == "agent_proposal":
         raw_spec = payload.get("agentSpec")

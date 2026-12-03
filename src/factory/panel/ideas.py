@@ -118,6 +118,18 @@ def approve_office_idea(db_path: Path, idea_id: int) -> dict[str, Any]:
         dedupe_key=f"idea-approved:{idea_id}",
         now=now,
     )
+    from ..living_dispatch import enqueue_agent_wakeup
+
+    enqueue_agent_wakeup(
+        db_path,
+        owner,
+        task_id=task_id,
+        source="ceo_idea",
+        reason=title,
+        payload={"ideaId": idea_id},
+        idempotency_key=f"wake-idea:{idea_id}",
+        now=now,
+    )
     return {
         "idea": _row_to_idea(updated),
         "task": dict(task_row) if task_row is not None else {"id": task_id},

@@ -20,6 +20,13 @@ from .agent_memory import remember_fact
 from .db import SQLITE_TIMEOUT, initialize_db
 from .heartbeat_schema import load_heartbeats_config
 from .jobs.holding_lab_job import SKILL_ORDER
+from .living_dispatch import (
+    LlmDeskExecutor,
+    check_quota_admission,
+    ensure_dispatch_tables,
+    is_in_autonomous_cooldown,
+    run_desk_dispatch,
+)
 from .llm import MODEL_ALIASES
 from .office_control import get_office_control, is_target_quarantined, set_office_control
 from .panel.common import _ensure_runtime_tables, _read_db, _tables
@@ -27,6 +34,7 @@ from .secrets_scanner import mask_secrets
 from .security_gate import run_security_gate
 from .security_sandbox import run_isolated_python
 from .skill_evolver import SkillEvalCase, evaluate_skill_cases, optimize_skill_with_gepa
+from .task_watchdog import scan_stalled_delegated_tasks
 from .team_roster import TEAM_ROSTER, propose_office_idea, record_office_event
 from .telemetry_budget import CircuitOpenError, alias_cooldown_active, open_model_usage
 from .ticket_inbox import (
@@ -250,15 +258,33 @@ _DEFAULT_HANDLERS: dict[str, MissionHandler] = {
 }
 
 
+def _has_pending_desk_work(db_path: Path, desk_name: str) -> bool:
+    if not Path(db_path).is_file():
+        return False
+    with closing(ensure_dispatch_tables(db_path)) as conn:
+        wake = conn.execute(
+            "SELECT 1 FROM agent_wakeups WHERE agent_name = ? AND status = 'queued' LIMIT 1",
+            (desk_name,),
+        ).fetchone()
+        if wake is not None:
+            return True
+        task = conn.execute(
+            "SELECT 1 FROM panel_tasks WHERE assigned_agent = ? AND status = 'todo' AND (locked_by IS NULL OR locked_by = '') LIMIT 1",
+            (desk_name,),
+        ).fetchone()
+        return task is not None
+
+
 async def run_living_team_round(
     db_path: Path,
     *,
     office_root: Path,
     sandbox_root: Path | None = None,
     handlers: Mapping[str, MissionHandler] | None = None,
+    llm_executor: LlmDeskExecutor | None = None,
     ignore_flag: bool = False,
 ) -> dict[str, Any]:
-    """Executa uma rodada paralela das mesas livres no Modo Equipe Viva com freio de cota."""
+    """Executa uma rodada paralela das mesas livres no Modo Equipe Viva com admissão preventiva."""
     db = Path(db_path).resolve()
     office = Path(office_root).resolve()
     sandbox = Path(sandbox_root).resolve() if sandbox_root else office / "sandbox"
@@ -274,6 +300,9 @@ async def run_living_team_round(
     if quota["throttled"] and ctrl.get("cadenceMode") != "economico":
         await asyncio.to_thread(set_office_control, db, office_root=office, cadence_mode="economico")
 
+    if handlers is None:
+        await asyncio.to_thread(scan_stalled_delegated_tasks, db)
+
     desks = {d.agent_name: d for d in await asyncio.to_thread(get_office_desks, db)}
     free_desks = [
         name for name in DESK_ORDER
@@ -283,10 +312,50 @@ async def run_living_team_round(
         return {"status": "busy", "executed": [], "quota": quota}
 
     sem = asyncio.Semaphore(max(1, int(quota["effectiveConcurrency"])))
-    effective_handlers = handlers or _DEFAULT_HANDLERS
 
     async def _run_one(desk_name: str) -> dict[str, Any]:
-        fn = effective_handlers.get(desk_name)
+        admission = await asyncio.to_thread(check_quota_admission, db, desk_name)
+        if not admission["allowed"]:
+            return {"agent": desk_name, "status": "quota_deferred", "reason": admission["reason"]}
+
+        if handlers is None:
+            has_work = await asyncio.to_thread(_has_pending_desk_work, db, desk_name)
+            if not has_work:
+                in_cd, remaining = await asyncio.to_thread(is_in_autonomous_cooldown, db, desk_name)
+                if in_cd:
+                    return {"agent": desk_name, "status": "cooldown", "cooldownRemaining": remaining}
+
+            async with sem:
+                mission_title = f"Equipe Viva · {TEAM_ROSTER[desk_name]['role']}"
+                await asyncio.to_thread(
+                    set_agent_desk_state,
+                    db,
+                    desk_name,
+                    "trabalhando",
+                    ticket_id=f"living-{desk_name}",
+                    ticket_title=mission_title,
+                    stage="equipe_viva",
+                )
+                try:
+                    return await run_desk_dispatch(
+                        db,
+                        office,
+                        sandbox,
+                        desk_name,
+                        llm_executor=llm_executor,
+                    )
+                finally:
+                    await asyncio.to_thread(
+                        set_agent_desk_state,
+                        db,
+                        desk_name,
+                        "livre",
+                        ticket_id="",
+                        ticket_title="",
+                        stage="",
+                    )
+
+        fn = handlers.get(desk_name)
         if fn is None:
             return {"agent": desk_name, "status": "skipped"}
         async with sem:

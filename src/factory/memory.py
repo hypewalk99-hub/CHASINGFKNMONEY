@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import aiosqlite
@@ -21,6 +21,17 @@ from google.adk.sessions import Session
 from google.genai import types
 
 from .db import SQLITE_TIMEOUT
+from .memory_hybrid import (
+    CrossEncoderReranker,
+    ONNXCPUEmbedder,
+    compute_exponential_decay,
+    ensure_stage1_vec_table,
+    fuse_rrf_with_consensus,
+    parse_iso_timestamp,
+    safe_fts5_or_query,
+    two_stage_vec_search,
+    upsert_stage1_vector,
+)
 
 
 TIMELINE_MARKER = "<!-- timeline -->"
@@ -33,11 +44,16 @@ _UNAVAILABLE_LOCAL_MODELS: set[str] = set()
 
 
 def _encode_local_embedding(model_name: str, text: str) -> list[float] | None:
-    """Executa o modelo local dentro do worker, sem carregar pesos no processo web."""
+    """Executa o modelo local em CPU (prioriza ONNX/FastEmbed leve, fallback SentenceTransformer)."""
     if model_name in _UNAVAILABLE_LOCAL_MODELS:
         return None
     model = _LOCAL_MODELS.get(model_name)
     if model is None:
+        onnx_emb = ONNXCPUEmbedder(model_name)
+        vec = onnx_emb.encode(text)
+        if vec is not None:
+            _LOCAL_MODELS[model_name] = onnx_emb
+            return vec
         try:
             from sentence_transformers import SentenceTransformer
 
@@ -47,6 +63,8 @@ def _encode_local_embedding(model_name: str, text: str) -> list[float] | None:
             _UNAVAILABLE_LOCAL_MODELS.add(model_name)
             return None
         _LOCAL_MODELS[model_name] = model
+    if isinstance(model, ONNXCPUEmbedder):
+        return model.encode(text)
     try:
         return model.encode(text).tolist()
     except (OSError, RuntimeError):
@@ -265,9 +283,15 @@ CREATE INDEX IF NOT EXISTS idx_memory_sources_hash ON factory_memory_sources(con
 
 
 class SQLiteMemoryService(BaseMemoryService):
-    def __init__(self, db_path: Path, vector_backend: VectorBackend | None = None):
+    def __init__(
+        self,
+        db_path: Path,
+        vector_backend: VectorBackend | None = None,
+        reranker: CrossEncoderReranker | None = None,
+    ):
         self.db_path = Path(db_path)
         self.vector_backend = vector_backend
+        self.reranker = reranker
 
     async def _initialize(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -428,9 +452,9 @@ class SQLiteMemoryService(BaseMemoryService):
         tokens = re.findall(r"\w+", query, flags=re.UNICODE)
         query_terms = {word.casefold() for word in tokens if word}
         query_wikilinks = {link.casefold() for link in extract_wikilinks(query)}
-        expression = " OR ".join(f'"{word}"' for word in tokens)
+        expression = safe_fts5_or_query(query)
 
-        candidates: dict[tuple[str, str], tuple[str, str, str, str, str]] = {}
+        candidates: dict[tuple[str, str], tuple[str, str, str, str, str, str]] = {}
         fts_ranks: dict[tuple[str, str], int] = {}
         vec_ranks: dict[tuple[str, str], int] = {}
 
@@ -471,22 +495,16 @@ class SQLiteMemoryService(BaseMemoryService):
                     vec_rank += 1
                     vec_ranks.setdefault(key, vec_rank)
 
-        scored: list[tuple[float, int, tuple[str, str, str, str, str]]] = []
-        for idx, (key, row) in enumerate(candidates.items()):
-            session_id, event_id, author, timestamp, content_json, body = row
-            score = 0.0
-            if key in fts_ranks:
-                score += rrf_score(fts_ranks[key], weight=1.0)
-            if key in vec_ranks:
-                score += rrf_score(vec_ranks[key], weight=1.0)
-
+        now_ts = datetime.now(timezone.utc).timestamp()
+        extra_scores: dict[tuple[str, str], float] = {}
+        for key, (_, _, _, timestamp, _, body) in candidates.items():
+            bonus = 0.0
             top, timeline = split_compiled_truth_and_timeline(body)
             if timeline and query_terms:
                 top_terms = {w.casefold() for w in re.findall(r"\w+", top, flags=re.UNICODE)}
                 overlap = len(query_terms & top_terms)
                 if overlap:
-                    score += (0.5 * (overlap / len(query_terms))) / _RRF_K
-
+                    bonus += (0.5 * (overlap / len(query_terms))) / _RRF_K
             doc_links = {link.casefold() for link in extract_wikilinks(body)}
             if doc_links:
                 link_hits = len(doc_links & query_wikilinks)
@@ -496,15 +514,26 @@ class SQLiteMemoryService(BaseMemoryService):
                         if any(term in link for term in query_terms)
                     )
                 if link_hits:
-                    score += (0.4 * min(link_hits, 3)) / _RRF_K
+                    bonus += (0.4 * min(link_hits, 3)) / _RRF_K
+            ts_ep = parse_iso_timestamp(timestamp)
+            if ts_ep is not None:
+                age_days = max(0.0, (now_ts - ts_ep) / 86400.0)
+                bonus += compute_exponential_decay(age_days)["score"] * 0.002
+            extra_scores[key] = bonus
 
-            scored.append((score, -idx, (session_id, event_id, author, timestamp, content_json)))
-
-        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        fused = fuse_rrf_with_consensus(fts_ranks, vec_ranks, rrf_k=_RRF_K, extra_scores=extra_scores)
+        ordered_rows = [candidates[item["key"]] for item in fused if item["key"] in candidates]
+        if self.reranker is not None and ordered_rows:
+            ordered_rows = await self.reranker.rerank(
+                query,
+                ordered_rows,
+                text_fn=lambda r: str(r[5]),
+                limit=10,
+            )
         return SearchMemoryResponse(memories=[
             MemoryEntry(id=event_id, author=author, timestamp=timestamp,
                         content=types.Content.model_validate_json(content_json))
-            for _, _, (_, event_id, author, timestamp, content_json) in scored[:10]
+            for _, event_id, author, timestamp, content_json, _ in ordered_rows[:10]
         ])
 
 
@@ -541,15 +570,22 @@ class CPUEmbedder:
 
 
 class SQLiteVecBackend:
-    """Camada opcional sqlite-vec; o embedder pode ser trocado por um determinístico."""
+    """Camada opcional sqlite-vec com quantização `int8`/`binary` em 2 estágios e fallback float32."""
 
     def __init__(self, db_path: Path, embedder: Callable[[str], Sequence[float]] | None = None,
-                 dimensions: int = 384):
+                 dimensions: int = 384, *, precision: str = "float",
+                 rerank: bool = True, rerank_depth: int = 40):
         if dimensions < 1:
             raise ValueError("A dimensão do vetor deve ser positiva.")
+        if precision not in {"float", "int8", "binary"}:
+            raise ValueError(f"precision inválida: {precision!r}")
         self.db_path = Path(db_path)
         self.embedder = embedder if embedder is not None else CPUEmbedder()
         self.dimensions = dimensions
+        self.precision = precision
+        self.rerank = rerank
+        self.rerank_depth = max(10, int(rerank_depth))
+        self.active_stage1_precision = "float"
 
     async def _encode(self, text: str) -> Sequence[float] | None:
         async_encoder = getattr(self.embedder, "encode_async", None)
@@ -575,6 +611,7 @@ class SQLiteVecBackend:
             )""")
             db.execute(f"""CREATE VIRTUAL TABLE IF NOT EXISTS factory_vectors
                 USING vec0(embedding FLOAT[{self.dimensions}])""")
+            self.active_stage1_precision = ensure_stage1_vec_table(db, self.precision, self.dimensions)
             return db
         except (sqlite3.Error, OSError):
             db.close()
@@ -606,6 +643,7 @@ class SQLiteVecBackend:
             db.execute("DELETE FROM factory_vectors WHERE rowid=?", (key,))
             db.execute("INSERT INTO factory_vectors(rowid,embedding) VALUES (?,?)",
                        (key, sqlite_vec.serialize_float32(vector)))
+            upsert_stage1_vector(db, int(key), vector, self.active_stage1_precision)
 
     async def search(self, *, app_name: str, user_id: str,
                      query: str) -> list[tuple[str, str]]:
@@ -616,8 +654,6 @@ class SQLiteVecBackend:
 
     def _search(self, app_name: str, user_id: str,
                 vector: Sequence[float]) -> list[tuple[str, str]]:
-        import sqlite_vec
-
         vector = list(vector)
         if len(vector) != self.dimensions:
             raise ValueError("Dimensão inesperada do embedding.")
@@ -625,10 +661,13 @@ class SQLiteVecBackend:
             count = db.execute("SELECT count(*) FROM factory_vector_keys").fetchone()[0]
             if not count:
                 return []
-            return db.execute(
-                """SELECT k.session_id,k.event_id FROM factory_vectors v
-                   JOIN factory_vector_keys k ON k.id=v.rowid
-                   WHERE v.embedding MATCH ? AND k=? AND k.app_name=? AND k.user_id=?
-                   ORDER BY v.distance LIMIT 10""",
-                (sqlite_vec.serialize_float32(vector), count, app_name, user_id),
-            ).fetchall()
+            return two_stage_vec_search(
+                db,
+                app_name=app_name,
+                user_id=user_id,
+                vector=vector,
+                precision=self.active_stage1_precision,
+                count=int(count),
+                rerank=self.rerank,
+                rerank_depth=self.rerank_depth,
+            )

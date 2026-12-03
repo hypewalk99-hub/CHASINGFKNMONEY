@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from . import agent_memory as _am
+from .memory_hybrid import search_hybrid_facts
 
 _REL_HOJE_RE = re.compile(r"\bhoje\b(?!\s+em\s+dia\b)", re.IGNORECASE)
 _REL_ONTEM_RE = re.compile(r"\bontem\b", re.IGNORECASE)
@@ -407,13 +408,16 @@ def recall_agent_facts(
     *,
     include_holding: bool = True,
     as_of: str | None = None,
+    query: str | None = None,
     tags: Sequence[str] | str | None = None,
     tag_match_mode: Literal["any", "all"] = "any",
     start_datetime: str | None = None,
     end_datetime: str | None = None,
+    apply_decay: bool = True,
+    vector_scores: Mapping[int, float] | None = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """Recupera fatos temporais válidos filtrados por tags (`any`/`all`) e janela temporal."""
+    """Recupera fatos temporais com suporte híbrido FTS5 + RRF (consensus boost) + decaimento exponencial."""
     norm_scope = _am.normalize_memory_scope(scope)
     if tag_match_mode not in {"any", "all"}:
         raise ValueError(f"tag_match_mode inválido: {tag_match_mode!r}")
@@ -430,14 +434,14 @@ def recall_agent_facts(
         scopes.append("holding")
     placeholders = ", ".join("?" for _ in scopes)
     safe_limit = max(1, min(int(limit or 20), 100))
-    sql_limit = 500 if want_tags else safe_limit
+    has_query = bool((query or "").strip())
+    sql_limit = 500 if (want_tags or has_query or apply_decay) else safe_limit
 
-    where_parts = [
-        f"agent_scope IN ({placeholders})",
-        "valid_from <= ?",
-        "(valid_to IS NULL OR valid_to > ?)",
-    ]
-    params: list[Any] = [*scopes, check_at, check_at]
+    where_parts = [f"agent_scope IN ({placeholders})"]
+    params: list[Any] = [*scopes]
+    if not has_query:
+        where_parts.extend(["valid_from <= ?", "(valid_to IS NULL OR valid_to > ?)"])
+        params.extend([check_at, check_at])
     if start_iso is not None:
         where_parts.append("created_at >= ?")
         params.append(start_iso)
@@ -445,6 +449,7 @@ def recall_agent_facts(
         where_parts.append("created_at <= ?")
         params.append(end_iso)
 
+    now_dt = _parse_iso_dt(check_at)
     with closing(conn):
         if "agent_memory_entries" not in _am._existing_tables(conn):
             return []
@@ -457,18 +462,29 @@ def recall_agent_facts(
             (*params, sql_limit),
         ).fetchall()
 
-    items: list[dict[str, Any]] = []
-    for row in rows:
-        item = _am._serialize_fact_row(row)
         if want_tags:
-            fact_tags = set(item["tags"])
-            matched = bool(fact_tags & want_tags) if tag_match_mode == "any" else want_tags.issubset(fact_tags)
-            if not matched:
-                continue
-        items.append(item)
-        if len(items) >= safe_limit:
-            break
-    return items
+            tag_filtered = []
+            for row in rows:
+                fact_tags = set(_am._parse_tags_json(row["tags_json"]) if "tags_json" in set(row.keys()) else [])
+                matched = bool(fact_tags & want_tags) if tag_match_mode == "any" else want_tags.issubset(fact_tags)
+                if matched:
+                    tag_filtered.append(row)
+            rows = tag_filtered
+
+        if has_query or apply_decay:
+            ranked = search_hybrid_facts(
+                conn,
+                rows,
+                query=query,
+                as_of=check_at,
+                now_ts=now_dt.timestamp(),
+                limit=safe_limit,
+                apply_decay=apply_decay,
+                vector_scores=vector_scores,
+            )
+            return [{**_am._serialize_fact_row(r), **meta} for r, meta in ranked]
+
+    return [_am._serialize_fact_row(row) for row in rows[:safe_limit]]
 
 
 def render_core_memory_prompt(db_path: Path, agent_name: str) -> str:

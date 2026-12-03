@@ -167,6 +167,26 @@ CREATE TABLE IF NOT EXISTS agent_memory_sleeptime_state (
     last_run_at TEXT,
     last_status TEXT NOT NULL DEFAULT 'idle'
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS agent_memory_facts_fts
+USING fts5(fact, fact_key, tags_json, content='agent_memory_entries', content_rowid='id');
+
+CREATE TRIGGER IF NOT EXISTS agent_memory_facts_ai AFTER INSERT ON agent_memory_entries BEGIN
+    INSERT INTO agent_memory_facts_fts(rowid, fact, fact_key, tags_json)
+    VALUES (new.id, new.fact, new.fact_key, new.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS agent_memory_facts_ad AFTER DELETE ON agent_memory_entries BEGIN
+    INSERT INTO agent_memory_facts_fts(agent_memory_facts_fts, rowid, fact, fact_key, tags_json)
+    VALUES ('delete', old.id, old.fact, old.fact_key, old.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS agent_memory_facts_au AFTER UPDATE ON agent_memory_entries BEGIN
+    INSERT INTO agent_memory_facts_fts(agent_memory_facts_fts, rowid, fact, fact_key, tags_json)
+    VALUES ('delete', old.id, old.fact, old.fact_key, old.tags_json);
+    INSERT INTO agent_memory_facts_fts(rowid, fact, fact_key, tags_json)
+    VALUES (new.id, new.fact, new.fact_key, new.tags_json);
+END;
 """
 
 
@@ -190,6 +210,11 @@ def _ensure_memory_columns(conn: sqlite3.Connection) -> None:
     entry_cols = _table_columns(conn, "agent_memory_entries")
     if "tags_json" not in entry_cols:
         conn.execute("ALTER TABLE agent_memory_entries ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
+    fts_row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_facts_fts'"
+    ).fetchone()
+    if fts_row is not None:
+        conn.execute("INSERT INTO agent_memory_facts_fts(agent_memory_facts_fts) VALUES ('rebuild')")
 
 
 def _open_wal(db_path: Path) -> sqlite3.Connection:

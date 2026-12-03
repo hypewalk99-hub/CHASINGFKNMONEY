@@ -1,0 +1,263 @@
+import { useEffect, useRef } from 'react'
+import { Maximize2, Moon, Sun, SunMoon, ZoomIn, ZoomOut } from 'lucide-react'
+import type {
+  Approval,
+  OfficeActiveTicket,
+  OfficeDesk,
+  OfficeHandoff,
+  OfficeRelayStatus,
+} from '../api/client'
+import { SoundBoard } from './audio/board'
+import { DEFAULT_SOUND_SETTINGS } from './audio/scheduler'
+import { buildOfficeSnapshot, OFFICE_PIPELINE_DESKS } from './factoryBridge'
+import { createOfficeWorld, type DaylightMode, type OfficeWorldApi } from './world'
+
+interface OfficeCanvas2DProps {
+  desks: OfficeDesk[]
+  handoffs: OfficeHandoff[]
+  activeTicket: OfficeActiveTicket | null
+  relay: OfficeRelayStatus | null
+  approvals: Approval[]
+  selectedAgent: string | null
+  onSelectAgent: (agentName: string | null) => void
+  soundEnabled: boolean
+  notificationsEnabled: boolean
+  streamError?: string | null
+  daylightMode: DaylightMode
+  onDaylightModeChange: (mode: DaylightMode) => void
+}
+
+export function OfficeCanvas2D({
+  desks,
+  handoffs,
+  activeTicket,
+  relay,
+  approvals,
+  selectedAgent,
+  onSelectAgent,
+  soundEnabled,
+  notificationsEnabled,
+  streamError,
+  daylightMode,
+  onDaylightModeChange,
+}: OfficeCanvas2DProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const worldRef = useRef<OfficeWorldApi | null>(null)
+  const soundBoardRef = useRef<SoundBoard | null>(null)
+  const revRef = useRef(0)
+  const prevWaitingRef = useRef<Set<string>>(new Set())
+  const prevCyclesRef = useRef<number | null>(null)
+  const onSelectRef = useRef(onSelectAgent)
+  onSelectRef.current = onSelectAgent
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+
+    const board = new SoundBoard()
+    board.configure(soundEnabled, DEFAULT_SOUND_SETTINGS)
+    soundBoardRef.current = board
+
+    const world = createOfficeWorld(canvas, {
+      showNames: true,
+      bubbles: 'important',
+      liveliness: 'lively',
+      dayNight: daylightMode !== 'day',
+      daylight: daylightMode,
+      theme: 'none',
+    })
+    worldRef.current = world
+
+    const offSelect = world.onSelect((sel) => {
+      onSelectRef.current(sel?.type === 'agent' ? sel.id : null)
+    })
+
+    const offSound = world.onSound?.((cue) => {
+      board.play(cue.kind, cue)
+    })
+
+    const unlockAudio = () => {
+      void board.unlock()
+    }
+    canvas.addEventListener('pointerdown', unlockAudio, { passive: true })
+
+    return () => {
+      canvas.removeEventListener('pointerdown', unlockAudio)
+      offSound?.()
+      offSelect()
+      world.destroy()
+      worldRef.current = null
+      soundBoardRef.current = null
+    }
+    // Inicializa uma única vez ao montar o canvas
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    const board = soundBoardRef.current
+    if (!board) return
+    board.configure(soundEnabled, DEFAULT_SOUND_SETTINGS)
+    if (soundEnabled) void board.unlock()
+  }, [soundEnabled])
+
+  useEffect(() => {
+    worldRef.current?.setOptions({
+      dayNight: daylightMode !== 'day',
+      daylight: daylightMode,
+    })
+  }, [daylightMode])
+
+  useEffect(() => {
+    const world = worldRef.current
+    if (!world) return
+    const currentSel = world.getSelection()
+    const currentId = currentSel?.type === 'agent' ? currentSel.id : null
+    if (selectedAgent !== currentId) {
+      world.select(selectedAgent ? { type: 'agent', id: selectedAgent } : null, {
+        focus: Boolean(selectedAgent),
+      })
+    }
+  }, [selectedAgent])
+
+  useEffect(() => {
+    const world = worldRef.current
+    if (!world) return
+    revRef.current += 1
+    const snapshot = buildOfficeSnapshot({
+      desks,
+      handoffs,
+      activeTicket,
+      relay,
+      approvals,
+      streamError,
+      rev: revRef.current,
+    })
+    world.applySnapshot(snapshot)
+
+    // Detecta novos agentes aguardando aprovação para chime + notificação opcional
+    const waitingNow = new Set(
+      snapshot.agents.filter((a) => a.status === 'waiting').map((a) => a.id),
+    )
+    const newlyWaiting = [...waitingNow].filter((id) => !prevWaitingRef.current.has(id))
+    prevWaitingRef.current = waitingNow
+
+    if (newlyWaiting.length > 0) {
+      if (soundEnabled) {
+        soundBoardRef.current?.play('chime', { gain: 0.9 })
+      }
+      if (
+        notificationsEnabled &&
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted'
+      ) {
+        const who = snapshot.agents.find((a) => a.id === newlyWaiting[0])
+        try {
+          new Notification('Holding Cockpit — Aprovação necessária', {
+            body: who
+              ? `${who.name}: ${who.waitingFor || 'Aguardando sua decisão.'}`
+              : 'Um agente aguarda sua aprovação no Escritório.',
+          })
+        } catch {
+          // Navegador pode restringir Notification em contextos específicos
+        }
+      }
+    }
+
+    // Celebração sutil quando um ciclo conclui sem erro
+    const completed = relay?.cyclesCompleted ?? 0
+    if (
+      prevCyclesRef.current !== null &&
+      completed > prevCyclesRef.current &&
+      relay?.lastStatus !== 'error'
+    ) {
+      const winner =
+        handoffs[0]?.fromAgent &&
+        (OFFICE_PIPELINE_DESKS as readonly string[]).includes(handoffs[0].fromAgent)
+          ? handoffs[0].fromAgent
+          : 'revisor'
+      world.celebrateAgent(winner)
+      if (soundEnabled) soundBoardRef.current?.play('pop', { gain: 0.7 })
+    }
+    prevCyclesRef.current = completed
+  }, [desks, handoffs, activeTicket, relay, approvals, streamError, soundEnabled, notificationsEnabled])
+
+  const cycleDaylight = () => {
+    const order: DaylightMode[] = ['auto', 'day', 'night']
+    const next = order[(order.indexOf(daylightMode) + 1) % order.length]
+    onDaylightModeChange(next)
+  }
+
+  return (
+    <div className="relative w-full h-[540px] rounded-xl overflow-hidden border border-[#344054] bg-[#0C111D] select-none">
+      <canvas ref={canvasRef} className="w-full h-full block" />
+
+      {/* Controles de câmera e iluminação */}
+      <div className="absolute bottom-3 right-3 flex items-center gap-1.5 bg-[#0C111D]/85 backdrop-blur-sm border border-[#344054] rounded-lg p-1 shadow-lg">
+        <button
+          type="button"
+          onClick={() => worldRef.current?.zoomBy(1.35)}
+          title="Aproximar (+)"
+          className="p-1.5 rounded text-[#D0D5DD] hover:bg-[#1e2d3d] hover:text-[#F9FAFB] cursor-pointer"
+        >
+          <ZoomIn className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => worldRef.current?.zoomBy(0.74)}
+          title="Afastar (-)"
+          className="p-1.5 rounded text-[#D0D5DD] hover:bg-[#1e2d3d] hover:text-[#F9FAFB] cursor-pointer"
+        >
+          <ZoomOut className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => worldRef.current?.overview()}
+          title="Enquadrar escritório (0)"
+          className="p-1.5 rounded text-[#D0D5DD] hover:bg-[#1e2d3d] hover:text-[#F9FAFB] cursor-pointer"
+        >
+          <Maximize2 className="w-4 h-4" />
+        </button>
+        <div className="w-px h-4 bg-[#344054]" />
+        <button
+          type="button"
+          onClick={cycleDaylight}
+          title={`Iluminação: ${daylightMode === 'auto' ? 'Automática' : daylightMode === 'day' ? 'Sempre dia' : 'Sempre noite'}`}
+          className="flex items-center gap-1 px-2 py-1 rounded text-xs text-[#D0D5DD] hover:bg-[#1e2d3d] hover:text-[#F9FAFB] cursor-pointer"
+        >
+          {daylightMode === 'day' ? (
+            <Sun className="w-3.5 h-3.5 text-amber-300" />
+          ) : daylightMode === 'night' ? (
+            <Moon className="w-3.5 h-3.5 text-sky-300" />
+          ) : (
+            <SunMoon className="w-3.5 h-3.5 text-[#00FFA7]" />
+          )}
+          <span className="hidden sm:inline">
+            {daylightMode === 'auto' ? 'Auto' : daylightMode === 'day' ? 'Dia' : 'Noite'}
+          </span>
+        </button>
+      </div>
+
+      {/* Legenda compacta */}
+      <div className="absolute bottom-3 left-3 hidden sm:flex flex-wrap items-center gap-2.5 bg-[#0C111D]/85 backdrop-blur-sm border border-[#344054] rounded-lg px-2.5 py-1.5 text-[11px] text-[#D0D5DD]">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#00FFA7]" /> Trabalhando
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#ffcf4a]" /> Aprovação
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-sky-400" /> Revisão
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-amber-500" /> Devolvido
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-red-500" /> Erro
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-slate-400" /> Livre (lounge/copa)
+        </span>
+      </div>
+    </div>
+  )
+}

@@ -9,8 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..agent_memory import AGENT_SKILL_WALLET, normalize_memory_agent
+from ..context_pressure import compute_desks_context_pressure
 from ..llm import MODEL_ALIASES
 from ..secrets_scanner import mask_secrets
+from ..task_watchdog import inspect_stalled_runs
 from ..telemetry_budget import alias_cooldown_active, open_model_usage
 from ..ticket_inbox import (
     OFFICE_DESK_ROLES,
@@ -383,6 +385,7 @@ def _office_metrics(
 
     total_aliases = len(MODEL_ALIASES)
     healthy_aliases = max(0, total_aliases - len(cooldown_aliases))
+    stalled_runs = inspect_stalled_runs(db_path, now=ts)
     return {
         "powerStatus": power_status,
         "activePercentLastHour": active_percent,
@@ -393,6 +396,7 @@ def _office_metrics(
         "activeSkillsToday": len(active_skills),
         "totalSkills": total_skills,
         "waitWallMsToday": wait_wall_ms_today,
+        "stalledRuns": stalled_runs,
         "hourlyActivity": [
             {
                 "hour": h,
@@ -481,6 +485,14 @@ def _office_snapshot(db_path: Path, *, root: Path | None = None, handoff_limit: 
     metrics = _office_metrics(
         db_path, root=root, now=now, active_ticket=active_ticket, relay=relay
     )
+    pressure_by_desk, pressure_summary = compute_desks_context_pressure(
+        db_path, desks, root=root, now=now
+    )
+    for desk in desks:
+        agent_key = desk["agentName"]
+        if agent_key in pressure_by_desk:
+            desk["contextPressure"] = pressure_by_desk[agent_key]
+    metrics["contextPressure"] = pressure_summary
     return {
         "desks": desks,
         "handoffs": handoffs,

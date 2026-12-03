@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS office_runtime_control (
     cadence_mode TEXT NOT NULL DEFAULT 'normal' CHECK (cadence_mode IN ('economico', 'normal', 'turbo')),
     max_parallel_tickets INTEGER NOT NULL DEFAULT 1 CHECK (max_parallel_tickets IN (1, 2, 3)),
     living_team_mode INTEGER NOT NULL DEFAULT 0 CHECK (living_team_mode IN (0, 1)),
+    idle_streak INTEGER NOT NULL DEFAULT 0,
+    last_ceo_interaction_at REAL NOT NULL DEFAULT 0.0,
     pause_reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
@@ -90,7 +92,23 @@ def _open_wal(db_path: Path) -> sqlite3.Connection:
         conn.execute(
             "ALTER TABLE office_runtime_control ADD COLUMN living_team_mode INTEGER NOT NULL DEFAULT 0"
         )
+    if "idle_streak" not in cols:
+        conn.execute(
+            "ALTER TABLE office_runtime_control ADD COLUMN idle_streak INTEGER NOT NULL DEFAULT 0"
+        )
+    if "last_ceo_interaction_at" not in cols:
+        conn.execute(
+            "ALTER TABLE office_runtime_control ADD COLUMN last_ceo_interaction_at REAL NOT NULL DEFAULT 0.0"
+        )
     return conn
+
+
+def compute_idle_backoff_delay(base_delay: float, idle_streak: int, max_delay: float) -> float:
+    """Calcula espera exponencial limitada em ociosidade: min(maxDelay, baseDelay * 2**min(idleStreak, 4))."""
+    base = max(0.5, float(base_delay))
+    ceiling = max(base, float(max_delay))
+    exponent = min(max(0, int(idle_streak)), 4)
+    return min(ceiling, base * (2 ** exponent))
 
 
 def _open_ro(db_path: Path) -> sqlite3.Connection | None:
@@ -244,6 +262,8 @@ def get_office_control(
     cadence_mode = "normal"
     max_parallel = 1
     living_team_mode = False
+    idle_streak = 0
+    last_ceo_interaction_at = 0.0
     updated_at: str | None = None
     conn = _open_ro(db_path)
     if conn is not None:
@@ -260,6 +280,12 @@ def get_office_control(
                     raw_parallel = row["max_parallel_tickets"] if "max_parallel_tickets" in row_keys else 1
                     max_parallel = int(raw_parallel) if raw_parallel in MAX_PARALLEL_TICKETS_CHOICES else 1
                     living_team_mode = bool(row["living_team_mode"]) if "living_team_mode" in row_keys else False
+                    idle_streak = max(0, int(row["idle_streak"])) if "idle_streak" in row_keys else 0
+                    last_ceo_interaction_at = (
+                        float(row["last_ceo_interaction_at"] or 0.0)
+                        if "last_ceo_interaction_at" in row_keys
+                        else 0.0
+                    )
                     updated_at = row["updated_at"] or None
     return {
         "paused": paused,
@@ -269,10 +295,61 @@ def get_office_control(
         "cadenceSeconds": int(cadence_cooldown_seconds(cadence_mode)),
         "maxParallelTickets": max_parallel,
         "livingTeamMode": living_team_mode,
+        "idleStreak": idle_streak,
+        "lastCeoInteractionAt": last_ceo_interaction_at,
         "effectivePriorities": list(resolve_effective_priorities(soul, focus_mode)),
         "updatedAt": updated_at,
         "quarantines": list_quarantined_targets(db_path, now=now),
     }
+
+
+def reset_idle_backoff(db_path: Path, *, now: float | None = None) -> dict[str, Any]:
+    """Zera `idle_streak` quando surge tarefa ou interação do CEO."""
+    ts = time.time() if now is None else float(now)
+    iso = _iso_from_epoch(ts)
+    with closing(_open_wal(db_path)) as conn, conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO office_runtime_control
+               (id, dedupe_key, paused, focus_mode, cadence_mode, max_parallel_tickets, living_team_mode, idle_streak, last_ceo_interaction_at, pause_reason, updated_at)
+               VALUES (1, 'office_control_singleton', 0, 'balanced', 'normal', 1, 0, 0, ?, '', ?)""",
+            (ts, iso),
+        )
+        conn.execute(
+            """UPDATE office_runtime_control
+               SET idle_streak = 0, last_ceo_interaction_at = ?, updated_at = ?
+               WHERE id = 1""",
+            (ts, iso),
+        )
+    return {"idleStreak": 0, "lastCeoInteractionAt": ts}
+
+
+def step_idle_backoff(
+    db_path: Path,
+    *,
+    had_activity: bool,
+    base_delay: float,
+    max_delay: float = 300.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Atualiza `idle_streak` (zera em atividade, incrementa em ociosidade) e retorna próximo atraso."""
+    ts = time.time() if now is None else float(now)
+    iso = _iso_from_epoch(ts)
+    with closing(_open_wal(db_path)) as conn, conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO office_runtime_control
+               (id, dedupe_key, paused, focus_mode, cadence_mode, max_parallel_tickets, living_team_mode, idle_streak, last_ceo_interaction_at, pause_reason, updated_at)
+               VALUES (1, 'office_control_singleton', 0, 'balanced', 'normal', 1, 0, 0, 0.0, '', ?)""",
+            (iso,),
+        )
+        row = conn.execute("SELECT idle_streak FROM office_runtime_control WHERE id = 1").fetchone()
+        cur_streak = max(0, int(row["idle_streak"])) if row is not None else 0
+        next_streak = 0 if had_activity else cur_streak + 1
+        conn.execute(
+            "UPDATE office_runtime_control SET idle_streak = ?, updated_at = ? WHERE id = 1",
+            (next_streak, iso),
+        )
+    delay = compute_idle_backoff_delay(base_delay, next_streak, max_delay)
+    return {"idleStreak": next_streak, "nextDelaySeconds": round(delay, 2), "hadActivity": had_activity}
 
 
 def set_office_control(
@@ -330,9 +407,12 @@ def set_office_control(
             new_reason = str(row["pause_reason"])
         conn.execute(
             """UPDATE office_runtime_control
-               SET paused = ?, focus_mode = ?, cadence_mode = ?, max_parallel_tickets = ?, living_team_mode = ?, pause_reason = ?, updated_at = ?
+               SET paused = ?, focus_mode = ?, cadence_mode = ?, max_parallel_tickets = ?, living_team_mode = ?,
+                   idle_streak = CASE WHEN ? = 1 THEN idle_streak ELSE 0 END,
+                   last_ceo_interaction_at = ?,
+                   pause_reason = ?, updated_at = ?
                WHERE id = 1""",
-            (new_paused, new_focus, new_cadence, new_parallel, new_living, new_reason, iso),
+            (new_paused, new_focus, new_cadence, new_parallel, new_living, new_paused, ts, new_reason, iso),
         )
 
     if paused is True:

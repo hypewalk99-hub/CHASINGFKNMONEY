@@ -25,6 +25,23 @@ CREATE TABLE IF NOT EXISTS office_task_watchdogs (
     last_triggered_at REAL NOT NULL,
     last_triggered_at_iso TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS office_stall_heal_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('healthy', 'stalled', 'healed')),
+    evidence_age_ms INTEGER NOT NULL DEFAULT 0,
+    lock_age_ms INTEGER NOT NULL DEFAULT 0,
+    action_taken TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    created_at_iso TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stall_heal_created
+    ON office_stall_heal_audit(created_at DESC, id DESC);
 """
 
 
@@ -210,3 +227,240 @@ def scan_stalled_delegated_tasks(
         "alreadyReviewed": already_reviewed,
         "liveSkipped": live_skipped,
     }
+
+
+def _collect_run_candidates(
+    conn: sqlite3.Connection,
+    ts: float,
+    *,
+    evidence_max_age_ms: int,
+    lock_max_age_ms: int,
+) -> list[dict[str, Any]]:
+    tables = {
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    latest_evidence_by_agent: dict[str, float] = {}
+    if "office_handoffs" in tables:
+        for row in conn.execute(
+            "SELECT from_agent, MAX(created_at) AS ts FROM office_handoffs GROUP BY from_agent"
+        ).fetchall():
+            if row["ts"] is not None:
+                latest_evidence_by_agent[str(row["from_agent"]).casefold()] = float(row["ts"])
+
+    items: list[dict[str, Any]] = []
+    if "panel_tasks" in tables:
+        rows = conn.execute(
+            "SELECT id, assigned_agent, locked_by, locked_at, updated_at, created_at FROM panel_tasks WHERE status = 'in_progress' AND locked_by IS NOT NULL AND locked_by != ''"
+        ).fetchall()
+        for row in rows:
+            agent = str(row["assigned_agent"] or "").strip().casefold()
+            lock_ep = _parse_iso_epoch(str(row["locked_at"] or "")) or _parse_iso_epoch(str(row["updated_at"] or "")) or ts
+            ev_ep = max(
+                _parse_iso_epoch(str(row["updated_at"] or row["created_at"] or "")) or lock_ep,
+                latest_evidence_by_agent.get(agent, 0.0),
+            )
+            lock_age_ms = max(0, int(round((ts - lock_ep) * 1000.0)))
+            ev_age_ms = max(0, int(round((ts - ev_ep) * 1000.0)))
+            stalled = ev_age_ms > evidence_max_age_ms or lock_age_ms > lock_max_age_ms
+            items.append(
+                {
+                    "targetType": "panel_task",
+                    "targetId": str(row["id"]),
+                    "agentName": agent,
+                    "lockedBy": str(row["locked_by"]),
+                    "evidenceAgeMs": ev_age_ms,
+                    "lockAgeMs": lock_age_ms,
+                    "stalled": stalled,
+                    "status": "stalled" if stalled else "healthy",
+                }
+            )
+
+    if "collaboration_hall_cards" in tables:
+        for row in conn.execute(
+            "SELECT card_key, locked_by, locked_at, updated_at FROM collaboration_hall_cards WHERE locked_by IS NOT NULL AND locked_by != ''"
+        ).fetchall():
+            agent = str(row["locked_by"] or "").strip().casefold()
+            lock_ep = float(row["locked_at"] or row["updated_at"] or ts)
+            ev_ep = max(float(row["updated_at"] or lock_ep), latest_evidence_by_agent.get(agent, 0.0))
+            lock_age_ms = max(0, int(round((ts - lock_ep) * 1000.0)))
+            ev_age_ms = max(0, int(round((ts - ev_ep) * 1000.0)))
+            stalled = ev_age_ms > evidence_max_age_ms or lock_age_ms > lock_max_age_ms
+            items.append(
+                {
+                    "targetType": "hall_card",
+                    "targetId": str(row["card_key"]),
+                    "agentName": agent,
+                    "lockedBy": agent,
+                    "evidenceAgeMs": ev_age_ms,
+                    "lockAgeMs": lock_age_ms,
+                    "stalled": stalled,
+                    "status": "stalled" if stalled else "healthy",
+                }
+            )
+
+    if "office_agent_states" in tables:
+        for row in conn.execute(
+            "SELECT agent_name, ticket_id, updated_at FROM office_agent_states WHERE status = 'trabalhando'"
+        ).fetchall():
+            agent = str(row["agent_name"] or "").strip().casefold()
+            upd_ep = float(row["updated_at"] or ts)
+            ev_ep = max(upd_ep, latest_evidence_by_agent.get(agent, 0.0))
+            lock_age_ms = max(0, int(round((ts - upd_ep) * 1000.0)))
+            ev_age_ms = max(0, int(round((ts - ev_ep) * 1000.0)))
+            stalled = ev_age_ms > evidence_max_age_ms or lock_age_ms > lock_max_age_ms
+            items.append(
+                {
+                    "targetType": "desk_state",
+                    "targetId": agent,
+                    "agentName": agent,
+                    "lockedBy": str(row["ticket_id"] or agent),
+                    "evidenceAgeMs": ev_age_ms,
+                    "lockAgeMs": lock_age_ms,
+                    "stalled": stalled,
+                    "status": "stalled" if stalled else "healthy",
+                }
+            )
+    return items
+
+
+def inspect_stalled_runs(
+    db_path: Path,
+    *,
+    evidence_max_age_seconds: float = 1800.0,
+    lock_max_age_seconds: float = 300.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Lê em modo somente leitura o estado de travamentos (`evidenceAgeMs` + `lockAgeMs`) para a UI."""
+    path = Path(db_path)
+    if not path.is_file():
+        return {"status": "healthy", "stalledCount": 0, "healedTodayCount": 0, "recentHeals": [], "runs": []}
+    ts = time.time() if now is None else float(now)
+    ev_ms = max(1, int(round(evidence_max_age_seconds * 1000.0)))
+    lk_ms = max(1, int(round(lock_max_age_seconds * 1000.0)))
+    today_prefix = datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=SQLITE_TIMEOUT)
+    conn.row_factory = sqlite3.Row
+    try:
+        candidates = _collect_run_candidates(conn, ts, evidence_max_age_ms=ev_ms, lock_max_age_ms=lk_ms)
+        stalled = [c for c in candidates if c["stalled"]]
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        healed_today = 0
+        recent_heals: list[dict[str, Any]] = []
+        if "office_stall_heal_audit" in tables:
+            row_cnt = conn.execute(
+                "SELECT COUNT(*) FROM office_stall_heal_audit WHERE status = 'healed' AND created_at_iso >= ?",
+                (today_prefix,),
+            ).fetchone()
+            healed_today = int(row_cnt[0] or 0) if row_cnt is not None else 0
+            for hrow in conn.execute(
+                "SELECT * FROM office_stall_heal_audit WHERE status = 'healed' ORDER BY id DESC LIMIT 10"
+            ).fetchall():
+                recent_heals.append(
+                    {
+                        "targetType": str(hrow["target_type"]),
+                        "targetId": mask_secrets(str(hrow["target_id"])),
+                        "agentName": mask_secrets(str(hrow["agent_name"])),
+                        "status": str(hrow["status"]),
+                        "evidenceAgeMs": int(hrow["evidence_age_ms"]),
+                        "lockAgeMs": int(hrow["lock_age_ms"]),
+                        "actionTaken": mask_secrets(str(hrow["action_taken"])),
+                        "createdAt": str(hrow["created_at_iso"]),
+                    }
+                )
+        return {
+            "status": "stalled" if stalled else "healthy",
+            "stalledCount": len(stalled),
+            "healedTodayCount": healed_today,
+            "recentHeals": recent_heals,
+            "runs": candidates,
+        }
+    finally:
+        conn.close()
+
+
+def scan_stalled_runs_and_heal(
+    db_path: Path,
+    *,
+    evidence_max_age_seconds: float = 1800.0,
+    lock_max_age_seconds: float = 300.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Combina `evidenceAgeMs` + `lockAgeMs`, libera locks órfãos e audita em `office_stall_heal_audit`."""
+    path = Path(db_path)
+    if not path.is_file():
+        return {"status": "healthy", "checked": 0, "stalledCount": 0, "healedCount": 0, "healed": [], "runs": []}
+    ts = time.time() if now is None else float(now)
+    iso = _iso_from_epoch(ts)
+    ev_ms = max(1, int(round(evidence_max_age_seconds * 1000.0)))
+    lk_ms = max(1, int(round(lock_max_age_seconds * 1000.0)))
+
+    with closing(_open_wal(path)) as conn, conn:
+        candidates = _collect_run_candidates(conn, ts, evidence_max_age_ms=ev_ms, lock_max_age_ms=lk_ms)
+        stalled = [c for c in candidates if c["stalled"]]
+        healed: list[dict[str, Any]] = []
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        for item in stalled:
+            ttype = item["targetType"]
+            tid = item["targetId"]
+            agent = item["agentName"]
+            action = ""
+            if ttype == "panel_task":
+                cur = conn.execute(
+                    "UPDATE panel_tasks SET status = 'todo', locked_by = NULL, locked_at = NULL, updated_at = ? WHERE id = ? AND status = 'in_progress'",
+                    (iso, tid),
+                )
+                if "agent_wakeups" in tables and item.get("lockedBy"):
+                    conn.execute(
+                        "UPDATE agent_wakeups SET status = 'failed', updated_at_epoch = ?, updated_at = ? WHERE run_id = ? AND status = 'running'",
+                        (ts, iso, item["lockedBy"]),
+                    )
+                action = "released_task_lock" if int(cur.rowcount or 0) > 0 else "checked"
+            elif ttype == "hall_card":
+                cur = conn.execute(
+                    "UPDATE collaboration_hall_cards SET locked_by = NULL, locked_at = NULL, locked_at_iso = '', stage = 'review', updated_at = ?, updated_at_iso = ? WHERE card_key = ? AND locked_by IS NOT NULL",
+                    (ts, iso, tid),
+                )
+                action = "released_hall_lock" if int(cur.rowcount or 0) > 0 else "checked"
+            elif ttype == "desk_state":
+                cur = conn.execute(
+                    "UPDATE office_agent_states SET status = 'livre', ticket_id = '', ticket_title = '', stage = '', updated_at = ?, updated_at_iso = ? WHERE agent_name = ? AND status = 'trabalhando'",
+                    (ts, iso, tid),
+                )
+                action = "reset_desk_to_livre" if int(cur.rowcount or 0) > 0 else "checked"
+
+            if action and action != "checked":
+                audit_key = f"heal:{ttype}:{tid}:{int(ts * 1000)}"
+                conn.execute(
+                    """INSERT OR IGNORE INTO office_stall_heal_audit
+                       (dedupe_key, target_type, target_id, agent_name, status, evidence_age_ms, lock_age_ms, action_taken, detail, created_at, created_at_iso)
+                       VALUES (?, ?, ?, ?, 'healed', ?, ?, ?, ?, ?, ?)""",
+                    (
+                        audit_key,
+                        ttype,
+                        tid,
+                        agent,
+                        int(item["evidenceAgeMs"]),
+                        int(item["lockAgeMs"]),
+                        action,
+                        f"evidenceAgeMs={item['evidenceAgeMs']} lockAgeMs={item['lockAgeMs']}",
+                        ts,
+                        iso,
+                    ),
+                )
+                healed.append({**item, "status": "healed", "actionTaken": action, "healedAt": iso})
+
+        return {
+            "status": "healed" if healed else ("stalled" if stalled else "healthy"),
+            "checked": len(candidates),
+            "stalledCount": len(stalled),
+            "healedCount": len(healed),
+            "healed": healed,
+            "runs": candidates,
+        }

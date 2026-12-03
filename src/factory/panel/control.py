@@ -23,6 +23,7 @@ from ..agent_memory import (
     recall_agent_facts,
     remember_fact,
     set_core_memory_block,
+    undo_core_memory_block,
 )
 from ..benchmark_eval import parse_skill_document
 from ..nightly_challenger import record_durable_lesson
@@ -54,16 +55,23 @@ class OfficeControlUpdate(BaseModel):
 
 class CoreMemoryBlockInput(BaseModel):
     blockKey: str = Field(min_length=2, max_length=40)
-    content: str = Field(max_length=2000)
+    content: str | None = Field(default=None, max_length=4000)
+    readOnly: bool | None = None
+    description: str | None = Field(default=None, max_length=300)
+    charLimit: int | None = Field(default=None, ge=100, le=4000)
 
 
 class AgentMemoryUpdateRequest(BaseModel):
     blockKey: str | None = Field(default=None, min_length=2, max_length=40)
-    content: str | None = Field(default=None, max_length=2000)
+    content: str | None = Field(default=None, max_length=4000)
+    readOnly: bool | None = None
+    description: str | None = Field(default=None, max_length=300)
+    charLimit: int | None = Field(default=None, ge=100, le=4000)
     blocks: list[CoreMemoryBlockInput] | None = None
     fact: str | None = Field(default=None, max_length=800)
     factKey: str | None = Field(default=None, max_length=80)
     scope: str | None = Field(default=None, max_length=40)
+    tags: list[str] | None = None
 
 
 class QuarantineRequest(BaseModel):
@@ -535,9 +543,32 @@ def register_control_routes(app: FastAPI, root: Path, database: Path) -> None:
             canon = normalize_memory_agent(agent_name)
             if body.blocks:
                 for blk in body.blocks:
-                    set_core_memory_block(database, canon, blk.blockKey, blk.content, updated_by="ceo")
-            elif body.blockKey is not None and body.content is not None:
-                set_core_memory_block(database, canon, body.blockKey, body.content, updated_by="ceo")
+                    set_core_memory_block(
+                        database,
+                        canon,
+                        blk.blockKey,
+                        blk.content,
+                        read_only=blk.readOnly,
+                        description=blk.description,
+                        char_limit=blk.charLimit,
+                        updated_by="ceo",
+                    )
+            elif body.blockKey is not None and (
+                body.content is not None
+                or body.readOnly is not None
+                or body.description is not None
+                or body.charLimit is not None
+            ):
+                set_core_memory_block(
+                    database,
+                    canon,
+                    body.blockKey,
+                    body.content,
+                    read_only=body.readOnly,
+                    description=body.description,
+                    char_limit=body.charLimit,
+                    updated_by="ceo",
+                )
             if body.fact is not None and body.fact.strip():
                 remember_fact(
                     database,
@@ -545,6 +576,7 @@ def register_control_routes(app: FastAPI, root: Path, database: Path) -> None:
                     scope=body.scope or canon,
                     trust_level="ceo_verified",
                     fact_key=body.factKey or "",
+                    tags=body.tags,
                     source="ceo_panel",
                 )
             return _agent_memory_payload(root, database, canon)
@@ -554,6 +586,26 @@ def register_control_routes(app: FastAPI, root: Path, database: Path) -> None:
         except ValueError as err:
             code = "AGENT_NOT_FOUND" if "Agente inválido" in str(err) else "INVALID_MEMORY_UPDATE"
             raise ApiError(404 if code == "AGENT_NOT_FOUND" else 400, code, str(err)) from err
+        except PermissionError as err:
+            raise ApiError(403, "MEMORY_PROTECTED", str(err)) from err
+
+    @app.post("/api/office/agents/{agent_name}/memory/{block_key}/undo")
+    async def undo_agent_memory_block_route(agent_name: str, block_key: str):
+        def _sync_undo() -> dict[str, Any]:
+            canon = normalize_memory_agent(agent_name)
+            undone = undo_core_memory_block(database, canon, block_key)
+            payload = _agent_memory_payload(root, database, canon)
+            payload["undone"] = undone
+            return payload
+
+        try:
+            return await asyncio.to_thread(_sync_undo)
+        except ValueError as err:
+            msg = str(err)
+            if "Agente inválido" in msg:
+                raise ApiError(404, "AGENT_NOT_FOUND", msg) from err
+            code = "NO_HISTORY_TO_UNDO" if "Nenhuma edição" in msg else "INVALID_MEMORY_UNDO"
+            raise ApiError(400, code, msg) from err
         except PermissionError as err:
             raise ApiError(403, "MEMORY_PROTECTED", str(err)) from err
 

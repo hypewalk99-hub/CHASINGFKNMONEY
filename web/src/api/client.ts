@@ -351,6 +351,12 @@ export interface AgentCoreMemoryBlock {
   agentName: string
   blockKey: string
   content: string
+  description?: string
+  readOnly?: boolean
+  charLimit?: number
+  charCount?: number
+  canUndo?: boolean
+  historyCount?: number
   updatedAt: string | null
   updatedBy: string
   isDefault: boolean
@@ -361,6 +367,7 @@ export interface AgentMemoryFact {
   agentScope: string
   factKey: string
   fact: string
+  tags?: string[]
   trustLevel: 'ceo_verified' | 'internal_tool' | 'untrusted_external' | string
   source: string
   validFrom: string
@@ -751,10 +758,20 @@ export const apiClient = {
     body: {
       blockKey?: string
       content?: string
-      blocks?: Array<{ blockKey: string; content: string }>
+      readOnly?: boolean
+      description?: string
+      charLimit?: number
+      blocks?: Array<{
+        blockKey: string
+        content?: string
+        readOnly?: boolean
+        description?: string
+        charLimit?: number
+      }>
       fact?: string
       factKey?: string
       scope?: string
+      tags?: string[]
     },
   ): Promise<AgentMemoryResponse> {
     return request<AgentMemoryResponse>(`/api/office/agents/${encodeURIComponent(agentName)}/memory`, {
@@ -762,6 +779,16 @@ export const apiClient = {
       requireToken: true,
       body: JSON.stringify(body),
     })
+  },
+
+  undoAgentMemoryBlock(agentName: string, blockKey: string): Promise<AgentMemoryResponse> {
+    return request<AgentMemoryResponse>(
+      `/api/office/agents/${encodeURIComponent(agentName)}/memory/${encodeURIComponent(blockKey)}/undo`,
+      {
+        method: 'POST',
+        requireToken: true,
+      },
+    )
   },
 
   getCapabilities(): Promise<{ capabilities: PromotedCapability[] }> {

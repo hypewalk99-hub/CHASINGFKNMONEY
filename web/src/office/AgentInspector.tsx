@@ -7,6 +7,7 @@ import {
   BrainCircuit,
   Code2,
   Cpu,
+  Lock,
   MessagesSquare,
   Plus,
   RotateCcw,
@@ -14,6 +15,8 @@ import {
   ShieldCheck,
   Sparkles,
   Ticket,
+  Undo2,
+  Unlock,
   X,
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
@@ -143,15 +146,73 @@ export function AgentInspector({
     setMemoryErr(null)
     setMemoryMsg(null)
     try {
-      const blocks = memoryData.coreBlocks.map((b) => ({
-        blockKey: b.blockKey,
-        content: draftBlocks[b.blockKey] ?? b.content,
-      }))
+      const blocks = memoryData.coreBlocks
+        .filter((b) => b.blockKey !== 'equipe')
+        .map((b) => ({
+          blockKey: b.blockKey,
+          content: draftBlocks[b.blockKey] ?? b.content,
+          readOnly: b.readOnly,
+        }))
       const updated = await apiClient.updateAgentMemory(agentName, { blocks })
       setMemoryData(updated)
+      const nextDraft: Record<string, string> = {}
+      for (const blk of updated.coreBlocks) {
+        nextDraft[blk.blockKey] = blk.content
+      }
+      setDraftBlocks(nextDraft)
       setMemoryMsg('Memória Nuclear salva!')
     } catch (err) {
       setMemoryErr(err instanceof Error ? err.message : 'Erro ao salvar memória.')
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  const toggleBlockReadOnly = async (blockKey: string, currentReadOnly: boolean) => {
+    if (!memoryData || memoryBusy || blockKey === 'equipe') return
+    setMemoryBusy(true)
+    setMemoryErr(null)
+    setMemoryMsg(null)
+    try {
+      const updated = await apiClient.updateAgentMemory(agentName, {
+        blockKey,
+        content: draftBlocks[blockKey],
+        readOnly: !currentReadOnly,
+      })
+      setMemoryData(updated)
+      const nextDraft: Record<string, string> = {}
+      for (const blk of updated.coreBlocks) {
+        nextDraft[blk.blockKey] = blk.content
+      }
+      setDraftBlocks(nextDraft)
+      setMemoryMsg(
+        !currentReadOnly
+          ? `Bloco '${blockKey}' travado em somente leitura para o agente.`
+          : `Bloco '${blockKey}' liberado para edição do agente.`,
+      )
+    } catch (err) {
+      setMemoryErr(err instanceof Error ? err.message : 'Erro ao alternar bloqueio do bloco.')
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  const undoCoreBlock = async (blockKey: string) => {
+    if (!memoryData || memoryBusy) return
+    setMemoryBusy(true)
+    setMemoryErr(null)
+    setMemoryMsg(null)
+    try {
+      const updated = await apiClient.undoAgentMemoryBlock(agentName, blockKey)
+      setMemoryData(updated)
+      const nextDraft: Record<string, string> = {}
+      for (const blk of updated.coreBlocks) {
+        nextDraft[blk.blockKey] = blk.content
+      }
+      setDraftBlocks(nextDraft)
+      setMemoryMsg(`Última edição de '${blockKey}' desfeita!`)
+    } catch (err) {
+      setMemoryErr(err instanceof Error ? err.message : 'Não há edição anterior para desfazer.')
     } finally {
       setMemoryBusy(false)
     }
@@ -301,26 +362,79 @@ export function AgentInspector({
                   {memoryBusy ? 'Salvando...' : 'Salvar Memória'}
                 </button>
               </div>
-              {(memoryData?.coreBlocks ?? []).map((blk) => (
-                <div key={blk.blockKey} className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px] text-[#98A2B3]">
-                    <span className="font-medium text-[#F9FAFB]">
-                      {BLOCK_LABELS[blk.blockKey] ?? blk.blockKey}
-                    </span>
-                    <span className="text-[10px]">
-                      {blk.isDefault ? 'padrão' : `por ${blk.updatedBy}`}
-                    </span>
+              {(memoryData?.coreBlocks ?? []).map((blk) => {
+                const draftVal = draftBlocks[blk.blockKey] ?? blk.content
+                const isEquipe = blk.blockKey === 'equipe'
+                const charLimit = blk.charLimit ?? 1200
+                const isReadOnly = Boolean(blk.readOnly || isEquipe)
+                return (
+                  <div key={blk.blockKey} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[#98A2B3]">
+                      <span className="font-medium text-[#F9FAFB] inline-flex items-center gap-1.5 min-w-0 truncate">
+                        {isReadOnly && <Lock className="w-3 h-3 text-amber-300 shrink-0" />}
+                        <span className="truncate">{BLOCK_LABELS[blk.blockKey] ?? blk.blockKey}</span>
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[10px] font-mono text-[#667085]">
+                          {draftVal.length}/{charLimit}
+                        </span>
+                        {blk.blockKey === 'foco_ceo' && (
+                          <button
+                            type="button"
+                            disabled={memoryBusy}
+                            onClick={() => void toggleBlockReadOnly(blk.blockKey, Boolean(blk.readOnly))}
+                            title={isReadOnly ? 'Destravar foco para o agente' : 'Travar foco como somente leitura para o agente'}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] cursor-pointer disabled:opacity-40 ${
+                              isReadOnly
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                : 'bg-[#182230] border-[#344054] text-[#98A2B3] hover:text-[#F9FAFB]'
+                            }`}
+                          >
+                            {isReadOnly ? <Unlock className="w-2.5 h-2.5" /> : <Lock className="w-2.5 h-2.5" />}
+                            {isReadOnly ? 'Travado' : 'Travar'}
+                          </button>
+                        )}
+                        {!isEquipe && (
+                          <button
+                            type="button"
+                            disabled={memoryBusy || !blk.canUndo}
+                            onClick={() => void undoCoreBlock(blk.blockKey)}
+                            title={blk.canUndo ? 'Desfazer última edição deste bloco' : 'Sem histórico anterior para desfazer'}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#344054] bg-[#182230] text-[10px] text-[#D0D5DD] hover:border-[#00FFA7]/50 hover:text-[#00FFA7] disabled:opacity-35 cursor-pointer"
+                          >
+                            <Undo2 className="w-2.5 h-2.5" />
+                            Desfazer edição
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {blk.description && (
+                      <div className="text-[10px] text-[#667085] leading-snug">{blk.description}</div>
+                    )}
+                    <textarea
+                      rows={isEquipe ? 3 : 2}
+                      readOnly={isEquipe}
+                      disabled={isEquipe}
+                      maxLength={charLimit}
+                      value={draftVal}
+                      onChange={(e) =>
+                        setDraftBlocks((prev) => ({ ...prev, [blk.blockKey]: e.target.value }))
+                      }
+                      className={`w-full px-2.5 py-1.5 rounded-md border text-xs focus:outline-none ${
+                        isEquipe
+                          ? 'bg-[#121926] border-[#344054]/60 text-[#98A2B3] cursor-not-allowed'
+                          : 'bg-[#182230] border-[#344054] text-[#F9FAFB] focus:border-[#00FFA7]'
+                      }`}
+                    />
+                    <div className="flex items-center justify-between text-[10px] text-[#667085]">
+                      <span>{isEquipe ? 'Gerenciado pelo sistema (read_only)' : blk.isDefault ? 'padrão' : `por ${blk.updatedBy}`}</span>
+                      {typeof blk.historyCount === 'number' && blk.historyCount > 0 && (
+                        <span>{blk.historyCount} versão(ões) no histórico</span>
+                      )}
+                    </div>
                   </div>
-                  <textarea
-                    rows={2}
-                    value={draftBlocks[blk.blockKey] ?? blk.content}
-                    onChange={(e) =>
-                      setDraftBlocks((prev) => ({ ...prev, [blk.blockKey]: e.target.value }))
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-md bg-[#182230] border border-[#344054] text-xs text-[#F9FAFB] focus:outline-none focus:border-[#00FFA7]"
-                  />
-                </div>
-              ))}
+                )
+              })}
             </div>
 
             {/* Carteira Exclusiva de Skills */}

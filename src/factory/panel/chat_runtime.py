@@ -191,7 +191,7 @@ def build_chat_specialist_app(
     }
     extra_tools = [
         *_build_chat_office_tools(db_path, workspace),
-        *build_agent_memory_tools(db_path, canonical),
+        *build_agent_memory_tools(db_path, canonical, include_surgical=True),
         *build_team_collaboration_tools(db_path, canonical),
     ]
     if "load_memory" not in existing_names:
@@ -212,9 +212,10 @@ def build_chat_specialist_app(
         f"Você está conversando diretamente com o CEO no chat do painel como o especialista '{display_name}'. "
         "Responda sempre em português claro e objetivo. Use `read_office_status` para consultar o estado "
         "atual do escritório (mesas, tarefa ativa, ritmo e pendências), `search_office_memory` / `load_memory` "
-        "para consultar aprendizados gravados, `update_my_core_memory` para atualizar apenas sua própria Memória "
-        "Nuclear (`persona`, `foco_ceo`, `aprendizados`) e `remember_fact` para registrar novos fatos sem sobrescrever "
-        "fatos verificados pelo CEO. Nunca invente dados."
+        "para consultar aprendizados gravados, `memory_replace` / `memory_insert` / `memory_rethink` ou "
+        "`update_my_core_memory` para atualizar apenas sua própria Memória Nuclear (`persona`, `foco_ceo`, "
+        "`aprendizados`) sem tocar em blocos `read_only`, e `remember_fact` para registrar novos fatos sem "
+        "sobrescrever fatos verificados pelo CEO. Nunca invente dados."
     ).strip()
     chat_agent = base_agent.model_copy(
         update={
@@ -234,6 +235,9 @@ def build_chat_specialist_app(
                     "search_office_memory",
                     "list_skills",
                     "update_my_core_memory",
+                    "memory_replace",
+                    "memory_insert",
+                    "memory_rethink",
                     "remember_fact",
                     "delegate_to_teammate",
                     "propose_office_idea",

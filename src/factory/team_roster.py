@@ -281,6 +281,18 @@ def delegate_to_teammate(
         dedupe_key=f"handoff:{dedupe}",
         now=ts,
     )
+    from .living_dispatch import enqueue_agent_wakeup
+
+    enqueue_agent_wakeup(
+        db_path,
+        dst,
+        task_id=task_id,
+        source="delegation",
+        reason=clean_title,
+        payload={"fromAgent": src},
+        idempotency_key=f"wake-del:{task_id}",
+        now=ts,
+    )
     return {
         "ok": True,
         "taskId": task_id,

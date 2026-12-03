@@ -54,6 +54,7 @@ import {
   type OfficeRelayStatus,
   type OfficeRoom,
   type OfficeRoomMode,
+  type OfficeWorkProduct,
   type PromotedCapability,
   type SecurityPosture,
   type ServiceStatus,
@@ -246,6 +247,7 @@ export function OfficePage() {
   const [capabilities, setCapabilities] = useState<PromotedCapability[]>([])
   const [rooms, setRooms] = useState<OfficeRoom[]>([])
   const [ideas, setIdeas] = useState<OfficeIdea[]>([])
+  const [workProducts, setWorkProducts] = useState<OfficeWorkProduct[]>([])
   const [ideaBusyId, setIdeaBusyId] = useState<number | null>(null)
   const [securityPosture, setSecurityPosture] = useState<SecurityPosture | null>(null)
   const [roomBusyId, setRoomBusyId] = useState<string | null>(null)
@@ -295,7 +297,7 @@ export function OfficePage() {
 
   const refreshApprovalsAndHealth = useCallback(async () => {
     try {
-      const [approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes] = await Promise.all([
+      const [approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes, wpRes] = await Promise.all([
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
         apiClient.getOfficeControl(),
@@ -303,6 +305,7 @@ export function OfficePage() {
         apiClient.getCapabilities(),
         apiClient.getOfficeRooms(),
         apiClient.getOfficeIdeas('pending'),
+        apiClient.getWorkProducts(12).catch(() => ({ workProducts: [] })),
       ])
       setAllApprovals(approvalsRes.approvals)
       setLitellmStatus(overviewRes.services.litellm.status)
@@ -312,6 +315,7 @@ export function OfficePage() {
       setRooms(roomsRes.rooms)
       setSecurityPosture(roomsRes.securityPosture)
       setIdeas(ideasRes.ideas)
+      setWorkProducts(wpRes.workProducts ?? [])
     } catch {
       // mantém estado atual em falha pontual de polling
     }
@@ -321,7 +325,7 @@ export function OfficePage() {
     setLoading(true)
     setError(null)
     try {
-      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes] = await Promise.all([
+      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes, ideasRes, wpRes] = await Promise.all([
         apiClient.getActiveAgents(),
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
@@ -330,6 +334,7 @@ export function OfficePage() {
         apiClient.getCapabilities(),
         apiClient.getOfficeRooms(),
         apiClient.getOfficeIdeas('pending'),
+        apiClient.getWorkProducts(12).catch(() => ({ workProducts: [] })),
       ])
       setDesks(activeRes.desks ?? [])
       setHandoffs(activeRes.handoffs ?? [])
@@ -345,6 +350,7 @@ export function OfficePage() {
       setRooms(roomsRes.rooms)
       setSecurityPosture(roomsRes.securityPosture)
       setIdeas(ideasRes.ideas)
+      setWorkProducts(wpRes.workProducts ?? [])
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao carregar estado do Escritório.')
     } finally {
@@ -769,8 +775,8 @@ export function OfficePage() {
 
   const loopWarning = useMemo(() => detectFalseLoop(handoffs), [handoffs])
   const realDeliveries = useMemo(
-    () => buildRealDeliveries(allApprovals, handoffs, 6),
-    [allApprovals, handoffs],
+    () => buildRealDeliveries(allApprovals, handoffs, 6, workProducts),
+    [allApprovals, handoffs, workProducts],
   )
   const unseenDeliveriesCount = useMemo(
     () => realDeliveries.filter((d) => Date.parse(d.atIso) > deliveriesSeenAt).length,
@@ -1931,13 +1937,18 @@ export function OfficePage() {
                             }`}
                           />
                           <div className="min-w-0 flex-1">
-                            <div className="truncate">
-                              <span className="font-semibold text-[#F9FAFB]">{item.title}</span>
-                              <span className="text-[#667085]"> — {item.summary}</span>
+                            <div className="truncate flex items-center gap-1.5">
+                              {item.typeLabel && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#182230] border border-[#344054] text-[10px] text-[#00FFA7] shrink-0">
+                                  {item.typeLabel}
+                                </span>
+                              )}
+                              <span className="font-semibold text-[#F9FAFB] truncate">{item.title}</span>
+                              <span className="text-[#667085] truncate">— {item.summary}</span>
                             </div>
-                            {item.workLine && (
-                              <div className="text-[11px] text-[#98A2B3] font-mono mt-0.5">
-                                {item.workLine}
+                            {(item.workLine || item.branchOrUrl) && (
+                              <div className="text-[11px] text-[#98A2B3] font-mono mt-0.5 truncate">
+                                {[item.workLine, item.branchOrUrl].filter(Boolean).join(' · ')}
                               </div>
                             )}
                           </div>

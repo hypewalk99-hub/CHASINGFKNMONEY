@@ -40,6 +40,7 @@ from ..scheduler import publish_approved_branch
 from ..secrets_scanner import mask_secrets
 from ..self_build import promote_approved_capability, update_manual_panel_task_state
 from ..ticket_inbox import mark_approval_resolved_in_office
+from ..work_products import list_work_products, record_work_product, update_work_product_review_state
 from .common import ApiError, _open_wal, _read_db, _tables
 from .queries import get_agent_skill_wallet
 
@@ -488,6 +489,31 @@ async def apply_approval_decision(
         mark_approval_resolved_in_office, database, row["session_id"], decision,
         f"Decisão humana ({decision}): {row['summary']}",
     )
+    ticket_ref = str(payload_dict.get("ticketId") or source_task_id or "").strip()
+    if ticket_ref:
+        await asyncio.to_thread(
+            update_work_product_review_state,
+            database,
+            ticket_id=ticket_ref,
+            review_state="approved" if decision == "approved" else "rejected",
+        )
+    if decision == "approved":
+        files_meta = payload_dict.get("files") if isinstance(payload_dict.get("files"), list) else []
+        wp_type = "code_patch" if files_meta else str(payload_dict.get("route") or "approved_delivery")
+        wp_branch = str(payload_dict.get("branch") or (promotion or {}).get("branchName") or "")
+        await asyncio.to_thread(
+            record_work_product,
+            database,
+            product_type=wp_type,
+            agent_name=str(row["agent_name"] or "coder"),
+            title=title_label,
+            summary=f"Aprovado pelo CEO ({row['agent_name']})",
+            files_changed=files_meta,
+            review_state="approved",
+            branch_or_url=wp_branch,
+            ticket_id=ticket_ref or str(row["session_id"]),
+            dedupe_key=f"ap-wp:{approval_id}",
+        )
     response_payload: dict[str, Any] = {
         "id": approval_id, "sessionId": mask_secrets(row["session_id"]),
         "status": decision, "resumed": resumed, "result": result if resumed else None,
@@ -631,6 +657,21 @@ def register_control_routes(app: FastAPI, root: Path, database: Path) -> None:
         released = await asyncio.to_thread(release_quarantine, database, target_key)
         items = await asyncio.to_thread(list_quarantined_targets, database)
         return {"released": released, "targetKey": mask_secrets(target_key), "quarantines": items}
+
+    @app.get("/api/office/work-products")
+    async def read_office_work_products(
+        limit: int = 30,
+        agent_name: str | None = None,
+        review_state: str | None = None,
+    ):
+        items = await asyncio.to_thread(
+            list_work_products,
+            database,
+            limit=limit,
+            agent_name=agent_name,
+            review_state=review_state,
+        )
+        return {"workProducts": items}
 
     @app.get("/api/office/capabilities")
     async def list_capabilities():

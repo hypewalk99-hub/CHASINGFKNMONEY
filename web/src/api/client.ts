@@ -479,6 +479,22 @@ export interface OfficeIdea {
   decidedAt: string | null
 }
 
+export interface OfficeWorkProduct {
+  id: number
+  type: string
+  agentName: string
+  ticketId: string
+  title: string
+  summary: string
+  filesChanged: string[]
+  filesCount: number
+  reviewState: 'none' | 'pending_review' | 'approved' | 'rejected' | 'needs_changes' | string
+  branchOrUrl: string
+  steps: number
+  durationMs: number
+  createdAt: string
+}
+
 export type TaskStatus = 'todo' | 'in_progress' | 'blocked' | 'done'
 export type TaskPriority = 'low' | 'medium' | 'high'
 
@@ -826,6 +842,10 @@ export const apiClient = {
 
   getOfficeIdeas(status: 'all' | 'pending' | 'approved' | 'dismissed' = 'all'): Promise<{ ideas: OfficeIdea[] }> {
     return request<{ ideas: OfficeIdea[] }>(`/api/office/ideas?status=${status}`)
+  },
+
+  getWorkProducts(limit = 30): Promise<{ workProducts: OfficeWorkProduct[] }> {
+    return request<{ workProducts: OfficeWorkProduct[] }>(`/api/office/work-products?limit=${limit}`)
   },
 
   approveOfficeIdea(ideaId: number): Promise<{ idea: OfficeIdea; task: unknown; alreadyApproved: boolean }> {

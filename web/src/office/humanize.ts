@@ -1,5 +1,5 @@
 // Traduções e formatadores de linguagem simples para o CEO (sem jargão técnico).
-import type { Approval, OfficeDeskStatus, OfficeHandoff } from '../api/client'
+import type { Approval, OfficeDeskStatus, OfficeHandoff, OfficeWorkProduct } from '../api/client'
 
 const STAGE_LABELS: Record<string, string> = {
   estudioso: 'Buscando oportunidades',
@@ -187,6 +187,21 @@ export interface RealDeliveryItem {
   atIso: string
   kind: 'aprovada' | 'concluida'
   workLine?: string
+  typeLabel?: string
+  branchOrUrl?: string
+}
+
+const WORK_PRODUCT_TYPE_LABEL: Record<string, string> = {
+  code_patch: 'Código',
+  pull_request: 'PR',
+  branch: 'Branch',
+  skill_evolution: 'Skill',
+  research_dossier: 'Dossiê',
+  audit_report: 'Auditoria',
+  office_idea: 'Ideia',
+  approved_delivery: 'Aprovada',
+  autonomous_output: 'Autônoma',
+  task_delivery: 'Entrega',
 }
 
 export function formatWorkLine(steps: number, filesCount: number, durationMs: number): string | undefined {
@@ -204,9 +219,28 @@ export function buildRealDeliveries(
   approvals: readonly Approval[],
   handoffs: readonly OfficeHandoff[],
   limit = 6,
+  workProducts: readonly OfficeWorkProduct[] = [],
 ): RealDeliveryItem[] {
   const seen = new Set<string>()
   const items: RealDeliveryItem[] = []
+
+  for (const wp of workProducts) {
+    if (wp.reviewState === 'rejected') continue
+    const cleanTitle = stripTechnicalIds(wp.title || '') || wp.title
+    const key = normalizeTargetName(cleanTitle) || `wp:${wp.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    items.push({
+      id: `wp:${wp.id}`,
+      title: cleanTitle,
+      summary: wp.summary || `${friendlyAgentName(wp.agentName)} entregou um artefato`,
+      atIso: wp.createdAt,
+      kind: wp.reviewState === 'approved' ? 'aprovada' : 'concluida',
+      workLine: formatWorkLine(wp.steps ?? 0, wp.filesCount ?? wp.filesChanged?.length ?? 0, wp.durationMs ?? 0),
+      typeLabel: WORK_PRODUCT_TYPE_LABEL[wp.type] ?? wp.type,
+      branchOrUrl: wp.branchOrUrl || undefined,
+    })
+  }
 
   const ticketStats = new Map<string, { steps: number; firstMs: number; lastMs: number }>()
   for (const h of handoffs) {

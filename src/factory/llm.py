@@ -1,6 +1,7 @@
 """Modelos acessados pelo proxy LiteLLM da fábrica."""
 
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -14,6 +15,19 @@ MEDIA_MODEL = "holding-media-free"
 MODEL_ALIASES = (TRIAGE_MODEL, FAST_MODEL, CODE_MODEL, MEDIA_MODEL)
 SMALL_OLLAMA_MODEL = "gemma3:4b"
 _SMALL_OLLAMA_ALLOWED_MODES = frozenset({"triage", "summary", "safe_pause"})
+
+
+def resolve_litellm_config_path(root: Path | None = None) -> Path:
+    """Resolve o YAML do LiteLLM: LITELLM_CONFIG_PATH > config local > exemplo."""
+    base = Path(root or Path.cwd()).resolve()
+    configured = os.getenv("LITELLM_CONFIG_PATH", "").strip()
+    if configured:
+        candidate = Path(configured)
+        return candidate if candidate.is_absolute() else (base / candidate)
+    local_cfg = base / "config" / "litellm_combos.yaml"
+    if local_cfg.is_file():
+        return local_cfg
+    return base / "config" / "litellm_combos.example.yaml"
 
 
 class UnsafeOllamaFallbackError(RuntimeError):

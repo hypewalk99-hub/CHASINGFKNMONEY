@@ -12,7 +12,9 @@ dependencies = [
     "aiosqlite",
     "fastapi",
     "filelock",
+    "httpx>=0.27,<1",
     "litellm>=1.84",
+    "pyyaml>=6,<7",
     "sqlalchemy[asyncio]>=2,<3",
     "uvicorn",
 ]
@@ -22,6 +24,12 @@ test = ["pytest", "pytest-asyncio", "sqlite-vec", "mcp>=1.24,<3", "opentelemetry
 mcp = ["google-adk[mcp]==2.15.1"]
 telemetry = ["opentelemetry-exporter-otlp-proto-http>=1.30,<2"]
 vectors = ["sqlite-vec", "sentence-transformers"]
+radar = [
+    "crawl4ai",
+    "ddgs",
+    "tiktoken",
+    "youtube-transcript-api",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/factory"]

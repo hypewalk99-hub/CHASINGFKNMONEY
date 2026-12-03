@@ -12,3 +12,4 @@ notifications.jsonl
 *.log
 web/dist/
 web/node_modules/
+config/litellm_combos.yaml

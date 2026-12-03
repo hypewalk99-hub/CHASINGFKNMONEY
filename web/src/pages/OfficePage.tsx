@@ -157,6 +157,7 @@ export function OfficePage() {
   const [desks, setDesks] = useState<OfficeDesk[]>([])
   const [handoffs, setHandoffs] = useState<OfficeHandoff[]>([])
   const [activeTicket, setActiveTicket] = useState<OfficeActiveTicket | null>(null)
+  const [activeTickets, setActiveTickets] = useState<OfficeActiveTicket[]>([])
   const [relay, setRelay] = useState<OfficeRelayStatus | null>(null)
   const [metrics, setMetrics] = useState<OfficeMetrics | null>(null)
   const [allApprovals, setAllApprovals] = useState<Approval[]>([])
@@ -218,6 +219,7 @@ export function OfficePage() {
       setDesks(activeRes.desks ?? [])
       setHandoffs(activeRes.handoffs ?? [])
       setActiveTicket(activeRes.activeTicket ?? null)
+      setActiveTickets(activeRes.activeTickets ?? (activeRes.activeTicket ? [activeRes.activeTicket] : []))
       setRelay(activeRes.relay ?? null)
       setMetrics(activeRes.metrics ?? null)
       setAllApprovals(approvalsRes.approvals)
@@ -239,6 +241,11 @@ export function OfficePage() {
         if (snapshot.desks) setDesks(snapshot.desks)
         if (snapshot.handoffs) setHandoffs(snapshot.handoffs)
         if ('activeTicket' in snapshot) setActiveTicket(snapshot.activeTicket ?? null)
+        if (snapshot.activeTickets) {
+          setActiveTickets(snapshot.activeTickets)
+        } else if ('activeTicket' in snapshot) {
+          setActiveTickets(snapshot.activeTicket ? [snapshot.activeTicket] : [])
+        }
         if (snapshot.relay) setRelay(snapshot.relay)
         if (snapshot.metrics) setMetrics(snapshot.metrics)
         setLoading(false)
@@ -336,6 +343,26 @@ export function OfficePage() {
       setFeedback(`Marcha ajustada para ${opt?.label ?? cadenceMode} (${opt?.seconds ?? '30s'} entre rodadas).`)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao ajustar marcha da fábrica.')
+    } finally {
+      setControlBusy(false)
+    }
+  }
+
+  const changeParallelTickets = async (maxParallelTickets: 1 | 2 | 3) => {
+    if (controlBusy) return
+    setControlBusy(true)
+    setError(null)
+    setFeedback(null)
+    try {
+      const updated = await apiClient.updateOfficeControl({ maxParallelTickets })
+      setControl(updated)
+      setFeedback(
+        maxParallelTickets === 1
+          ? 'Paralelismo ajustado para 1 tarefa por vez (modo seguro).'
+          : `Paralelismo ajustado para até ${maxParallelTickets} tarefas simultâneas na equipe!`,
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao ajustar paralelismo da fábrica.')
     } finally {
       setControlBusy(false)
     }
@@ -712,7 +739,11 @@ export function OfficePage() {
             <button
               type="button"
               onClick={() => void triggerCycle()}
-              disabled={triggerBusy || activeTicket !== null || Boolean(control?.paused)}
+              disabled={
+                triggerBusy ||
+                activeTickets.length >= (control?.maxParallelTickets ?? 1) ||
+                Boolean(control?.paused)
+              }
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00FFA7] text-[#0C111D] font-semibold text-xs hover:opacity-90 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
             >
               <Play className="w-3.5 h-3.5" />
@@ -945,6 +976,33 @@ export function OfficePage() {
                       }`}
                     >
                       {opt.label} <span className="opacity-70 font-mono text-[10px]">{opt.seconds}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="text-[11px] uppercase tracking-wider text-[#667085] font-semibold">
+                Paralelismo ({activeTickets.length}/{control?.maxParallelTickets ?? 1} ativas)
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {([1, 2, 3] as const).map((n) => {
+                  const active = (control?.maxParallelTickets ?? 1) === n
+                  return (
+                    <button
+                      key={n}
+                      type="button"
+                      disabled={controlBusy}
+                      onClick={() => void changeParallelTickets(n)}
+                      title={`Executar até ${n} tarefa(s) em paralelo`}
+                      className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? 'bg-[#1a2744] border-[#00FFA7]/60 text-[#00FFA7]'
+                          : 'bg-[#0C111D] border-[#344054] text-[#D0D5DD] hover:bg-[#1e2d3d]'
+                      }`}
+                    >
+                      {n}x
                     </button>
                   )
                 })}

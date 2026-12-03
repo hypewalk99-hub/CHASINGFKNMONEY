@@ -24,6 +24,7 @@ CADENCE_COOLDOWN_SECONDS: dict[str, float] = {
     "normal": 30.0,
     "turbo": 10.0,
 }
+MAX_PARALLEL_TICKETS_CHOICES: tuple[int, ...] = (1, 2, 3)
 DEFAULT_QUARANTINE_HOURS = 24.0
 DEFAULT_QUARANTINE_THRESHOLD = 3
 
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS office_runtime_control (
     paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
     focus_mode TEXT NOT NULL DEFAULT 'balanced' CHECK (focus_mode IN ('balanced', 'evolution', 'tools', 'manual_only')),
     cadence_mode TEXT NOT NULL DEFAULT 'normal' CHECK (cadence_mode IN ('economico', 'normal', 'turbo')),
+    max_parallel_tickets INTEGER NOT NULL DEFAULT 1 CHECK (max_parallel_tickets IN (1, 2, 3)),
     pause_reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
@@ -78,6 +80,10 @@ def _open_wal(db_path: Path) -> sqlite3.Connection:
     if "cadence_mode" not in cols:
         conn.execute(
             "ALTER TABLE office_runtime_control ADD COLUMN cadence_mode TEXT NOT NULL DEFAULT 'normal'"
+        )
+    if "max_parallel_tickets" not in cols:
+        conn.execute(
+            "ALTER TABLE office_runtime_control ADD COLUMN max_parallel_tickets INTEGER NOT NULL DEFAULT 1"
         )
     return conn
 
@@ -225,12 +231,13 @@ def get_office_control(
     *,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Lê estado de pausa, foco, marcha e quarentenas sem criar banco se ainda não existir."""
+    """Lê estado de pausa, foco, marcha, paralelismo e quarentenas sem criar banco se ainda não existir."""
     soul = _load_soul_priorities(office_root)
     paused = False
     pause_reason = ""
     focus_mode = "balanced"
     cadence_mode = "normal"
+    max_parallel = 1
     updated_at: str | None = None
     conn = _open_ro(db_path)
     if conn is not None:
@@ -244,6 +251,8 @@ def get_office_control(
                     row_keys = set(row.keys())
                     raw_cadence = row["cadence_mode"] if "cadence_mode" in row_keys else "normal"
                     cadence_mode = raw_cadence if raw_cadence in CADENCE_MODES else "normal"
+                    raw_parallel = row["max_parallel_tickets"] if "max_parallel_tickets" in row_keys else 1
+                    max_parallel = int(raw_parallel) if raw_parallel in MAX_PARALLEL_TICKETS_CHOICES else 1
                     updated_at = row["updated_at"] or None
     return {
         "paused": paused,
@@ -251,6 +260,7 @@ def get_office_control(
         "focusMode": focus_mode,
         "cadenceMode": cadence_mode,
         "cadenceSeconds": int(cadence_cooldown_seconds(cadence_mode)),
+        "maxParallelTickets": max_parallel,
         "effectivePriorities": list(resolve_effective_priorities(soul, focus_mode)),
         "updatedAt": updated_at,
         "quarantines": list_quarantined_targets(db_path, now=now),
@@ -265,29 +275,41 @@ def set_office_control(
     pause_reason: str | None = None,
     focus_mode: str | None = None,
     cadence_mode: str | None = None,
+    max_parallel_tickets: int | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Atualiza estado persistido de pausa, foco e marcha do Escritório."""
+    """Atualiza estado persistido de pausa, foco, marcha e paralelismo do Escritório."""
     if focus_mode is not None and focus_mode not in FOCUS_MODES:
         raise ValueError(f"focus_mode inválido: {focus_mode!r}")
     if cadence_mode is not None and cadence_mode not in CADENCE_MODES:
         raise ValueError(f"cadence_mode inválido: {cadence_mode!r}")
+    if max_parallel_tickets is not None and (
+        type(max_parallel_tickets) is not int or max_parallel_tickets not in MAX_PARALLEL_TICKETS_CHOICES
+    ):
+        raise ValueError(f"max_parallel_tickets inválido: {max_parallel_tickets!r}")
     ts = time.time() if now is None else now
     iso = _iso_from_epoch(ts)
     with closing(_open_wal(db_path)) as conn, conn:
         conn.execute(
             """INSERT OR IGNORE INTO office_runtime_control
-               (id, dedupe_key, paused, focus_mode, cadence_mode, pause_reason, updated_at)
-               VALUES (1, 'office_control_singleton', 0, 'balanced', 'normal', '', ?)""",
+               (id, dedupe_key, paused, focus_mode, cadence_mode, max_parallel_tickets, pause_reason, updated_at)
+               VALUES (1, 'office_control_singleton', 0, 'balanced', 'normal', 1, '', ?)""",
             (iso,),
         )
         row = conn.execute("SELECT * FROM office_runtime_control WHERE id = 1").fetchone()
         assert row is not None
         new_paused = int(bool(paused)) if paused is not None else int(row["paused"])
         new_focus = focus_mode if focus_mode is not None else str(row["focus_mode"])
-        raw_cur_cadence = row["cadence_mode"] if "cadence_mode" in row.keys() else "normal"
+        row_keys = set(row.keys())
+        raw_cur_cadence = row["cadence_mode"] if "cadence_mode" in row_keys else "normal"
         new_cadence = cadence_mode if cadence_mode is not None else (
             raw_cur_cadence if raw_cur_cadence in CADENCE_MODES else "normal"
+        )
+        raw_cur_parallel = row["max_parallel_tickets"] if "max_parallel_tickets" in row_keys else 1
+        new_parallel = (
+            int(max_parallel_tickets)
+            if max_parallel_tickets is not None
+            else (int(raw_cur_parallel) if raw_cur_parallel in MAX_PARALLEL_TICKETS_CHOICES else 1)
         )
         if pause_reason is not None:
             new_reason = mask_secrets(pause_reason)[:300]
@@ -297,9 +319,9 @@ def set_office_control(
             new_reason = str(row["pause_reason"])
         conn.execute(
             """UPDATE office_runtime_control
-               SET paused = ?, focus_mode = ?, cadence_mode = ?, pause_reason = ?, updated_at = ?
+               SET paused = ?, focus_mode = ?, cadence_mode = ?, max_parallel_tickets = ?, pause_reason = ?, updated_at = ?
                WHERE id = 1""",
-            (new_paused, new_focus, new_cadence, new_reason, iso),
+            (new_paused, new_focus, new_cadence, new_parallel, new_reason, iso),
         )
 
     if paused is True:

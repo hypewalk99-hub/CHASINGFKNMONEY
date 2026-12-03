@@ -18,6 +18,7 @@ from google.adk.sessions import InMemorySessionService
 from google.adk.workflow import RetryConfig, Workflow, node
 from google.genai import types
 
+from ..agent_memory import build_events_compaction_config
 from ..benchmark_eval import LlmCaller, default_llm_caller
 from ..estudioso import IterModelCall, SearchBackend, StudySource, TextFetcher
 from ..guardrails import LocalGuardrailPlugin
@@ -32,7 +33,7 @@ from ..office_control import (
 from ..self_build import configured_max_pending_approvals, update_manual_panel_task_state
 from ..state_gates import StateTransitionGuard
 from ..telemetry_budget import model_usage_scope
-from ..ticket_inbox import get_active_ticket
+from ..ticket_inbox import get_active_ticket, get_ticket
 from .stages import (
     run_agent_proposal_stage,
     run_approval_stage,
@@ -120,6 +121,7 @@ def build_relay_app(
         coder_skill=_load_skill_body(repo, "holding-coder"),
         reviewer_skill=_load_skill_body(repo, "holding-reviewer"),
         agent_factory_skill=_load_skill_body(repo, "agent-factory"),
+        max_parallel_tickets=max(1, min(3, int(office_ctrl.get("maxParallelTickets") or 1))),
     )
 
     @node(name="relay_estudioso", rerun_on_resume=False, retry_config=RetryConfig(max_attempts=1))
@@ -409,8 +411,8 @@ def build_relay_app(
                     "approved": True,
                 })
             except _RELAY_ERRORS as err:
-                active = await asyncio.to_thread(get_active_ticket, db)
-                if active is not None and active.id == ticket_id:
+                active = await asyncio.to_thread(get_ticket, db, ticket_id)
+                if active is not None and active.status == "locked":
                     owner = active.locked_by or "estudioso"
                     await rt.finish_ticket(
                         ticket_id, owner,
@@ -419,8 +421,9 @@ def build_relay_app(
                         ticket_title=title,
                         dedupe_key=f"{ticket_id}:err:{type(err).__name__}",
                     )
-                for desk in ("estudioso", "triagem", "pesquisador", "coder", "evolution", "revisor"):
-                    await asyncio.to_thread(_mirror_activity, db, desk, "livre")
+                if rt.max_parallel_tickets == 1:
+                    for desk in ("estudioso", "triagem", "pesquisador", "coder", "evolution", "revisor"):
+                        await asyncio.to_thread(_mirror_activity, db, desk, "livre")
                 if opportunity.get("source_kind") == "manual_task" and opportunity.get("source_id"):
                     await asyncio.to_thread(
                         update_manual_panel_task_state, db, str(opportunity["source_id"]),
@@ -428,11 +431,15 @@ def build_relay_app(
                     )
                 raise
 
-    return App(
-        name="holding_relay_app",
-        root_agent=Workflow(name="holding_relay_workflow", edges=[("START", orchestrate)]),
-        plugins=[LocalGuardrailPlugin(repo)],
-    )
+    app_kwargs: dict[str, Any] = {
+        "name": "holding_relay_app",
+        "root_agent": Workflow(name="holding_relay_workflow", edges=[("START", orchestrate)]),
+        "plugins": [LocalGuardrailPlugin(repo)],
+    }
+    compaction_cfg = build_events_compaction_config()
+    if compaction_cfg is not None:
+        app_kwargs["events_compaction_config"] = compaction_cfg
+    return App(**app_kwargs)
 
 
 async def run_relay_cycle(

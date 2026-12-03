@@ -460,6 +460,7 @@ class RelayRuntime:
     coder_skill: str
     reviewer_skill: str
     agent_factory_skill: str
+    max_parallel_tickets: int = 1
 
     async def pause_step(self) -> None:
         if self.step_pause_seconds > 0:

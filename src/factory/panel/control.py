@@ -17,17 +17,30 @@ from typing import Any, Literal
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
+from ..agent_memory import (
+    get_core_memory,
+    normalize_memory_agent,
+    recall_agent_facts,
+    remember_fact,
+    set_core_memory_block,
+)
 from ..benchmark_eval import parse_skill_document
+from ..nightly_challenger import record_durable_lesson
 from ..office_control import (
     get_office_control,
     list_quarantined_targets,
     quarantine_target,
+    record_target_outcome,
     release_quarantine,
     set_office_control,
 )
+from ..runner import TaskAlreadyDecidedError, TaskNotFoundError, run_task
 from ..scheduler import publish_approved_branch
 from ..secrets_scanner import mask_secrets
+from ..self_build import promote_approved_capability, update_manual_panel_task_state
+from ..ticket_inbox import mark_approval_resolved_in_office
 from .common import ApiError, _open_wal, _read_db, _tables
+from .queries import get_agent_skill_wallet
 
 
 class OfficeControlUpdate(BaseModel):
@@ -35,6 +48,21 @@ class OfficeControlUpdate(BaseModel):
     pauseReason: str | None = Field(default=None, max_length=300)
     focusMode: Literal["balanced", "evolution", "tools", "manual_only"] | None = None
     cadenceMode: Literal["economico", "normal", "turbo"] | None = None
+    maxParallelTickets: Literal[1, 2, 3] | None = None
+
+
+class CoreMemoryBlockInput(BaseModel):
+    blockKey: str = Field(min_length=2, max_length=40)
+    content: str = Field(max_length=2000)
+
+
+class AgentMemoryUpdateRequest(BaseModel):
+    blockKey: str | None = Field(default=None, min_length=2, max_length=40)
+    content: str | None = Field(default=None, max_length=2000)
+    blocks: list[CoreMemoryBlockInput] | None = None
+    fact: str | None = Field(default=None, max_length=800)
+    factKey: str | None = Field(default=None, max_length=80)
+    scope: str | None = Field(default=None, max_length=40)
 
 
 class QuarantineRequest(BaseModel):
@@ -323,6 +351,155 @@ def _publish_capability_pr_sync(root: Path, database: Path, cap_id: int) -> dict
     }
 
 
+def _rollback_approval(db_path: Path, approval_id: str, decision: str) -> None:
+    with closing(_open_wal(db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE panel_approvals SET status='pending',decided_at=NULL,comment=NULL WHERE id=? AND status=?",
+            (approval_id, decision),
+        )
+
+
+async def apply_approval_decision(
+    database: Path,
+    root: Path,
+    approval_id: str,
+    decision_verb: Literal["approve", "reject"],
+    *,
+    comment: str | None = None,
+    quarantine_hours: float | None = None,
+    resume_runner=None,
+) -> dict[str, Any]:
+    """Decide uma aprovação pendente, retoma ADK/promoção/quarentena e espelha no escritório."""
+    if not database.is_file():
+        raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval not found")
+    with closing(_open_wal(database)) as conn, conn:
+        if "panel_approvals" not in _tables(conn):
+            raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval not found")
+        row = conn.execute("SELECT * FROM panel_approvals WHERE id=?", (approval_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval not found")
+        if row["status"] != "pending":
+            raise ApiError(409, "APPROVAL_ALREADY_DECIDED", "Approval already decided")
+        decided_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        decision = "approved" if decision_verb == "approve" else "rejected"
+        changed = conn.execute(
+            "UPDATE panel_approvals SET status=?, decided_at=?, comment=? WHERE id=? AND status='pending'",
+            (decision, decided_at, mask_secrets(comment or ""), approval_id),
+        ).rowcount
+        if not changed:
+            raise ApiError(409, "APPROVAL_ALREADY_DECIDED", "Approval already decided")
+
+    runner_fn = resume_runner or run_task
+    try:
+        task_run = await runner_fn(
+            database, row["user_id"], row["session_id"], "decide", approved=(decision_verb == "approve")
+        )
+    except TaskAlreadyDecidedError as error:
+        raise ApiError(409, "APPROVAL_ALREADY_DECIDED", "Approval already decided") from error
+    except (TaskNotFoundError, ValueError) as error:
+        _rollback_approval(database, approval_id, decision)
+        raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval session not found") from error
+    except (OSError, sqlite3.Error, RuntimeError, TimeoutError) as error:
+        _rollback_approval(database, approval_id, decision)
+        raise ApiError(503, "APPROVAL_RESUME_FAILED", "Approval could not be resumed") from error
+
+    try:
+        parsed_payload = json.loads(row["payload_json"] or "{}")
+    except (TypeError, ValueError):
+        parsed_payload = {}
+    payload_dict = parsed_payload if isinstance(parsed_payload, dict) else {}
+    target_key = str(payload_dict.get("targetKey") or payload_dict.get("skillName") or "").strip()
+    source_task_id = str(payload_dict.get("sourceTaskId") or "").strip()
+    title_label = str(payload_dict.get("title") or row["summary"] or approval_id)
+    clean_comment = mask_secrets((comment or "").strip())
+
+    promotion = None
+    quarantine_info = None
+    if decision == "approved":
+        if payload_dict:
+            try:
+                promotion = await asyncio.to_thread(promote_approved_capability, root, database, payload_dict)
+            except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+                promotion = {"promoted": False, "error": mask_secrets(str(error))}
+        if target_key:
+            await asyncio.to_thread(
+                record_target_outcome, database, target_key,
+                target_label=title_label, target_kind=str(payload_dict.get("route") or "skill"),
+                succeeded=True, reason="Aprovado pelo CEO.",
+            )
+        if source_task_id:
+            await asyncio.to_thread(
+                update_manual_panel_task_state, database, source_task_id,
+                status="done", locked_by=None, summary=f"Aprovado pelo CEO: {title_label}",
+            )
+    else:
+        if clean_comment:
+            try:
+                await asyncio.to_thread(
+                    record_durable_lesson,
+                    database,
+                    root_cause=f"CEO rejeitou '{title_label[:120]}': {clean_comment[:300]}",
+                    fix_applied="Proposta rejeitada pelo CEO no painel.",
+                    preventive_rule=f"Respeitar orientação do CEO para {target_key or 'entregas'}: {clean_comment[:240]}",
+                    source="ceo_feedback",
+                    dedupe_key=f"ceo-reject:{approval_id}",
+                )
+            except ValueError:
+                pass
+        if quarantine_hours:
+            q_key = target_key or title_label
+            try:
+                quarantine_info = await asyncio.to_thread(
+                    quarantine_target, database, q_key,
+                    target_label=title_label,
+                    target_kind=str(payload_dict.get("route") or "skill"),
+                    hours=float(quarantine_hours),
+                    reason=clean_comment or "Quarentena 24h aplicada pelo CEO.",
+                )
+            except ValueError:
+                quarantine_info = None
+        elif target_key:
+            await asyncio.to_thread(
+                record_target_outcome, database, target_key,
+                target_label=title_label, target_kind=str(payload_dict.get("route") or "skill"),
+                succeeded=False, reason=clean_comment or "Rejeitado pelo CEO.",
+            )
+        if source_task_id:
+            await asyncio.to_thread(
+                update_manual_panel_task_state, database, source_task_id,
+                status="blocked", locked_by=None, summary=f"Rejeitado pelo CEO: {clean_comment or title_label}",
+            )
+
+    result, resumed = decision, task_run is not None
+    if task_run is not None:
+        stored = json.dumps({"decision": decision, "promotion": promotion}, ensure_ascii=False) if promotion else result
+        with closing(_open_wal(database)) as conn, conn:
+            conn.execute("UPDATE panel_approvals SET result=? WHERE id=?", (stored, approval_id))
+    await asyncio.to_thread(
+        mark_approval_resolved_in_office, database, row["session_id"], decision,
+        f"Decisão humana ({decision}): {row['summary']}",
+    )
+    response_payload: dict[str, Any] = {
+        "id": approval_id, "sessionId": mask_secrets(row["session_id"]),
+        "status": decision, "resumed": resumed, "result": result if resumed else None,
+    }
+    if promotion is not None:
+        response_payload["promotion"] = promotion
+    if quarantine_info is not None:
+        response_payload["quarantine"] = quarantine_info
+    return response_payload
+
+
+def _agent_memory_payload(root: Path, database: Path, agent_name: str) -> dict[str, Any]:
+    canon = normalize_memory_agent(agent_name)
+    return {
+        "agentName": canon,
+        "coreBlocks": get_core_memory(database, canon),
+        "facts": recall_agent_facts(database, canon, include_holding=True, limit=25),
+        "skills": get_agent_skill_wallet(root, database, canon),
+    }
+
+
 def register_control_routes(app: FastAPI, root: Path, database: Path) -> None:
     """Registra endpoints de controle operacional e vitrine do Escritório Vivo."""
 
@@ -340,7 +517,43 @@ def register_control_routes(app: FastAPI, root: Path, database: Path) -> None:
             pause_reason=body.pauseReason,
             focus_mode=body.focusMode,
             cadence_mode=body.cadenceMode,
+            max_parallel_tickets=body.maxParallelTickets,
         )
+
+    @app.get("/api/office/agents/{agent_name}/memory")
+    async def read_agent_memory(agent_name: str):
+        try:
+            return await asyncio.to_thread(_agent_memory_payload, root, database, agent_name)
+        except ValueError as err:
+            raise ApiError(404, "AGENT_NOT_FOUND", str(err)) from err
+
+    @app.put("/api/office/agents/{agent_name}/memory")
+    async def update_agent_memory(agent_name: str, body: AgentMemoryUpdateRequest):
+        def _sync_update() -> dict[str, Any]:
+            canon = normalize_memory_agent(agent_name)
+            if body.blocks:
+                for blk in body.blocks:
+                    set_core_memory_block(database, canon, blk.blockKey, blk.content, updated_by="ceo")
+            elif body.blockKey is not None and body.content is not None:
+                set_core_memory_block(database, canon, body.blockKey, body.content, updated_by="ceo")
+            if body.fact is not None and body.fact.strip():
+                remember_fact(
+                    database,
+                    body.fact,
+                    scope=body.scope or canon,
+                    trust_level="ceo_verified",
+                    fact_key=body.factKey or "",
+                    source="ceo_panel",
+                )
+            return _agent_memory_payload(root, database, canon)
+
+        try:
+            return await asyncio.to_thread(_sync_update)
+        except ValueError as err:
+            code = "AGENT_NOT_FOUND" if "Agente inválido" in str(err) else "INVALID_MEMORY_UPDATE"
+            raise ApiError(404 if code == "AGENT_NOT_FOUND" else 400, code, str(err)) from err
+        except PermissionError as err:
+            raise ApiError(403, "MEMORY_PROTECTED", str(err)) from err
 
     @app.post("/api/office/quarantine")
     async def add_quarantine(body: QuarantineRequest):

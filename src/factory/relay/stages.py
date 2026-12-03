@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from ..agent_memory import render_core_memory_prompt
 from ..artifact_graph import build_task_brief
 from ..benchmark_eval import SKILL_TARGETS, _extract_json_object
 from ..db import initialize_db
@@ -35,7 +36,12 @@ from ..self_build import (
     stage_new_skill,
     update_manual_panel_task_state,
 )
-from ..ticket_inbox import checkout_single_active, enqueue_and_checkout_active, get_active_ticket, reclaim_stale_locks
+from ..ticket_inbox import (
+    checkout_single_active,
+    enqueue_and_checkout_active,
+    list_active_tickets,
+    reclaim_stale_locks,
+)
 from ..workflow import APP_NAME
 from .sandbox_coder import (
     _commit_sandbox_files,
@@ -97,12 +103,16 @@ async def _handoff_estudioso_to_triage(
 async def run_estudioso_stage(rt: RelayRuntime) -> dict[str, Any]:
     await initialize_db(rt.db)
     await asyncio.to_thread(reclaim_stale_locks, rt.db, ttl_seconds=rt.lock_ttl_seconds)
-    active = await asyncio.to_thread(get_active_ticket, rt.db)
-    if active is not None:
-        return {"status": "busy", "ticket_id": active.id}
+    active_list = await asyncio.to_thread(list_active_tickets, rt.db)
+    if len(active_list) >= rt.max_parallel_tickets:
+        return {"status": "busy", "ticket_id": active_list[0].id}
 
     queued = await asyncio.to_thread(
-        checkout_single_active, rt.db, "estudioso", ttl_seconds=rt.lock_ttl_seconds,
+        checkout_single_active,
+        rt.db,
+        "estudioso",
+        ttl_seconds=rt.lock_ttl_seconds,
+        max_parallel=rt.max_parallel_tickets,
     )
     if queued is not None:
         payload = queued.payload if isinstance(queued.payload, dict) else {"title": str(queued.payload)}
@@ -160,7 +170,8 @@ async def run_estudioso_stage(rt: RelayRuntime) -> dict[str, Any]:
     ticket_id = f"t-{hashlib.sha256(opportunity['dedupe_key'].encode('utf-8')).hexdigest()[:12]}"
     ticket, locked = await asyncio.to_thread(
         enqueue_and_checkout_active, rt.db, opportunity, "estudioso",
-        ticket_id=ticket_id, dedupe_key=opportunity["dedupe_key"], ttl_seconds=rt.lock_ttl_seconds,
+        ticket_id=ticket_id, dedupe_key=opportunity["dedupe_key"],
+        ttl_seconds=rt.lock_ttl_seconds, max_parallel=rt.max_parallel_tickets,
     )
     if ticket is None or not locked:
         await rt.desk_state("estudioso", "livre", stage="estudioso", summary="Outro ticket já está ativo.")
@@ -195,12 +206,14 @@ async def run_triage_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> dict
     evolvable_skill, baseline = await asyncio.to_thread(_skill_needs_evolution, rt.db)
     if evolvable_skill is None and opp.get("skill_name") in SKILL_TARGETS:
         evolvable_skill = str(opp["skill_name"])
+    core_mem = await asyncio.to_thread(render_core_memory_prompt, rt.db, "triagem")
     prompt = (
         "Retorne APENAS um JSON com: `verdict` ('SALVAR' | 'PULAR' | 'SÓ REFERÊNCIA'), "
         "`route` ('coder' | 'office_tool' | 'evolution' | 'new_skill' | 'agent_proposal'), "
         "`objective` (str), `module_name` (snake_case str), "
         "`out_of_scope` (list[str]), `constraints` (list[str]), "
         "`acceptance_criteria` (list[str]), `risks` (list[str]), `reason` (str).\n"
+        f"{core_mem}\n"
         f"Prioridades self_build: {list(rt.office_priorities)}\n"
         f"Regra Scout: {rt.scout_skill[:900]}\n"
         f"Oportunidade: {json.dumps(opp, ensure_ascii=False)}\n"

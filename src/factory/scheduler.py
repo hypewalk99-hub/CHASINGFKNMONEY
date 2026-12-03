@@ -37,7 +37,13 @@ from .secrets_scanner import mask_secrets, scan_text
 from .squad_workflow import run_relay_cycle
 from .supervisor import recover_pending
 from .telemetry_budget import CircuitOpenError, track_agent_cycle
-from .ticket_inbox import get_active_ticket, get_relay_control, reclaim_stale_locks, update_relay_control
+from .ticket_inbox import (
+    get_active_ticket,
+    get_relay_control,
+    list_active_tickets,
+    reclaim_stale_locks,
+    update_relay_control,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -320,8 +326,10 @@ async def run_relay_once(
     ignore_pause: bool = False,
     allow_live_study: bool = True,
     caller: LlmCaller | None = None,
+    lock_name: str = "relay.lock",
+    max_parallel: int | None = None,
 ) -> dict[str, object]:
-    """Executa no máximo 1 ciclo de revezamento respeitando lock único e marcha (cadenceMode)."""
+    """Executa no máximo 1 ciclo de revezamento respeitando lock do slot, paralelismo e marcha."""
     db_path = Path(db_path).resolve()
     office = Path(office_root).resolve()
     sandbox = Path(sandbox_root).resolve() if sandbox_root else office / "sandbox"
@@ -329,8 +337,9 @@ async def run_relay_once(
     locks = db_path.parent / ".factory-locks"
     locks.mkdir(exist_ok=True)
     try:
-        with FileLock(locks / "relay.lock", timeout=0):
+        with FileLock(locks / lock_name, timeout=0):
             ctrl = await asyncio.to_thread(get_office_control, db_path, office)
+            parallel_limit = max(1, min(3, int(max_parallel or ctrl.get("maxParallelTickets") or 1)))
             cooldown = (
                 cadence_cooldown_seconds(ctrl.get("cadenceMode"))
                 if cooldown_seconds is None
@@ -356,9 +365,10 @@ async def run_relay_once(
                     "cooldown_remaining": remaining,
                     "cycles_completed": control.cycles_completed,
                 }
-            active = await asyncio.to_thread(get_active_ticket, db_path)
-            if active is not None and active.locked_at and (now - active.locked_at) < 900.0:
-                return {"status": "busy", "ticket_id": active.id}
+            active_list = await asyncio.to_thread(list_active_tickets, db_path)
+            fresh_active = [t for t in active_list if t.locked_at and (now - t.locked_at) < 900.0]
+            if len(fresh_active) >= parallel_limit:
+                return {"status": "busy", "ticket_id": fresh_active[0].id}
 
             await asyncio.to_thread(
                 update_relay_control,
@@ -413,6 +423,76 @@ async def run_relay_once(
             return outcome
     except Timeout:
         return {"status": "busy"}
+
+
+async def run_parallel_relay_batch(
+    db_path: Path,
+    *,
+    office_root: Path,
+    sandbox_root: Path | None = None,
+    max_parallel: int | None = None,
+    cooldown_seconds: float | None = None,
+    step_pause_seconds: float = 0.5,
+    force: bool = False,
+    ignore_pause: bool = False,
+    allow_live_study: bool = True,
+    caller: LlmCaller | None = None,
+) -> list[dict[str, object]]:
+    """Executa até maxParallelTickets (1..3) ciclos independentes sob Semaphore."""
+    db_path = Path(db_path).resolve()
+    office = Path(office_root).resolve()
+    await initialize_db(db_path)
+    ctrl = await asyncio.to_thread(get_office_control, db_path, office)
+    limit = max(1, min(3, int(max_parallel or ctrl.get("maxParallelTickets") or 1)))
+    if limit <= 1:
+        single = await run_relay_once(
+            db_path,
+            office_root=office,
+            sandbox_root=sandbox_root,
+            cooldown_seconds=cooldown_seconds,
+            step_pause_seconds=step_pause_seconds,
+            force=force,
+            ignore_pause=ignore_pause,
+            allow_live_study=allow_live_study,
+            caller=caller,
+            max_parallel=1,
+        )
+        return [single]
+
+    if not ignore_pause and ctrl["paused"]:
+        return [{"status": "paused", "reason": ctrl["pauseReason"] or "Fábrica pausada pelo operador."}]
+    now = time.time()
+    control = await asyncio.to_thread(get_relay_control, db_path)
+    if not force and control.next_allowed_at > now:
+        return [
+            {
+                "status": "cooldown",
+                "cooldown_remaining": round(control.next_allowed_at - now, 2),
+                "cycles_completed": control.cycles_completed,
+            }
+        ]
+
+    sem = asyncio.Semaphore(limit)
+
+    async def _run_slot(slot_idx: int) -> dict[str, object]:
+        async with sem:
+            if slot_idx > 0:
+                await asyncio.sleep(0.05 * slot_idx)
+            return await run_relay_once(
+                db_path,
+                office_root=office,
+                sandbox_root=sandbox_root,
+                cooldown_seconds=cooldown_seconds,
+                step_pause_seconds=step_pause_seconds,
+                force=True,
+                ignore_pause=ignore_pause,
+                allow_live_study=allow_live_study and slot_idx == 0,
+                caller=caller,
+                lock_name="relay.lock" if slot_idx == 0 else f"relay-slot-{slot_idx}.lock",
+                max_parallel=limit,
+            )
+
+    return list(await asyncio.gather(*(_run_slot(idx) for idx in range(limit))))
 
 
 def _is_heartbeat_enabled(db_path: Path, office_root: Path, name: str) -> bool:
@@ -500,15 +580,16 @@ async def run_factory_loop(
                 if current_backup_dir is not None:
                     next_backup_at = now_mono + 600.0
                 try:
-                    outcome = await run_relay_once(
+                    outcomes = await run_parallel_relay_batch(
                         db_path,
                         office_root=office,
                         sandbox_root=sandbox,
                         cooldown_seconds=relay_cooldown_seconds,
                         step_pause_seconds=step_pause_seconds,
                     )
-                    if outcome.get("status") not in {"cooldown", "idle", "busy"}:
-                        logger.info("Ciclo do Escritório Vivo: %s", outcome)
+                    for outcome in outcomes:
+                        if outcome.get("status") not in {"cooldown", "idle", "busy"}:
+                            logger.info("Ciclo do Escritório Vivo: %s", outcome)
                 except _RELAY_BOUNDARY_ERRORS as error:
                     logger.warning("Loop do Escritório Vivo falhou (%s).", mask_secrets(type(error).__name__))
                 ctrl = await asyncio.to_thread(get_office_control, db_path, office)

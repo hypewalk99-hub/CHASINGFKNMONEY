@@ -38,7 +38,7 @@ from .panel.common import (
     _agent_name, _ensure_runtime_tables, _error, _open_wal, _public_approval,
     _read_db, _sse, _tables, _task_json,
 )
-from .panel.control import register_control_routes
+from .panel.control import apply_approval_decision, register_control_routes
 from .panel.queries import (
     _active_runs, _agent_catalog, _default_chat_events, _fallback_aliases,
     _office_digest, _office_snapshot, _origin_matches, _pending_approval_count,
@@ -56,8 +56,9 @@ from .self_build import (
     update_manual_panel_task_state,
 )
 from .supervisor import recover_pending
+from .telegram_ceo_bot import HAS_AIOGRAM, load_telegram_config, run_telegram_ceo_bot
 from .telemetry_budget import alias_cooldown_active, get_office_activity
-from .ticket_inbox import get_active_ticket, get_office_desks, mark_approval_resolved_in_office
+from .ticket_inbox import get_active_ticket, get_office_desks, list_active_tickets, mark_approval_resolved_in_office
 
 __all__ = [
     "ApiError", "app", "create_app",
@@ -110,17 +111,29 @@ def create_app(
     async def lifespan(_fastapi_app: FastAPI) -> AsyncIterator[None]:
         stop_event = asyncio.Event()
         relay_task: asyncio.Task[None] | None = None
+        telegram_task: asyncio.Task[None] | None = None
         if should_run_relay:
             _load_dotenv_if_present(root)
             relay_task = asyncio.create_task(
                 run_factory_loop(database, office_root=root, sandbox_root=root / "sandbox", stop_event=stop_event),
                 name="factory-living-office",
             )
+        if not running_under_pytest and not allow_test_host:
+            _load_dotenv_if_present(root)
+            tg_cfg = load_telegram_config()
+            if tg_cfg is not None and HAS_AIOGRAM:
+                telegram_task = asyncio.create_task(
+                    run_telegram_ceo_bot(database, root, config=tg_cfg, stop_event=stop_event),
+                    name="factory-telegram-ceo-bot",
+                )
         try:
             yield
         finally:
             stop_event.set()
-            pending_tasks = [t for t in (relay_task, manual_cycle_task) if t is not None and not t.done()]
+            pending_tasks = [
+                t for t in (relay_task, telegram_task, manual_cycle_task)
+                if t is not None and not t.done()
+            ]
             for pending_task in pending_tasks:
                 pending_task.cancel()
             if pending_tasks:
@@ -285,7 +298,9 @@ def create_app(
             return {"triggered": False, "status": "paused"}
         if manual_cycle_task is not None and not manual_cycle_task.done():
             return {"triggered": False, "status": "busy"}
-        if await asyncio.to_thread(get_active_ticket, database) is not None:
+        active_tickets = await asyncio.to_thread(list_active_tickets, database)
+        max_parallel = max(1, min(3, int(ctrl.get("maxParallelTickets") or 1)))
+        if len(active_tickets) >= max_parallel:
             return {"triggered": False, "status": "busy"}
 
         async def execute_cycle() -> dict[str, object]:
@@ -415,123 +430,15 @@ def create_app(
 
     @app.post("/api/approvals/{approval_id}")
     async def decide_approval(approval_id: str, body: ApprovalDecision):
-        if not database.is_file():
-            raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval not found")
-        with closing(_open_wal(database)) as conn, conn:
-            if "panel_approvals" not in _tables(conn):
-                raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval not found")
-            row = conn.execute("SELECT * FROM panel_approvals WHERE id=?", (approval_id,)).fetchone()
-            if row is None:
-                raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval not found")
-            if row["status"] != "pending":
-                raise ApiError(409, "APPROVAL_ALREADY_DECIDED", "Approval already decided")
-            decided_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            decision = "approved" if body.decision == "approve" else "rejected"
-            changed = conn.execute(
-                "UPDATE panel_approvals SET status=?, decided_at=?, comment=? WHERE id=? AND status='pending'",
-                (decision, decided_at, mask_secrets(body.comment or ""), approval_id),
-            ).rowcount
-            if not changed:
-                raise ApiError(409, "APPROVAL_ALREADY_DECIDED", "Approval already decided")
-        try:
-            task_run = await run_task(
-                database, row["user_id"], row["session_id"], "decide", approved=body.decision == "approve"
-            )
-        except TaskAlreadyDecidedError as error:
-            raise ApiError(409, "APPROVAL_ALREADY_DECIDED", "Approval already decided") from error
-        except (TaskNotFoundError, ValueError) as error:
-            _rollback_approval(database, approval_id, decision)
-            raise ApiError(404, "APPROVAL_NOT_FOUND", "Approval session not found") from error
-        except (OSError, sqlite3.Error, RuntimeError, TimeoutError) as error:
-            _rollback_approval(database, approval_id, decision)
-            logger.warning("Falha ao retomar aprovação (%s).", mask_secrets(type(error).__name__))
-            raise ApiError(503, "APPROVAL_RESUME_FAILED", "Approval could not be resumed") from error
-        try:
-            parsed_payload = json.loads(row["payload_json"] or "{}")
-        except (TypeError, ValueError):
-            parsed_payload = {}
-        payload_dict = parsed_payload if isinstance(parsed_payload, dict) else {}
-        target_key = str(payload_dict.get("targetKey") or payload_dict.get("skillName") or "").strip()
-        source_task_id = str(payload_dict.get("sourceTaskId") or "").strip()
-        title_label = str(payload_dict.get("title") or row["summary"] or approval_id)
-        clean_comment = mask_secrets((body.comment or "").strip())
-
-        promotion = None
-        quarantine_info = None
-        if decision == "approved":
-            if payload_dict:
-                try:
-                    promotion = await asyncio.to_thread(promote_approved_capability, root, database, payload_dict)
-                except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
-                    logger.warning("Promoção de capacidade falhou (%s).", mask_secrets(type(error).__name__))
-                    promotion = {"promoted": False, "error": mask_secrets(str(error))}
-            if target_key:
-                await asyncio.to_thread(
-                    record_target_outcome, database, target_key,
-                    target_label=title_label, target_kind=str(payload_dict.get("route") or "skill"),
-                    succeeded=True, reason="Aprovado pelo CEO.",
-                )
-            if source_task_id:
-                await asyncio.to_thread(
-                    update_manual_panel_task_state, database, source_task_id,
-                    status="done", locked_by=None, summary=f"Aprovado pelo CEO: {title_label}",
-                )
-        else:
-            if clean_comment:
-                try:
-                    await asyncio.to_thread(
-                        record_durable_lesson,
-                        database,
-                        root_cause=f"CEO rejeitou '{title_label[:120]}': {clean_comment[:300]}",
-                        fix_applied="Proposta rejeitada pelo CEO no painel.",
-                        preventive_rule=f"Respeitar orientação do CEO para {target_key or 'entregas'}: {clean_comment[:240]}",
-                        source="ceo_feedback",
-                        dedupe_key=f"ceo-reject:{approval_id}",
-                    )
-                except ValueError:
-                    pass
-            if body.quarantineHours:
-                q_key = target_key or title_label
-                try:
-                    quarantine_info = await asyncio.to_thread(
-                        quarantine_target, database, q_key,
-                        target_label=title_label,
-                        target_kind=str(payload_dict.get("route") or "skill"),
-                        hours=float(body.quarantineHours),
-                        reason=clean_comment or "Quarentena 24h aplicada pelo CEO.",
-                    )
-                except ValueError:
-                    quarantine_info = None
-            elif target_key:
-                await asyncio.to_thread(
-                    record_target_outcome, database, target_key,
-                    target_label=title_label, target_kind=str(payload_dict.get("route") or "skill"),
-                    succeeded=False, reason=clean_comment or "Rejeitado pelo CEO.",
-                )
-            if source_task_id:
-                await asyncio.to_thread(
-                    update_manual_panel_task_state, database, source_task_id,
-                    status="blocked", locked_by=None, summary=f"Rejeitado pelo CEO: {clean_comment or title_label}",
-                )
-
-        result, resumed = decision, task_run is not None
-        if task_run is not None:
-            stored = json.dumps({"decision": decision, "promotion": promotion}, ensure_ascii=False) if promotion else result
-            with closing(_open_wal(database)) as conn, conn:
-                conn.execute("UPDATE panel_approvals SET result=? WHERE id=?", (stored, approval_id))
-        await asyncio.to_thread(
-            mark_approval_resolved_in_office, database, row["session_id"], decision,
-            f"Decisão humana ({decision}): {row['summary']}",
+        return await apply_approval_decision(
+            database,
+            root,
+            approval_id,
+            body.decision,
+            comment=body.comment,
+            quarantine_hours=body.quarantineHours,
+            resume_runner=run_task,
         )
-        response_payload: dict[str, object] = {
-            "id": approval_id, "sessionId": mask_secrets(row["session_id"]),
-            "status": decision, "resumed": resumed, "result": result if resumed else None,
-        }
-        if promotion is not None:
-            response_payload["promotion"] = promotion
-        if quarantine_info is not None:
-            response_payload["quarantine"] = quarantine_info
-        return response_payload
 
     @app.get("/api/tasks")
     def tasks(status: Literal["todo", "in_progress", "blocked", "done"] | None = None):

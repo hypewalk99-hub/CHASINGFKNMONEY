@@ -1,12 +1,31 @@
-import { AlertTriangle, ArrowRight, Bot, Code2, Cpu, MessagesSquare, RotateCcw, ShieldCheck, Ticket, X } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import {
+  AlertTriangle,
+  ArrowRight,
+  BookOpen,
+  Bot,
+  BrainCircuit,
+  Code2,
+  Cpu,
+  MessagesSquare,
+  Plus,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Sparkles,
+  Ticket,
+  X,
+} from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
-import type {
-  Approval,
-  OfficeActiveTicket,
-  OfficeDesk,
-  OfficeDeskStatus,
-  OfficeHandoff,
-  OfficeRelayStatus,
+import {
+  apiClient,
+  type AgentMemoryResponse,
+  type Approval,
+  type OfficeActiveTicket,
+  type OfficeDesk,
+  type OfficeDeskStatus,
+  type OfficeHandoff,
+  type OfficeRelayStatus,
 } from '../api/client'
 import { ApprovalCard } from '../components/ApprovalCard'
 import { CHARACTER_PRESETS, type PipelineDeskId } from './factoryBridge'
@@ -50,6 +69,18 @@ function statusPill(status: OfficeDeskStatus) {
   )
 }
 
+const BLOCK_LABELS: Record<string, string> = {
+  persona: 'Quem sou (Persona)',
+  foco_ceo: 'Foco que você pediu (CEO)',
+  aprendizados: 'Aprendizados do dia',
+}
+
+const TRUST_LABELS: Record<string, { label: string; cls: string }> = {
+  ceo_verified: { label: 'Verificado pelo CEO', cls: 'bg-[#00FFA7]/15 text-[#00FFA7] border-[#00FFA7]/40' },
+  internal_tool: { label: 'Interno', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/40' },
+  untrusted_external: { label: 'Fonte externa', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40' },
+}
+
 function formatTime(iso: string | null | undefined): string {
   if (!iso) return '—'
   const date = new Date(iso)
@@ -70,6 +101,76 @@ export function AgentInspector({
   onDecided,
 }: AgentInspectorProps) {
   const navigate = useNavigate()
+  const [tab, setTab] = useState<'activity' | 'brain'>('activity')
+  const [memoryData, setMemoryData] = useState<AgentMemoryResponse | null>(null)
+  const [draftBlocks, setDraftBlocks] = useState<Record<string, string>>({})
+  const [newFact, setNewFact] = useState('')
+  const [memoryBusy, setMemoryBusy] = useState(false)
+  const [memoryMsg, setMemoryMsg] = useState<string | null>(null)
+  const [memoryErr, setMemoryErr] = useState<string | null>(null)
+
+  const loadMemory = useCallback(async () => {
+    setMemoryErr(null)
+    try {
+      const data = await apiClient.getAgentMemory(agentName)
+      setMemoryData(data)
+      const nextDraft: Record<string, string> = {}
+      for (const blk of data.coreBlocks) {
+        nextDraft[blk.blockKey] = blk.content
+      }
+      setDraftBlocks(nextDraft)
+    } catch (err) {
+      setMemoryErr(err instanceof Error ? err.message : 'Falha ao carregar cérebro do agente.')
+    }
+  }, [agentName])
+
+  useEffect(() => {
+    setMemoryMsg(null)
+    setMemoryErr(null)
+    void loadMemory()
+  }, [loadMemory])
+
+  const saveCoreMemory = async () => {
+    if (!memoryData || memoryBusy) return
+    setMemoryBusy(true)
+    setMemoryErr(null)
+    setMemoryMsg(null)
+    try {
+      const blocks = memoryData.coreBlocks.map((b) => ({
+        blockKey: b.blockKey,
+        content: draftBlocks[b.blockKey] ?? b.content,
+      }))
+      const updated = await apiClient.updateAgentMemory(agentName, { blocks })
+      setMemoryData(updated)
+      setMemoryMsg('Memória Nuclear salva!')
+    } catch (err) {
+      setMemoryErr(err instanceof Error ? err.message : 'Erro ao salvar memória.')
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  const addCeoFact = async () => {
+    const factText = newFact.trim()
+    if (!factText || memoryBusy) return
+    setMemoryBusy(true)
+    setMemoryErr(null)
+    setMemoryMsg(null)
+    try {
+      const updated = await apiClient.updateAgentMemory(agentName, {
+        fact: factText,
+        scope: agentName,
+      })
+      setMemoryData(updated)
+      setNewFact('')
+      setMemoryMsg('Fato verificado ensinado ao agente!')
+    } catch (err) {
+      setMemoryErr(err instanceof Error ? err.message : 'Erro ao gravar fato.')
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
   const preset = CHARACTER_PRESETS[agentName as PipelineDeskId]
   const displayName = preset?.name ?? friendlyAgentName(agentName)
   const role = desk?.role || preset?.role || 'Especialista da equipe'
@@ -132,7 +233,176 @@ export function AgentInspector({
           Conversar com este agente
         </button>
 
-        {/* Situação atual */}
+        {/* Abas Atividade / Cérebro do Agente */}
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0C111D] border border-[#344054]">
+          <button
+            type="button"
+            onClick={() => setTab('activity')}
+            className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+              tab === 'activity'
+                ? 'bg-[#1a2744] text-[#00FFA7]'
+                : 'text-[#98A2B3] hover:text-[#F9FAFB]'
+            }`}
+          >
+            <Bot className="w-3.5 h-3.5" />
+            Atividade
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('brain')
+              void loadMemory()
+            }}
+            className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+              tab === 'brain'
+                ? 'bg-[#1a2744] text-[#00FFA7]'
+                : 'text-[#98A2B3] hover:text-[#F9FAFB]'
+            }`}
+          >
+            <BrainCircuit className="w-3.5 h-3.5" />
+            Cérebro do Agente
+          </button>
+        </div>
+
+        {tab === 'brain' ? (
+          <div className="space-y-4 text-xs">
+            {memoryErr && (
+              <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/40 text-red-300">
+                {memoryErr}
+              </div>
+            )}
+            {memoryMsg && (
+              <div className="p-2.5 rounded-lg bg-[#00FFA7]/10 border border-[#00FFA7]/40 text-[#00FFA7]">
+                {memoryMsg}
+              </div>
+            )}
+
+            {/* Memória Nuclear (estilo Letta) */}
+            <div className="p-3 rounded-lg bg-[#0C111D] border border-[#344054] space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="uppercase tracking-wider font-semibold text-[#D0D5DD] inline-flex items-center gap-1.5">
+                  <BrainCircuit className="w-3.5 h-3.5 text-[#00FFA7]" />
+                  Memória Nuclear
+                </span>
+                <button
+                  type="button"
+                  disabled={memoryBusy || !memoryData}
+                  onClick={() => void saveCoreMemory()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00FFA7] text-[#0C111D] font-semibold text-[11px] hover:opacity-90 disabled:opacity-40 cursor-pointer"
+                >
+                  <Save className="w-3 h-3" />
+                  {memoryBusy ? 'Salvando...' : 'Salvar Memória'}
+                </button>
+              </div>
+              {(memoryData?.coreBlocks ?? []).map((blk) => (
+                <div key={blk.blockKey} className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-[#98A2B3]">
+                    <span className="font-medium text-[#F9FAFB]">
+                      {BLOCK_LABELS[blk.blockKey] ?? blk.blockKey}
+                    </span>
+                    <span className="text-[10px]">
+                      {blk.isDefault ? 'padrão' : `por ${blk.updatedBy}`}
+                    </span>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={draftBlocks[blk.blockKey] ?? blk.content}
+                    onChange={(e) =>
+                      setDraftBlocks((prev) => ({ ...prev, [blk.blockKey]: e.target.value }))
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#182230] border border-[#344054] text-xs text-[#F9FAFB] focus:outline-none focus:border-[#00FFA7]"
+                  />
+                </div>
+              ))}
+            </div>
+
+            {/* Carteira Exclusiva de Skills */}
+            <div className="p-3 rounded-lg bg-[#0C111D] border border-[#344054] space-y-2">
+              <div className="uppercase tracking-wider font-semibold text-[#D0D5DD] inline-flex items-center gap-1.5">
+                <BookOpen className="w-3.5 h-3.5 text-[#00FFA7]" />
+                Carteira de Skills ({memoryData?.skills.length ?? 0})
+              </div>
+              {(memoryData?.skills ?? []).length === 0 ? (
+                <div className="text-[#667085]">Nenhuma skill vinculada ainda.</div>
+              ) : (
+                <div className="space-y-1.5">
+                  {(memoryData?.skills ?? []).map((sk) => (
+                    <div
+                      key={sk.name}
+                      className="p-2 rounded-md bg-[#182230] border border-[#344054] space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-semibold text-[#F9FAFB] truncate">
+                          {sk.name}
+                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {sk.evolved && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
+                              <Sparkles className="w-2.5 h-2.5" /> evoluída
+                            </span>
+                          )}
+                          {sk.lastScore !== null && (
+                            <span className="font-mono text-[10px] text-[#00FFA7]">
+                              {Math.round(sk.lastScore * 100)}%
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {sk.description && (
+                        <div className="text-[11px] text-[#98A2B3] line-clamp-2">{sk.description}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Fatos Verificados & Memória Temporal */}
+            <div className="p-3 rounded-lg bg-[#0C111D] border border-[#344054] space-y-2">
+              <div className="uppercase tracking-wider font-semibold text-[#D0D5DD]">
+                Fatos Ativos ({memoryData?.facts.length ?? 0})
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void addCeoFact()
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  value={newFact}
+                  onChange={(e) => setNewFact(e.target.value)}
+                  placeholder="Ensinar regra ou fato verificado..."
+                  className="flex-1 px-2.5 py-1.5 rounded-md bg-[#182230] border border-[#344054] text-xs text-[#F9FAFB] placeholder-[#667085] focus:outline-none focus:border-[#00FFA7]"
+                />
+                <button
+                  type="submit"
+                  disabled={!newFact.trim() || memoryBusy}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#1a2744] border border-[#00FFA7]/40 text-[#00FFA7] text-[11px] font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" /> Ensinar
+                </button>
+              </form>
+              {(memoryData?.facts ?? []).slice(0, 6).map((fact) => {
+                const badge = TRUST_LABELS[fact.trustLevel] ?? TRUST_LABELS.internal_tool
+                return (
+                  <div key={fact.id} className="p-2 rounded bg-[#182230] border border-[#344054] space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`px-1.5 py-0.5 rounded border text-[10px] ${badge.cls}`}>
+                        {badge.label}
+                      </span>
+                      <span className="text-[10px] text-[#667085]">{fact.agentScope}</span>
+                    </div>
+                    <div className="text-[#F9FAFB] break-words">{fact.fact}</div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Situação atual */}
         <div className="p-2.5 rounded-lg bg-[#0C111D] border border-[#344054] flex items-center justify-between gap-2 text-xs">
           <div className="min-w-0">
             <div className="text-[#667085] flex items-center gap-1">
@@ -286,6 +556,8 @@ export function AgentInspector({
             </div>
           )}
         </div>
+          </>
+        )}
       </div>
     </aside>
   )

@@ -23,6 +23,13 @@ from google.adk.runners import Runner
 from google.adk.tools import load_memory
 from google.genai import types
 
+from ..agent_memory import (
+    AGENT_SKILL_WALLET,
+    build_agent_memory_tools,
+    build_events_compaction_config,
+    normalize_memory_agent,
+    render_core_memory_prompt,
+)
 from ..agents import build_holding_squad
 from ..ceo_panel import list_pending
 from ..db import initialize_db, save_task_run
@@ -39,6 +46,7 @@ from ..ticket_inbox import (
     get_active_ticket,
     get_office_desks,
     get_relay_control,
+    list_active_tickets,
     list_recent_handoffs,
 )
 from ..workflow import (
@@ -694,7 +702,8 @@ def _office_snapshot(db_path: Path, *, root: Path | None = None, handoff_limit: 
     now = time.time()
     desks_raw = get_office_desks(db_path)
     handoffs_raw = list_recent_handoffs(db_path, limit=handoff_limit)
-    active_ticket = get_active_ticket(db_path)
+    active_tickets_raw = list_active_tickets(db_path)
+    active_ticket = active_tickets_raw[0] if active_tickets_raw else None
     relay = get_relay_control(db_path)
 
     desks = []
@@ -733,21 +742,23 @@ def _office_snapshot(db_path: Path, *, root: Path | None = None, handoff_limit: 
         for item in handoffs_raw
     ]
 
-    ticket_json = None
-    if active_ticket is not None:
-        payload = active_ticket.payload if isinstance(active_ticket.payload, dict) else {}
-        ticket_json = {
-            "id": mask_secrets(active_ticket.id),
-            "title": mask_secrets(str(payload.get("title") or active_ticket.id)),
+    def _encode_ticket(ticket) -> dict:
+        payload = ticket.payload if isinstance(ticket.payload, dict) else {}
+        return {
+            "id": mask_secrets(ticket.id),
+            "title": mask_secrets(str(payload.get("title") or ticket.id)),
             "stage": mask_secrets(str(payload.get("current_stage") or payload.get("stage") or "")),
             "currentAgent": mask_secrets(
-                str(payload.get("current_agent") or active_ticket.locked_by or "")
+                str(payload.get("current_agent") or ticket.locked_by or "")
             ),
             "track": mask_secrets(str(payload.get("track") or "")),
             "reviewReturns": int(payload.get("review_returns") or 0),
-            "status": active_ticket.status,
-            "updatedAt": _iso_time(active_ticket.updated_at),
+            "status": ticket.status,
+            "updatedAt": _iso_time(ticket.updated_at),
         }
+
+    active_tickets_json = [_encode_ticket(t) for t in active_tickets_raw]
+    ticket_json = active_tickets_json[0] if active_tickets_json else None
 
     cooldown_remaining = (
         max(0, int(round(relay.next_allowed_at - now))) if relay.next_allowed_at > now else 0
@@ -759,6 +770,7 @@ def _office_snapshot(db_path: Path, *, root: Path | None = None, handoff_limit: 
         "desks": desks,
         "handoffs": handoffs,
         "activeTicket": ticket_json,
+        "activeTickets": active_tickets_json,
         "relay": {
             "lastStatus": relay.last_status,
             "lastTicketId": mask_secrets(relay.last_ticket_id) or None,
@@ -780,6 +792,7 @@ def _office_digest(payload: Mapping) -> str:
         "desks": payload.get("desks", []),
         "handoffs": payload.get("handoffs", []),
         "activeTicket": payload.get("activeTicket"),
+        "activeTickets": payload.get("activeTickets", []),
         "relay": relay,
         "metrics": payload.get("metrics"),
     }
@@ -927,7 +940,10 @@ def build_chat_specialist_app(
         getattr(t, "name", None) or getattr(t, "__name__", None)
         for t in existing_tools
     }
-    extra_tools = _build_chat_office_tools(db_path, workspace)
+    extra_tools = [
+        *_build_chat_office_tools(db_path, workspace),
+        *build_agent_memory_tools(db_path, canonical),
+    ]
     if "load_memory" not in existing_names:
         extra_tools.append(load_memory)
     merged_tools = [
@@ -939,12 +955,16 @@ def build_chat_specialist_app(
     ]
     display_name = _SPECIALIST_DISPLAY.get(canonical, canonical)
     base_instruction = str(getattr(base_agent, "instruction", "") or "").strip()
+    core_memory_block = render_core_memory_prompt(db_path, canonical)
     chat_instruction = (
         f"{base_instruction}\n\n"
+        f"{core_memory_block}\n\n"
         f"Você está conversando diretamente com o CEO no chat do painel como o especialista '{display_name}'. "
         "Responda sempre em português claro e objetivo. Use `read_office_status` para consultar o estado "
-        "atual do escritório (mesas, tarefa ativa, ritmo e pendências) e `search_office_memory` / `load_memory` "
-        "para consultar aprendizados gravados. Nunca invente dados e opere exclusivamente em modo leitura."
+        "atual do escritório (mesas, tarefa ativa, ritmo e pendências), `search_office_memory` / `load_memory` "
+        "para consultar aprendizados gravados, `update_my_core_memory` para atualizar apenas sua própria Memória "
+        "Nuclear (`persona`, `foco_ceo`, `aprendizados`) e `remember_fact` para registrar novos fatos sem sobrescrever "
+        "fatos verificados pelo CEO. Nunca invente dados."
     ).strip()
     chat_agent = base_agent.model_copy(
         update={
@@ -953,16 +973,84 @@ def build_chat_specialist_app(
             "include_contents": "default",
         }
     )
-    return App(
-        name=APP_NAME,
-        root_agent=chat_agent,
-        plugins=[
+    app_kwargs: dict = {
+        "name": APP_NAME,
+        "root_agent": chat_agent,
+        "plugins": [
             LocalGuardrailPlugin(
                 workspace,
-                allowed_tools=("read_office_status", "search_office_memory", "list_skills"),
+                allowed_tools=(
+                    "read_office_status",
+                    "search_office_memory",
+                    "list_skills",
+                    "update_my_core_memory",
+                    "remember_fact",
+                ),
             )
         ],
-    )
+    }
+    compaction_cfg = build_events_compaction_config()
+    if compaction_cfg is not None:
+        app_kwargs["events_compaction_config"] = compaction_cfg
+    return App(**app_kwargs)
+
+
+def get_agent_skill_wallet(root: Path, db_path: Path, agent_name: str) -> list[dict]:
+    """Lista a carteira exclusiva de skills de um especialista e suas métricas individuais."""
+    canon = normalize_memory_agent(agent_name)
+    configured = AGENT_SKILL_WALLET.get(canon, ())
+    catalog = {item["name"]: item for item in _list_skills(root, source="factory")}
+
+    lab_stats: dict[str, dict] = {}
+    promoted_skills: set[str] = set()
+    if db_path.is_file():
+        with _read_db(db_path) as conn:
+            tables = _tables(conn)
+            if "lab_rounds" in tables:
+                for row in conn.execute(
+                    """SELECT skill_name, holdout_baseline, holdout_candidate, accepted, created_at
+                       FROM lab_rounds ORDER BY id DESC LIMIT 100"""
+                ):
+                    sname = str(row["skill_name"])
+                    entry = lab_stats.setdefault(
+                        sname,
+                        {
+                            "rounds": 0,
+                            "acceptedRounds": 0,
+                            "lastScore": float(row["holdout_candidate"] or row["holdout_baseline"] or 0.0),
+                            "lastRoundAt": row["created_at"],
+                        },
+                    )
+                    entry["rounds"] += 1
+                    if row["accepted"]:
+                        entry["acceptedRounds"] += 1
+            if "promoted_capabilities" in tables:
+                for row in conn.execute(
+                    "SELECT name FROM promoted_capabilities WHERE kind IN ('skill', 'evolution')"
+                ):
+                    promoted_skills.add(str(row["name"]))
+
+    wallet: list[dict] = []
+    seen: set[str] = set()
+    for skill_name in configured:
+        seen.add(skill_name)
+        meta = catalog.get(skill_name, {})
+        stats = lab_stats.get(skill_name, {})
+        in_overlay = (root / "sandbox" / "self_build_overlay" / "skills" / skill_name / "SKILL.md").is_file()
+        wallet.append(
+            {
+                "name": skill_name,
+                "description": mask_secrets(str(meta.get("description") or "")),
+                "path": str(meta.get("path") or f"src/factory/skills/{skill_name}/SKILL.md"),
+                "exists": bool(meta) or in_overlay,
+                "evolved": in_overlay or skill_name in promoted_skills,
+                "rounds": int(stats.get("rounds", 0)),
+                "acceptedRounds": int(stats.get("acceptedRounds", 0)),
+                "lastScore": stats.get("lastScore"),
+                "lastRoundAt": stats.get("lastRoundAt"),
+            }
+        )
+    return wallet
 
 
 async def _default_chat_events(

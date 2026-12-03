@@ -144,6 +144,7 @@ export interface ActiveAgentsResponse {
   desks?: OfficeDesk[]
   handoffs?: OfficeHandoff[]
   activeTicket?: OfficeActiveTicket | null
+  activeTickets?: OfficeActiveTicket[]
   relay?: OfficeRelayStatus
   metrics?: OfficeMetrics
 }
@@ -331,9 +332,49 @@ export interface OfficeControlResponse {
   focusMode: OfficeFocusMode
   cadenceMode?: OfficeCadenceMode
   cadenceSeconds?: number
+  maxParallelTickets?: 1 | 2 | 3
   effectivePriorities: string[]
   updatedAt: string | null
   quarantines: QuarantinedTarget[]
+}
+
+export interface AgentCoreMemoryBlock {
+  agentName: string
+  blockKey: string
+  content: string
+  updatedAt: string | null
+  updatedBy: string
+  isDefault: boolean
+}
+
+export interface AgentMemoryFact {
+  id: number
+  agentScope: string
+  factKey: string
+  fact: string
+  trustLevel: 'ceo_verified' | 'internal_tool' | 'untrusted_external' | string
+  source: string
+  validFrom: string
+  validTo: string | null
+}
+
+export interface AgentSkillWalletItem {
+  name: string
+  description: string
+  path: string
+  exists: boolean
+  evolved: boolean
+  rounds: number
+  acceptedRounds: number
+  lastScore: number | null
+  lastRoundAt: string | null
+}
+
+export interface AgentMemoryResponse {
+  agentName: string
+  coreBlocks: AgentCoreMemoryBlock[]
+  facts: AgentMemoryFact[]
+  skills: AgentSkillWalletItem[]
 }
 
 export interface PromotedCapability {
@@ -625,11 +666,34 @@ export const apiClient = {
     pauseReason?: string
     focusMode?: OfficeFocusMode
     cadenceMode?: OfficeCadenceMode
+    maxParallelTickets?: 1 | 2 | 3
   }): Promise<OfficeControlResponse> {
     return request<OfficeControlResponse>('/api/office/control', {
       method: 'POST',
       requireToken: true,
       body: JSON.stringify(input),
+    })
+  },
+
+  getAgentMemory(agentName: string): Promise<AgentMemoryResponse> {
+    return request<AgentMemoryResponse>(`/api/office/agents/${encodeURIComponent(agentName)}/memory`)
+  },
+
+  updateAgentMemory(
+    agentName: string,
+    body: {
+      blockKey?: string
+      content?: string
+      blocks?: Array<{ blockKey: string; content: string }>
+      fact?: string
+      factKey?: string
+      scope?: string
+    },
+  ): Promise<AgentMemoryResponse> {
+    return request<AgentMemoryResponse>(`/api/office/agents/${encodeURIComponent(agentName)}/memory`, {
+      method: 'PUT',
+      requireToken: true,
+      body: JSON.stringify(body),
     })
   },
 

@@ -11,6 +11,18 @@ from pathlib import Path
 
 from .llm import resolve_litellm_config_path
 
+ALLOWED_LITELLM_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def validate_litellm_host(host: str) -> str:
+    """Garante bind estritamente loopback (hardening pós-CVEs 2026 do LiteLLM)."""
+    normalized = host.strip().lower()
+    if normalized not in ALLOWED_LITELLM_HOSTS:
+        raise ValueError(
+            f"Host inválido para LiteLLM Proxy ({host!r}); apenas loopback local é permitido."
+        )
+    return normalized
+
 
 def build_litellm_command(
     root: Path | None = None,
@@ -21,6 +33,7 @@ def build_litellm_command(
     extra_args: Sequence[str] = (),
 ) -> list[str]:
     """Monta a linha de comando do proxy LiteLLM preservando venv local."""
+    safe_host = validate_litellm_host(host)
     base = Path(root or Path.cwd()).resolve()
     cfg_path = Path(config) if config else resolve_litellm_config_path(base)
     if not cfg_path.is_absolute():
@@ -30,7 +43,7 @@ def build_litellm_command(
     exe_name = "litellm.exe" if os.name == "nt" else "litellm"
     litellm_bin = scripts_dir / exe_name
     prefix = [str(litellm_bin)] if litellm_bin.is_file() else [sys.executable, "-m", "litellm.proxy.proxy_cli"]
-    return [*prefix, "--config", str(cfg_path), "--host", host, "--port", str(port), *extra_args]
+    return [*prefix, "--config", str(cfg_path), "--host", safe_host, "--port", str(port), *extra_args]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

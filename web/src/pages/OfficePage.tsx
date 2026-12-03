@@ -14,6 +14,7 @@ import {
   Gauge,
   GitPullRequest,
   List,
+  Lock,
   Map as MapIcon,
   Pause,
   Play,
@@ -43,7 +44,10 @@ import {
   type OfficeHandoff,
   type OfficeMetrics,
   type OfficeRelayStatus,
+  type OfficeRoom,
+  type OfficeRoomMode,
   type PromotedCapability,
+  type SecurityPosture,
   type ServiceStatus,
   type Task,
 } from '../api/client'
@@ -164,6 +168,9 @@ export function OfficePage() {
   const [control, setControl] = useState<OfficeControlResponse | null>(null)
   const [recentTasks, setRecentTasks] = useState<Task[]>([])
   const [capabilities, setCapabilities] = useState<PromotedCapability[]>([])
+  const [rooms, setRooms] = useState<OfficeRoom[]>([])
+  const [securityPosture, setSecurityPosture] = useState<SecurityPosture | null>(null)
+  const [roomBusyId, setRoomBusyId] = useState<string | null>(null)
   const [capBusyId, setCapBusyId] = useState<number | null>(null)
   const [capReport, setCapReport] = useState<CapabilityRunResult | null>(null)
   const [orderText, setOrderText] = useState('')
@@ -187,18 +194,21 @@ export function OfficePage() {
 
   const refreshApprovalsAndHealth = useCallback(async () => {
     try {
-      const [approvalsRes, overviewRes, controlRes, tasksRes, capsRes] = await Promise.all([
+      const [approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes] = await Promise.all([
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
         apiClient.getOfficeControl(),
         apiClient.getTasks(),
         apiClient.getCapabilities(),
+        apiClient.getOfficeRooms(),
       ])
       setAllApprovals(approvalsRes.approvals)
       setLitellmStatus(overviewRes.services.litellm.status)
       setControl(controlRes)
       setRecentTasks(tasksRes.tasks.slice(0, 4))
       setCapabilities(capsRes.capabilities)
+      setRooms(roomsRes.rooms)
+      setSecurityPosture(roomsRes.securityPosture)
     } catch {
       // mantém estado atual em falha pontual de polling
     }
@@ -208,13 +218,14 @@ export function OfficePage() {
     setLoading(true)
     setError(null)
     try {
-      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes, capsRes] = await Promise.all([
+      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes, capsRes, roomsRes] = await Promise.all([
         apiClient.getActiveAgents(),
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
         apiClient.getOfficeControl(),
         apiClient.getTasks(),
         apiClient.getCapabilities(),
+        apiClient.getOfficeRooms(),
       ])
       setDesks(activeRes.desks ?? [])
       setHandoffs(activeRes.handoffs ?? [])
@@ -227,6 +238,8 @@ export function OfficePage() {
       setControl(controlRes)
       setRecentTasks(tasksRes.tasks.slice(0, 4))
       setCapabilities(capsRes.capabilities)
+      setRooms(roomsRes.rooms)
+      setSecurityPosture(roomsRes.securityPosture)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao carregar estado do Escritório.')
     } finally {
@@ -311,6 +324,27 @@ export function OfficePage() {
       setError(err instanceof Error ? err.message : 'Falha ao alternar pausa da fábrica.')
     } finally {
       setControlBusy(false)
+    }
+  }
+
+  const toggleRoomMode = async (room: OfficeRoom, nextMode: OfficeRoomMode) => {
+    if (roomBusyId) return
+    setRoomBusyId(room.id)
+    setError(null)
+    setFeedback(null)
+    try {
+      const res = await apiClient.setOfficeRoomMode(room.id, nextMode)
+      setRooms(res.rooms)
+      setSecurityPosture(res.securityPosture)
+      setFeedback(
+        `Sala ${res.room.name} atualizada para ${
+          nextMode === 'self_build' ? 'Operação Liberada' : nextMode === 'observacao' ? 'Observação (Somente Leitura)' : 'Pausada'
+        }.`,
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao atualizar modo da sala.')
+    } finally {
+      setRoomBusyId(null)
     }
   }
 
@@ -652,6 +686,21 @@ export function OfficePage() {
               <Clock className="w-3 h-3 text-[#00FFA7]" />
               Última atividade {formatRelativeSeconds(lastActivityMs, nowMs)}
             </span>
+
+            {securityPosture && (
+              <span
+                title={securityPosture.summary}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 text-xs font-medium rounded-full border ${
+                  securityPosture.montyAvailable
+                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/35'
+                    : 'bg-amber-500/10 text-amber-300 border-amber-500/35'
+                }`}
+              >
+                <ShieldCheck className="w-3 h-3" />
+                Blindagem: Monty {securityPosture.montyAvailable ? 'ON' : 'OFF'} ·{' '}
+                {securityPosture.isolationMode === 'mxc_appcontainer' ? 'AppContainer mxc' : 'Pasta Isolada'} · Portão SAST
+              </span>
+            )}
           </div>
 
           {/* Controles rápidos */}
@@ -814,6 +863,76 @@ export function OfficePage() {
             <div className="text-lg font-bold font-mono">{scoreboard.waitingOk}</div>
           </button>
         </div>
+
+        {/* Salas da Holding (Multi-Salas) */}
+        {rooms.length > 0 && (
+          <div className="pt-2.5 border-t border-[#344054]/70 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Building2 className="w-4 h-4 text-[#00FFA7]" />
+                <span className="text-xs uppercase tracking-wider font-semibold text-[#D0D5DD]">
+                  Salas da Holding
+                </span>
+              </div>
+              <span className="text-[11px] text-[#98A2B3]">
+                Salas novas iniciam em observação até liberação explícita do CEO
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+              {rooms.map((room) => {
+                const isOp = room.mode === 'self_build'
+                const isObs = room.mode === 'observacao'
+                return (
+                  <div
+                    key={room.id}
+                    className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 ${
+                      isOp
+                        ? 'bg-[#00FFA7]/5 border-[#00FFA7]/35'
+                        : 'bg-[#0C111D] border-[#344054]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-[#F9FAFB] truncate">{room.name}</span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded-full border ${
+                            isOp
+                              ? 'bg-[#00FFA7]/15 text-[#00FFA7] border-[#00FFA7]/40'
+                              : isObs
+                                ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                          }`}
+                        >
+                          {isObs && <Lock className="w-2.5 h-2.5" />}
+                          {isOp ? 'Operação' : isObs ? 'Observação' : 'Pausada'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#98A2B3] truncate" title={room.description}>
+                        {room.description}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={roomBusyId === room.id}
+                      onClick={() => void toggleRoomMode(room, isOp ? 'observacao' : 'self_build')}
+                      className={`shrink-0 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50 ${
+                        isOp
+                          ? 'bg-[#0C111D] border-[#344054] text-[#D0D5DD] hover:text-amber-300'
+                          : 'bg-[#00FFA7]/15 border-[#00FFA7]/40 text-[#00FFA7] hover:bg-[#00FFA7]/25'
+                      }`}
+                    >
+                      {roomBusyId === room.id
+                        ? '...'
+                        : isOp
+                          ? 'Colocar em Observação'
+                          : 'Liberar Execução'}
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Faixa Potência da Fábrica */}
         {metrics && (

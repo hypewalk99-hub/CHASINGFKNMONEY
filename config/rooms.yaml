@@ -1,0 +1,16 @@
+rooms:
+  - id: fabrica-24-7
+    name: Fábrica 24/7
+    description: Operação principal autônoma de evolução de skills, tools e entregas internas.
+    default_mode: self_build
+    target_path: sandbox/
+  - id: clips-studio
+    name: Clips Studio
+    description: Sala de produção e corte de vídeos curtos (inicia em observação até liberação do CEO).
+    default_mode: observacao
+    target_path: sandbox/clips-studio
+  - id: dark-studio
+    name: Dark Studio
+    description: Sala de canais dark e automação audiovisual (inicia em observação até liberação do CEO).
+    default_mode: observacao
+    target_path: sandbox/dark-studio

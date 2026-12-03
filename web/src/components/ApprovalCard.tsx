@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, Code2, FileText, ShieldAlert, ShieldBan, X } from 'lucide-react'
-import { apiClient, type Approval } from '../api/client'
+import { Check, ChevronDown, ChevronRight, Code2, FileText, ShieldAlert, ShieldBan, ShieldCheck, X } from 'lucide-react'
+import { apiClient, type Approval, type SecurityGateReport } from '../api/client'
 import { buildLineDiff } from '../office/diff'
 import { friendlyAgentName, humanizeSummary, stripTechnicalIds } from '../office/humanize'
 
@@ -66,6 +66,10 @@ export function ApprovalCard({ approval, onDecided }: ApprovalCardProps) {
     : []
   const scoreBefore = typeof payload.scoreBefore === 'number' ? payload.scoreBefore : null
   const scoreAfter = typeof payload.scoreAfter === 'number' ? payload.scoreAfter : null
+  const securityGate =
+    payload.securityGate && typeof payload.securityGate === 'object'
+      ? (payload.securityGate as SecurityGateReport)
+      : null
   const beforeContent = String(payload.beforeContent || '')
   const afterContent = String(
     payload.afterContent || payload.skillContent || (payload.agentSpec ? JSON.stringify(payload.agentSpec, null, 2) : ''),
@@ -110,6 +114,21 @@ export function ApprovalCard({ approval, onDecided }: ApprovalCardProps) {
               {routeLabel}
             </span>
             {riskBadge(riskLevel)}
+            {securityGate && (
+              <span
+                title={securityGate.summary}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-full border ${
+                  securityGate.status === 'blocked'
+                    ? 'bg-red-500/15 text-red-300 border-red-500/40'
+                    : securityGate.status === 'warnings'
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                      : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                }`}
+              >
+                <ShieldCheck className="w-3 h-3" />
+                {securityGate.status === 'blocked' ? 'Portão bloqueado' : 'Segurança verificada'}
+              </span>
+            )}
             {approval.agentName && (
               <span className="text-[11px] text-[#98A2B3]">
                 por {friendlyAgentName(approval.agentName)}

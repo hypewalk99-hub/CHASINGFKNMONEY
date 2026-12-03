@@ -406,6 +406,43 @@ export interface CapabilityPublishPrResult {
   prUrl: string
 }
 
+export interface SecurityGateReport {
+  status: 'passed' | 'warnings' | 'blocked' | string
+  checkedFiles: string[]
+  toolsUsed: string[]
+  blockingFindings: string[]
+  warnings: string[]
+  summary: string
+}
+
+export interface SecurityPosture {
+  isolationMode: 'mxc_appcontainer' | 'python_sandbox_only' | string
+  mxcAvailable: boolean
+  montyAvailable: boolean
+  montyVersion: string | null
+  sastTools: { ruff?: boolean; bandit?: boolean; gitleaks?: boolean }
+  litellmLoopbackOnly: boolean
+  summary: string
+}
+
+export type OfficeRoomMode = 'observacao' | 'self_build' | 'pausada'
+
+export interface OfficeRoom {
+  id: string
+  name: string
+  description: string
+  mode: OfficeRoomMode
+  readonly: boolean
+  targetPath: string
+  updatedAt: string | null
+  updatedBy: string
+}
+
+export interface OfficeRoomsResponse {
+  rooms: OfficeRoom[]
+  securityPosture: SecurityPosture
+}
+
 export type TaskStatus = 'todo' | 'in_progress' | 'blocked' | 'done'
 export type TaskPriority = 'low' | 'medium' | 'high'
 
@@ -712,6 +749,21 @@ export const apiClient = {
     return request<CapabilityPublishPrResult>(`/api/office/capabilities/${capId}/publish-pr`, {
       method: 'POST',
       requireToken: true,
+    })
+  },
+
+  getOfficeRooms(): Promise<OfficeRoomsResponse> {
+    return request<OfficeRoomsResponse>('/api/office/rooms')
+  },
+
+  setOfficeRoomMode(
+    roomId: string,
+    mode: OfficeRoomMode,
+  ): Promise<{ room: OfficeRoom; rooms: OfficeRoom[]; securityPosture: SecurityPosture }> {
+    return request(`/api/office/rooms/${encodeURIComponent(roomId)}/mode`, {
+      method: 'POST',
+      requireToken: true,
+      body: JSON.stringify({ mode }),
     })
   },
 

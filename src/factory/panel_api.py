@@ -39,6 +39,7 @@ from .panel.common import (
     _read_db, _sse, _tables, _task_json,
 )
 from .panel.control import apply_approval_decision, register_control_routes
+from .panel.rooms import register_room_routes
 from .panel.queries import (
     _active_runs, _agent_catalog, _default_chat_events, _fallback_aliases,
     _office_digest, _office_snapshot, _origin_matches, _pending_approval_count,
@@ -610,6 +611,7 @@ def create_app(
     register_catalog_routes(app, root, database)
     register_usage_routes(app, database, cooldown_checker=lambda alias: alias_cooldown_active(alias))
     register_control_routes(app, root, database)
+    register_room_routes(app, root=root, database=database)
 
     @app.get("/{page:path}", include_in_schema=False)
     def spa(page: str):

@@ -26,6 +26,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import FileResponse, StreamingResponse
 
+from .nightly_challenger import record_durable_lesson
+from .office_control import get_office_control, quarantine_target, record_target_outcome
 from .panel.catalog import _list_skills, _memory_count, register_catalog_routes
 from .panel.common import (
     _JSON, _MUTATIONS, _PROTECTED_PATHS, ApiError, ApprovalDecision,
@@ -33,6 +35,7 @@ from .panel.common import (
     _agent_name, _ensure_runtime_tables, _error, _open_wal, _public_approval,
     _read_db, _sse, _tables, _task_json,
 )
+from .panel.control import register_control_routes
 from .panel.queries import (
     _active_runs, _agent_catalog, _default_chat_events, _fallback_aliases,
     _office_digest, _office_snapshot, _origin_matches, _pending_approval_count,
@@ -44,7 +47,11 @@ from .panel.workspace import _workspace_path, register_workspace_routes
 from .runner import TaskAlreadyDecidedError, TaskNotFoundError, run_task
 from .scheduler import _load_dotenv_if_present, run_factory_loop, run_relay_once
 from .secrets_scanner import mask_secrets
-from .self_build import promote_approved_capability, reject_pending_approvals
+from .self_build import (
+    promote_approved_capability,
+    reject_pending_approvals,
+    update_manual_panel_task_state,
+)
 from .telemetry_budget import alias_cooldown_active, get_office_activity
 from .ticket_inbox import get_active_ticket, get_office_desks, mark_approval_resolved_in_office
 
@@ -269,6 +276,9 @@ def create_app(
     async def trigger_office_cycle(body: OfficeCycleRequest | None = None, force: bool = True):
         nonlocal manual_cycle_task
         effective_force = body.force if body is not None else force
+        ctrl = await asyncio.to_thread(get_office_control, database, root)
+        if ctrl["paused"]:
+            return {"triggered": False, "status": "paused"}
         if manual_cycle_task is not None and not manual_cycle_task.done():
             return {"triggered": False, "status": "busy"}
         if await asyncio.to_thread(get_active_ticket, database) is not None:
@@ -432,18 +442,74 @@ def create_app(
             _rollback_approval(database, approval_id, decision)
             logger.warning("Falha ao retomar aprovação (%s).", mask_secrets(type(error).__name__))
             raise ApiError(503, "APPROVAL_RESUME_FAILED", "Approval could not be resumed") from error
+        try:
+            parsed_payload = json.loads(row["payload_json"] or "{}")
+        except (TypeError, ValueError):
+            parsed_payload = {}
+        payload_dict = parsed_payload if isinstance(parsed_payload, dict) else {}
+        target_key = str(payload_dict.get("targetKey") or payload_dict.get("skillName") or "").strip()
+        source_task_id = str(payload_dict.get("sourceTaskId") or "").strip()
+        title_label = str(payload_dict.get("title") or row["summary"] or approval_id)
+        clean_comment = mask_secrets((body.comment or "").strip())
+
         promotion = None
+        quarantine_info = None
         if decision == "approved":
-            try:
-                parsed_payload = json.loads(row["payload_json"] or "{}")
-            except (TypeError, ValueError):
-                parsed_payload = {}
-            if isinstance(parsed_payload, dict):
+            if payload_dict:
                 try:
-                    promotion = await asyncio.to_thread(promote_approved_capability, root, database, parsed_payload)
+                    promotion = await asyncio.to_thread(promote_approved_capability, root, database, payload_dict)
                 except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
                     logger.warning("Promoção de capacidade falhou (%s).", mask_secrets(type(error).__name__))
                     promotion = {"promoted": False, "error": mask_secrets(str(error))}
+            if target_key:
+                await asyncio.to_thread(
+                    record_target_outcome, database, target_key,
+                    target_label=title_label, target_kind=str(payload_dict.get("route") or "skill"),
+                    succeeded=True, reason="Aprovado pelo CEO.",
+                )
+            if source_task_id:
+                await asyncio.to_thread(
+                    update_manual_panel_task_state, database, source_task_id,
+                    status="done", locked_by=None, summary=f"Aprovado pelo CEO: {title_label}",
+                )
+        else:
+            if clean_comment:
+                try:
+                    await asyncio.to_thread(
+                        record_durable_lesson,
+                        database,
+                        root_cause=f"CEO rejeitou '{title_label[:120]}': {clean_comment[:300]}",
+                        fix_applied="Proposta rejeitada pelo CEO no painel.",
+                        preventive_rule=f"Respeitar orientação do CEO para {target_key or 'entregas'}: {clean_comment[:240]}",
+                        source="ceo_feedback",
+                        dedupe_key=f"ceo-reject:{approval_id}",
+                    )
+                except ValueError:
+                    pass
+            if body.quarantineHours:
+                q_key = target_key or title_label
+                try:
+                    quarantine_info = await asyncio.to_thread(
+                        quarantine_target, database, q_key,
+                        target_label=title_label,
+                        target_kind=str(payload_dict.get("route") or "skill"),
+                        hours=float(body.quarantineHours),
+                        reason=clean_comment or "Quarentena 24h aplicada pelo CEO.",
+                    )
+                except ValueError:
+                    quarantine_info = None
+            elif target_key:
+                await asyncio.to_thread(
+                    record_target_outcome, database, target_key,
+                    target_label=title_label, target_kind=str(payload_dict.get("route") or "skill"),
+                    succeeded=False, reason=clean_comment or "Rejeitado pelo CEO.",
+                )
+            if source_task_id:
+                await asyncio.to_thread(
+                    update_manual_panel_task_state, database, source_task_id,
+                    status="blocked", locked_by=None, summary=f"Rejeitado pelo CEO: {clean_comment or title_label}",
+                )
+
         result, resumed = decision, task_run is not None
         if task_run is not None:
             stored = json.dumps({"decision": decision, "promotion": promotion}, ensure_ascii=False) if promotion else result
@@ -459,6 +525,8 @@ def create_app(
         }
         if promotion is not None:
             response_payload["promotion"] = promotion
+        if quarantine_info is not None:
+            response_payload["quarantine"] = quarantine_info
         return response_payload
 
     @app.get("/api/tasks")
@@ -572,6 +640,7 @@ def create_app(
     register_workspace_routes(app, root)
     register_catalog_routes(app, root, database)
     register_usage_routes(app, database, cooldown_checker=lambda alias: alias_cooldown_active(alias))
+    register_control_routes(app, root, database)
 
     @app.get("/{page:path}", include_in_schema=False)
     def spa(page: str):

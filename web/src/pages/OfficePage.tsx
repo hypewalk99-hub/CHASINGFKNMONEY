@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
   ArrowRight,
@@ -10,12 +11,16 @@ import {
   Code2,
   List,
   Map as MapIcon,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldAlert,
+  ShieldBan,
   ShieldCheck,
   Sparkles,
+  Unlock,
   Volume2,
   VolumeX,
 } from 'lucide-react'
@@ -24,11 +29,14 @@ import {
   subscribeOfficeStream,
   type Approval,
   type OfficeActiveTicket,
+  type OfficeControlResponse,
   type OfficeDesk,
   type OfficeDeskStatus,
+  type OfficeFocusMode,
   type OfficeHandoff,
   type OfficeRelayStatus,
   type ServiceStatus,
+  type Task,
 } from '../api/client'
 import { ApprovalCard } from '../components/ApprovalCard'
 import { AgentInspector } from '../office/AgentInspector'
@@ -93,12 +101,33 @@ function isSameLocalDay(iso: string | null | undefined, now: Date): boolean {
   )
 }
 
+const FOCUS_OPTIONS: Array<{ value: OfficeFocusMode; label: string; hint: string }> = [
+  { value: 'balanced', label: 'Equilibrado', hint: 'Encomendas + evolução + ferramentas' },
+  { value: 'evolution', label: 'Auto-Evolução', hint: 'Prioriza melhorar habilidades' },
+  { value: 'tools', label: 'Ferramentas Internas', hint: 'Prioriza utilitários e especialistas' },
+  { value: 'manual_only', label: 'Só Minhas Encomendas', hint: 'Executa apenas pedidos seus' },
+]
+
+const TASK_STATUS_LABEL: Record<Task['status'], { label: string; cls: string }> = {
+  todo: { label: 'Na fila', cls: 'bg-slate-500/15 text-slate-300 border-slate-500/40' },
+  in_progress: { label: 'Em execução', cls: 'bg-[#00FFA7]/15 text-[#00FFA7] border-[#00FFA7]/40' },
+  blocked: { label: 'Bloqueada', cls: 'bg-red-500/15 text-red-300 border-red-500/40' },
+  done: { label: 'Concluída', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
+}
+
 export function OfficePage() {
+  const [searchParams, setSearchParams] = useSearchParams()
   const [desks, setDesks] = useState<OfficeDesk[]>([])
   const [handoffs, setHandoffs] = useState<OfficeHandoff[]>([])
   const [activeTicket, setActiveTicket] = useState<OfficeActiveTicket | null>(null)
   const [relay, setRelay] = useState<OfficeRelayStatus | null>(null)
   const [allApprovals, setAllApprovals] = useState<Approval[]>([])
+  const [control, setControl] = useState<OfficeControlResponse | null>(null)
+  const [recentTasks, setRecentTasks] = useState<Task[]>([])
+  const [orderText, setOrderText] = useState('')
+  const [controlBusy, setControlBusy] = useState(false)
+  const [orderBusy, setOrderBusy] = useState(false)
+  const [showApprovalsQueue, setShowApprovalsQueue] = useState(() => searchParams.get('approvals') === 'open')
   const [litellmStatus, setLitellmStatus] = useState<ServiceStatus>('offline')
   const [streamConnected, setStreamConnected] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -116,12 +145,16 @@ export function OfficePage() {
 
   const refreshApprovalsAndHealth = useCallback(async () => {
     try {
-      const [approvalsRes, overviewRes] = await Promise.all([
+      const [approvalsRes, overviewRes, controlRes, tasksRes] = await Promise.all([
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
+        apiClient.getOfficeControl(),
+        apiClient.getTasks(),
       ])
       setAllApprovals(approvalsRes.approvals)
       setLitellmStatus(overviewRes.services.litellm.status)
+      setControl(controlRes)
+      setRecentTasks(tasksRes.tasks.slice(0, 4))
     } catch {
       // mantém estado atual em falha pontual de polling
     }
@@ -131,10 +164,12 @@ export function OfficePage() {
     setLoading(true)
     setError(null)
     try {
-      const [activeRes, approvalsRes, overviewRes] = await Promise.all([
+      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes] = await Promise.all([
         apiClient.getActiveAgents(),
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
+        apiClient.getOfficeControl(),
+        apiClient.getTasks(),
       ])
       setDesks(activeRes.desks ?? [])
       setHandoffs(activeRes.handoffs ?? [])
@@ -142,6 +177,8 @@ export function OfficePage() {
       setRelay(activeRes.relay ?? null)
       setAllApprovals(approvalsRes.approvals)
       setLitellmStatus(overviewRes.services.litellm.status)
+      setControl(controlRes)
+      setRecentTasks(tasksRes.tasks.slice(0, 4))
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao carregar estado do Escritório.')
     } finally {
@@ -184,15 +221,121 @@ export function OfficePage() {
     try {
       const res = await apiClient.triggerOfficeCycle(true)
       setFeedback(
-        res.triggered
-          ? 'Nova rodada da equipe iniciada em segundo plano.'
-          : 'A equipe já está trabalhando em uma tarefa neste momento.',
+        res.status === 'paused'
+          ? 'A fábrica está pausada. Clique em "Retomar Fábrica" para iniciar rodadas.'
+          : res.triggered
+            ? 'Nova rodada da equipe iniciada em segundo plano.'
+            : 'A equipe já está trabalhando em uma tarefa neste momento.',
       )
       window.setTimeout(() => void refreshAll(), 600)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Não foi possível iniciar uma rodada.')
     } finally {
       setTriggerBusy(false)
+    }
+  }
+
+  const togglePause = async () => {
+    if (controlBusy) return
+    const nextPaused = !(control?.paused ?? false)
+    setControlBusy(true)
+    setError(null)
+    setFeedback(null)
+    try {
+      const updated = await apiClient.updateOfficeControl({
+        paused: nextPaused,
+        pauseReason: nextPaused ? 'Pausada manualmente pelo CEO no Escritório.' : '',
+      })
+      setControl(updated)
+      setFeedback(
+        nextPaused
+          ? 'Fábrica pausada. Nenhuma nova rodada automática será iniciada até você retomar.'
+          : 'Fábrica retomada! A equipe voltou a operar normalmente.',
+      )
+      void refreshApprovalsAndHealth()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao alternar pausa da fábrica.')
+    } finally {
+      setControlBusy(false)
+    }
+  }
+
+  const changeFocusMode = async (focusMode: OfficeFocusMode) => {
+    if (controlBusy) return
+    setControlBusy(true)
+    setError(null)
+    setFeedback(null)
+    try {
+      const updated = await apiClient.updateOfficeControl({ focusMode })
+      setControl(updated)
+      const opt = FOCUS_OPTIONS.find((o) => o.value === focusMode)
+      setFeedback(`Foco da equipe atualizado para "${opt?.label ?? focusMode}".`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao atualizar foco da equipe.')
+    } finally {
+      setControlBusy(false)
+    }
+  }
+
+  const submitOrder = async () => {
+    const title = orderText.trim()
+    if (!title || orderBusy) return
+    setOrderBusy(true)
+    setError(null)
+    setFeedback(null)
+    try {
+      await apiClient.createTask({
+        title: title.slice(0, 140),
+        description: title,
+        priority: 'high',
+      })
+      setOrderText('')
+      if (!control?.paused && activeTicket === null) {
+        await apiClient.triggerOfficeCycle(true)
+        setFeedback('Encomenda registrada e enviada para a equipe iniciar agora!')
+      } else if (control?.paused) {
+        setFeedback('Encomenda salva na fila. Retome a fábrica quando quiser executá-la.')
+      } else {
+        setFeedback('Encomenda salva com prioridade alta na fila da equipe.')
+      }
+      window.setTimeout(() => void refreshAll(), 500)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Não foi possível enviar a encomenda.')
+    } finally {
+      setOrderBusy(false)
+    }
+  }
+
+  const quarantineLoopTarget = async (targetLabel: string) => {
+    setControlBusy(true)
+    setError(null)
+    try {
+      await apiClient.quarantineTarget({
+        targetKey: targetLabel,
+        targetLabel,
+        hours: 24,
+        reason: 'Quarentena de 24h aplicada pelo CEO após alerta de loop sem avanço.',
+      })
+      setFeedback(`"${targetLabel}" colocado em quarentena por 24h.`)
+      await refreshAll()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao colocar alvo em quarentena.')
+    } finally {
+      setControlBusy(false)
+    }
+  }
+
+  const releaseTarget = async (targetKey: string) => {
+    setControlBusy(true)
+    setError(null)
+    try {
+      await apiClient.releaseQuarantine(targetKey)
+      setFeedback(`Alvo "${targetKey}" liberado da quarentena.`)
+      await refreshAll()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao liberar quarentena.')
+    } finally {
+      setControlBusy(false)
     }
   }
 
@@ -228,6 +371,12 @@ export function OfficePage() {
     () => allApprovals.filter((a) => a.status === 'pending'),
     [allApprovals],
   )
+
+  useEffect(() => {
+    if (searchParams.get('approvals') === 'open') {
+      setShowApprovalsQueue(true)
+    }
+  }, [searchParams])
 
   const orderedDesks = useMemo(
     () =>
@@ -342,13 +491,23 @@ export function OfficePage() {
 
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 text-xs font-semibold rounded-full border ${
-                factoryOn
-                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                  : 'bg-red-500/15 text-red-300 border-red-500/40'
+                control?.paused
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                  : factoryOn
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                    : 'bg-red-500/15 text-red-300 border-red-500/40'
               }`}
             >
-              <span className={`w-2 h-2 rounded-full ${factoryOn ? 'bg-emerald-400 animate-pulse' : 'bg-red-400'}`} />
-              Fábrica {factoryOn ? 'ON' : 'OFF'}
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  control?.paused
+                    ? 'bg-amber-400'
+                    : factoryOn
+                      ? 'bg-emerald-400 animate-pulse'
+                      : 'bg-red-400'
+                }`}
+              />
+              {control?.paused ? 'Fábrica PAUSADA' : `Fábrica ${factoryOn ? 'ON' : 'OFF'}`}
             </span>
 
             <span
@@ -444,8 +603,22 @@ export function OfficePage() {
 
             <button
               type="button"
+              onClick={() => void togglePause()}
+              disabled={controlBusy}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-semibold text-xs cursor-pointer disabled:opacity-40 ${
+                control?.paused
+                  ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'bg-amber-500/15 border-amber-400/50 text-amber-200 hover:bg-amber-500/25'
+              }`}
+            >
+              {control?.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+              {control?.paused ? 'Retomar Fábrica' : 'Pausar Fábrica'}
+            </button>
+
+            <button
+              type="button"
               onClick={() => void triggerCycle()}
-              disabled={triggerBusy || activeTicket !== null}
+              disabled={triggerBusy || activeTicket !== null || Boolean(control?.paused)}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00FFA7] text-[#0C111D] font-semibold text-xs hover:opacity-90 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
             >
               <Play className="w-3.5 h-3.5" />
@@ -492,6 +665,7 @@ export function OfficePage() {
           <button
             type="button"
             onClick={() => {
+              setShowApprovalsQueue(true)
               if (firstWaitingAgent) {
                 setViewMode('2d')
                 setSelectedAgent(firstWaitingAgent)
@@ -517,15 +691,145 @@ export function OfficePage() {
         </div>
       </section>
 
+      {/* Volante do CEO: Foco da equipe + Nova Encomenda */}
+      <section className="p-3.5 rounded-xl bg-[#182230] border border-[#344054] space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="text-[11px] uppercase tracking-wider text-[#667085] font-semibold">
+              Foco da Equipe (Volante do CEO)
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {FOCUS_OPTIONS.map((opt) => {
+                const active = (control?.focusMode ?? 'balanced') === opt.value
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={controlBusy}
+                    onClick={() => void changeFocusMode(opt.value)}
+                    title={opt.hint}
+                    className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                      active
+                        ? 'bg-[#1a2744] border-[#00FFA7]/60 text-[#00FFA7]'
+                        : 'bg-[#0C111D] border-[#344054] text-[#D0D5DD] hover:bg-[#1e2d3d]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              void submitOrder()
+            }}
+            className="flex-1 lg:max-w-xl flex items-center gap-2"
+          >
+            <input
+              type="text"
+              value={orderText}
+              onChange={(e) => setOrderText(e.target.value)}
+              placeholder="Nova encomenda para a equipe (ex.: criar ferramenta de resumo semanal)..."
+              disabled={orderBusy}
+              className="flex-1 px-3 py-2 rounded-lg bg-[#0C111D] border border-[#344054] text-xs text-[#F9FAFB] placeholder-[#667085] focus:outline-none focus:border-[#00FFA7]"
+            />
+            <button
+              type="submit"
+              disabled={!orderText.trim() || orderBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#00FFA7] text-[#0C111D] text-xs font-semibold hover:opacity-90 disabled:opacity-40 cursor-pointer shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {orderBusy ? 'Enviando...' : 'Enviar p/ Equipe'}
+            </button>
+          </form>
+        </div>
+
+        {recentTasks.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-[#344054]/60">
+            {recentTasks.map((t) => {
+              const st = TASK_STATUS_LABEL[t.status]
+              return (
+                <div
+                  key={t.id}
+                  className="px-3 py-1.5 rounded-lg bg-[#0C111D] border border-[#344054] flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium text-[#F9FAFB] truncate">{t.title}</div>
+                    {t.resultSummary && (
+                      <div className="text-[11px] text-[#98A2B3] truncate">{t.resultSummary}</div>
+                    )}
+                  </div>
+                  <span className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border shrink-0 ${st.cls}`}>
+                    {st.label}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
       {/* Detector de loop em falso */}
       {loopWarning && (
-        <div className="p-3.5 rounded-xl bg-amber-100 border border-amber-300 text-amber-950 flex items-start gap-3 shadow-sm">
-          <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-          <div className="text-sm">
-            <span className="font-bold">Possível loop sem avanço detectado:</span>{' '}
-            o alvo <strong>“{loopWarning.targetLabel}”</strong> foi reprovado{' '}
-            <strong>{loopWarning.consecutiveRejections} vezes seguidas</strong> sem ganho real.
-            Considere pausar ou trocar a prioridade na aba Tarefas.
+        <div className="p-3.5 rounded-xl bg-amber-100 border border-amber-300 text-amber-950 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-start gap-2.5 text-sm">
+            <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">Possível loop sem avanço detectado:</span>{' '}
+              o alvo <strong>“{loopWarning.targetLabel}”</strong> foi reprovado{' '}
+              <strong>{loopWarning.consecutiveRejections} vezes seguidas</strong> sem ganho real.
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={controlBusy}
+              onClick={() => void quarantineLoopTarget(loopWarning.targetLabel)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-800 text-amber-50 text-xs font-semibold hover:bg-amber-900 cursor-pointer"
+            >
+              <ShieldBan className="w-3.5 h-3.5" /> Quarentena 24h
+            </button>
+            {!control?.paused && (
+              <button
+                type="button"
+                disabled={controlBusy}
+                onClick={() => void togglePause()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-800/40 text-amber-950 text-xs font-semibold hover:bg-amber-200 cursor-pointer"
+              >
+                <Pause className="w-3.5 h-3.5" /> Pausar Fábrica
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Alvos em quarentena (24h) */}
+      {control && control.quarantines.length > 0 && (
+        <div className="p-3 rounded-xl bg-slate-900/80 border border-amber-500/40 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-amber-200">
+            <ShieldBan className="w-4 h-4 text-amber-400 shrink-0" />
+            <span className="font-semibold">Em quarentena (24h):</span>
+            <div className="flex flex-wrap gap-2">
+              {control.quarantines.map((q) => (
+                <span
+                  key={q.targetKey}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-100"
+                >
+                  <span>{q.targetLabel}</span>
+                  <button
+                    type="button"
+                    onClick={() => void releaseTarget(q.targetKey)}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-[#00FFA7] hover:underline cursor-pointer"
+                    title="Liberar alvo da quarentena"
+                  >
+                    <Unlock className="w-3 h-3" /> Liberar
+                  </button>
+                </span>
+              ))}
+            </div>
           </div>
         </div>
       )}
@@ -626,27 +930,69 @@ export function OfficePage() {
             )}
           </div>
 
-          {/* Aviso de aprovação pendente se o inspetor estiver fechado */}
-          {pendingApprovals.length > 0 && !selectedAgent && (
+          {/* Aviso de aprovação pendente ou fila aberta */}
+          {pendingApprovals.length > 0 && (showApprovalsQueue ? (
+            <section className="p-4 rounded-xl bg-[#182230] border border-purple-400/50 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-purple-300" />
+                  <h2 className="text-sm font-semibold text-[#F9FAFB]">
+                    Esperando seu OK ({pendingApprovals.length})
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowApprovalsQueue(false)
+                    if (searchParams.has('approvals')) {
+                      searchParams.delete('approvals')
+                      setSearchParams(searchParams, { replace: true })
+                    }
+                  }}
+                  className="text-xs text-[#98A2B3] hover:text-[#F9FAFB] cursor-pointer"
+                >
+                  Recolher
+                </button>
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {pendingApprovals.map((item) => (
+                  <ApprovalCard
+                    key={item.id}
+                    approval={item}
+                    onDecided={() => void refreshAll()}
+                  />
+                ))}
+              </div>
+            </section>
+          ) : !selectedAgent ? (
             <div className="p-3 rounded-xl bg-purple-500/15 border border-purple-400/50 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-sm text-purple-100">
                 <ShieldAlert className="w-5 h-5 text-purple-300 shrink-0" />
                 <span>
                   <strong>{pendingApprovals.length}</strong>{' '}
-                  {pendingApprovals.length === 1 ? 'decisão esperando seu OK' : 'decisões esperando seu OK'} — clique no personagem com a mão levantada.
+                  {pendingApprovals.length === 1 ? 'decisão esperando seu OK' : 'decisões esperando seu OK'} — clique no personagem ou abra a fila.
                 </span>
               </div>
-              {firstWaitingAgent && (
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setSelectedAgent(firstWaitingAgent)}
+                  onClick={() => setShowApprovalsQueue(true)}
                   className="px-3 py-1.5 rounded-lg bg-purple-400 text-[#0C111D] text-xs font-semibold hover:opacity-90 cursor-pointer"
                 >
-                  Decidir agora ({friendlyAgentName(firstWaitingAgent)})
+                  Decidir agora ({pendingApprovals.length})
                 </button>
-              )}
+                {firstWaitingAgent && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAgent(firstWaitingAgent)}
+                    className="px-3 py-1.5 rounded-lg border border-purple-400/50 text-purple-100 text-xs font-semibold hover:bg-purple-500/20 cursor-pointer"
+                  >
+                    Ver no mapa ({friendlyAgentName(firstWaitingAgent)})
+                  </button>
+                )}
+              </div>
             </div>
-          )}
+          ) : null)}
 
           {/* Grid inferior: O que já entregaram de verdade + Resumo Recente */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

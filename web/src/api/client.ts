@@ -279,6 +279,32 @@ export interface ApprovalDecisionResponse {
   status: ApprovalStatus
   resumed: boolean
   result: unknown
+  promotion?: unknown
+  quarantine?: unknown
+}
+
+export type OfficeFocusMode = 'balanced' | 'evolution' | 'tools' | 'manual_only'
+
+export interface QuarantinedTarget {
+  targetKey: string
+  targetKind: string
+  targetLabel: string
+  consecutiveFailures: number
+  resetCount: number
+  reason: string
+  quarantinedUntil: string | null
+  remainingSeconds: number
+  active: boolean
+  updatedAt: string
+}
+
+export interface OfficeControlResponse {
+  paused: boolean
+  pauseReason: string
+  focusMode: OfficeFocusMode
+  effectivePriorities: string[]
+  updatedAt: string | null
+  quarantines: QuarantinedTarget[]
 }
 
 export type TaskStatus = 'todo' | 'in_progress' | 'blocked' | 'done'
@@ -293,6 +319,7 @@ export interface Task {
   assignedAgent: string | null
   lockedBy: string | null
   lockedAt: string | null
+  resultSummary?: string | null
   createdAt: string
   updatedAt: string
 }
@@ -519,11 +546,54 @@ export const apiClient = {
     approvalId: string,
     decision: 'approve' | 'reject',
     comment?: string,
+    quarantineHours?: number,
   ): Promise<ApprovalDecisionResponse> {
+    const body: Record<string, unknown> = { decision }
+    if (comment) body.comment = comment
+    if (quarantineHours) body.quarantineHours = quarantineHours
     return request<ApprovalDecisionResponse>(`/api/approvals/${encodeURIComponent(approvalId)}`, {
       method: 'POST',
       requireToken: true,
-      body: JSON.stringify(comment ? { decision, comment } : { decision }),
+      body: JSON.stringify(body),
+    })
+  },
+
+  getOfficeControl(): Promise<OfficeControlResponse> {
+    return request<OfficeControlResponse>('/api/office/control')
+  },
+
+  updateOfficeControl(input: {
+    paused?: boolean
+    pauseReason?: string
+    focusMode?: OfficeFocusMode
+  }): Promise<OfficeControlResponse> {
+    return request<OfficeControlResponse>('/api/office/control', {
+      method: 'POST',
+      requireToken: true,
+      body: JSON.stringify(input),
+    })
+  },
+
+  quarantineTarget(input: {
+    targetKey: string
+    targetLabel?: string
+    targetKind?: string
+    hours?: number
+    reason?: string
+  }): Promise<{ quarantined: unknown; quarantines: QuarantinedTarget[] }> {
+    return request('/api/office/quarantine', {
+      method: 'POST',
+      requireToken: true,
+      body: JSON.stringify(input),
+    })
+  },
+
+  releaseQuarantine(
+    targetKey: string,
+  ): Promise<{ released: boolean; targetKey: string; quarantines: QuarantinedTarget[] }> {
+    return request(`/api/office/quarantine/${encodeURIComponent(targetKey)}`, {
+      method: 'DELETE',
+      requireToken: true,
     })
   },
 

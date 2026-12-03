@@ -73,6 +73,7 @@ class ChatRequest(BaseModel):
 class ApprovalDecision(BaseModel):
     decision: Literal["approve", "reject"]
     comment: str | None = Field(default=None, max_length=10_000)
+    quarantineHours: float | None = Field(default=None, gt=0, le=720)
 
 
 class BatchRejectRequest(BaseModel):
@@ -139,6 +140,7 @@ def _ensure_runtime_tables(db_path: Path) -> None:
                 assigned_agent TEXT,
                 locked_by TEXT,
                 locked_at TEXT,
+                result_summary TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -149,6 +151,9 @@ def _ensure_runtime_tables(db_path: Path) -> None:
                 last_status TEXT NOT NULL
             );
         """)
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(panel_tasks)").fetchall()}
+        if "result_summary" not in cols:
+            conn.execute("ALTER TABLE panel_tasks ADD COLUMN result_summary TEXT")
 
 
 def _approval_id(user_id: str, session_id: str, invocation_id: str, call_id: str) -> str:
@@ -240,7 +245,7 @@ def _mask_json(value):
 
 
 def _task_json(row: sqlite3.Row) -> dict:
-    return {
+    payload = {
         "id": row["id"],
         "title": mask_secrets(row["title"]),
         "description": mask_secrets(row["description"]),
@@ -252,6 +257,9 @@ def _task_json(row: sqlite3.Row) -> dict:
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
     }
+    if "result_summary" in row.keys() and row["result_summary"] is not None:
+        payload["resultSummary"] = mask_secrets(str(row["result_summary"]))
+    return payload
 
 
 def _sse(data: Mapping) -> bytes:

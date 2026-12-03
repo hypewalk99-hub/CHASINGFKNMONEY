@@ -30,6 +30,7 @@ from .compaction import MemoryLintReport, lint_memory_db
 from .db import SQLITE_TIMEOUT, initialize_db
 from .estudioso import MemorySyncReport, sync_radar_notes_to_memory
 from .evolution import Analysis, EvolutionJob, EvolutionResult, Mutation, evolution_job_key, run_evolution
+from .office_control import get_office_control
 from .runner import RUN_ERRORS
 from .secrets_scanner import mask_secrets, scan_text
 from .squad_workflow import run_relay_cycle
@@ -315,6 +316,7 @@ async def run_relay_once(
     cooldown_seconds: float | None = None,
     step_pause_seconds: float = 0.5,
     force: bool = False,
+    ignore_pause: bool = False,
     allow_live_study: bool = True,
     caller: LlmCaller | None = None,
 ) -> dict[str, object]:
@@ -328,6 +330,18 @@ async def run_relay_once(
     locks.mkdir(exist_ok=True)
     try:
         with FileLock(locks / "relay.lock", timeout=0):
+            ctrl = await asyncio.to_thread(get_office_control, db_path, office)
+            if not ignore_pause and ctrl["paused"]:
+                await asyncio.to_thread(
+                    update_relay_control,
+                    db_path,
+                    last_status="paused",
+                    last_error="",
+                )
+                return {
+                    "status": "paused",
+                    "reason": ctrl["pauseReason"] or "Fábrica pausada pelo operador.",
+                }
             now = time.time()
             control = await asyncio.to_thread(get_relay_control, db_path)
             if not force and control.next_allowed_at > now:

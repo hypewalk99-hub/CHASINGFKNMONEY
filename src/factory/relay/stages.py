@@ -27,10 +27,13 @@ from ..self_build import (
     consult_promoted_specialists,
     count_pending_approvals,
     dequeue_manual_panel_task,
+    effective_skill_content_and_hash,
     normalize_skill_slug,
+    overlay_root,
     search_external_knowledge,
     stage_agent_proposal,
     stage_new_skill,
+    update_manual_panel_task_state,
 )
 from ..ticket_inbox import checkout_single_active, enqueue_and_checkout_active, get_active_ticket, reclaim_stale_locks
 from ..workflow import APP_NAME
@@ -405,6 +408,12 @@ async def run_coder_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> dict[
         f"{ticket_id}:4:coder:{attempt}:revisor", attempt=attempt,
     )
     effective_route = "office_tool" if triage.get("route") == "office_tool" else "coder"
+    before_content = ""
+    for base in (overlay_root(rt.repo) / "tools", rt.repo / "src" / "factory" / "tools"):
+        candidate_prev = base / f"{module_name}.py"
+        if candidate_prev.is_file():
+            before_content = candidate_prev.read_text(encoding="utf-8", errors="replace")
+            break
     return {
         "route": effective_route,
         "project_dir": str(project_dir),
@@ -414,6 +423,7 @@ async def run_coder_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> dict[
         "test_file": str(test_file),
         "code": code,
         "test_code": test_code,
+        "before_content": before_content,
         "pytest_ok": pytest_ok,
         "pytest_detail": pytest_detail,
     }
@@ -538,6 +548,7 @@ async def run_evolution_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> d
             return schema.model_validate(obj if obj is not None else json.loads(raw_json))
 
         structured_client = _caller_structured
+    before_content, _ = await asyncio.to_thread(effective_skill_content_and_hash, rt.repo, skill_name)
     job = build_skill_job(
         skill_name, rt.repo, db_path=rt.db,
         structured_client=structured_client, benchmark_caller=rt.caller, max_attempts=1,
@@ -545,7 +556,22 @@ async def run_evolution_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> d
     evo = await asyncio.to_thread(
         run_evolution, job.repo_path, job.skill_path, job.executor, job.analyst, job.mutator, job.holdout,
         max_attempts=1, min_delta=0.03, max_growth=0.25, min_overlap=0.80, db_path=rt.db,
+        apply_overlay=True, saturation_threshold=0.97,
     )
+    if evo.saturated:
+        return {
+            "route": "evolution",
+            "skill_name": skill_name,
+            "before_content": before_content,
+            "skill_content": "",
+            "saturated": True,
+            "accepted": False,
+            "branch": None,
+            "baseline": evo.baseline,
+            "candidate": evo.baseline,
+            "pytest_ok": False,
+            "pytest_detail": f"saturada ({evo.baseline:.3f} >= 0.97)",
+        }
     evolved_content = ""
     if evo.accepted and evo.branch:
         try:
@@ -562,7 +588,9 @@ async def run_evolution_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> d
     return {
         "route": "evolution",
         "skill_name": skill_name,
+        "before_content": before_content,
         "skill_content": evolved_content,
+        "saturated": False,
         "accepted": evo.accepted,
         "branch": evo.branch,
         "baseline": evo.baseline,
@@ -735,6 +763,11 @@ async def run_approval_stage(rt: RelayRuntime, node_input: dict[str, Any]) -> di
         summary=approval_summary, payload=approval_payload,
     )
     await _record_relay_memory(rt.db, ticket_id, title, str(review.get("summary", "")))
+    if opp.get("source_kind") == "manual_task" and opp.get("source_id"):
+        await asyncio.to_thread(
+            update_manual_panel_task_state, rt.db, str(opp["source_id"]),
+            status="in_progress", locked_by="painel", summary=f"Aguardando aprovação: {title}",
+        )
     await rt.pause_step()
     await rt.finish_ticket(
         ticket_id, "revisor", final_agent="painel", final_status="aguardando_aprovacao",

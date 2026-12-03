@@ -59,6 +59,7 @@ class EvolutionResult:
     baseline: float
     candidate: float | None
     circuit_open: bool
+    saturated: bool = False
 
 
 def evolution_job_key(repo: Path, skill_path: Path, head: str, phase: int) -> str:
@@ -178,6 +179,8 @@ def run_evolution(
     max_growth: float | None = None,
     min_overlap: float = 0.0,
     db_path: Path | None = None,
+    apply_overlay: bool = True,
+    saturation_threshold: float | None = None,
 ) -> EvolutionResult:
     """Retorna branch com uma mudança aprovada, ou descarta todas as tentativas."""
     if max_attempts < 1:
@@ -216,14 +219,39 @@ def run_evolution(
             if skill.is_symlink() or not skill.is_file() or not skill.resolve().is_relative_to(worktree.resolve()):
                 raise ValueError("A skill precisa ser um arquivo regular.")
             initial = skill.read_text(encoding="utf-8", newline="")
+            worktree_head = baseline_commit
+            if apply_overlay:
+                overlay_skill = repo / "sandbox" / "self_build_overlay" / "skills" / relative_skill.parent.name / "SKILL.md"
+                if overlay_skill.is_file() and not overlay_skill.is_symlink():
+                    try:
+                        overlay_text = overlay_skill.read_text(encoding="utf-8", newline="")
+                    except (OSError, UnicodeError):
+                        overlay_text = ""
+                    if overlay_text.strip() and not scan_text(overlay_text) and overlay_text != initial:
+                        skill.write_text(overlay_text, encoding="utf-8", newline="")
+                        _git(worktree, "add", "--", relative_skill.as_posix())
+                        _git(
+                            worktree,
+                            "-c",
+                            "user.name=Factory",
+                            "-c",
+                            "user.email=factory@localhost",
+                            "commit",
+                            "-m",
+                            "Overlay base para avaliacao",
+                        )
+                        worktree_head = _git(worktree, "rev-parse", "HEAD").strip()
+                        initial = overlay_text
             seen_hashes: set[str] = {_candidate_hash(initial)}
             baseline = _score(holdout(worktree))
-            if _status(worktree) or _git(worktree, "rev-parse", "HEAD").strip() != baseline_commit:
+            if _status(worktree) or _git(worktree, "rev-parse", "HEAD").strip() != worktree_head:
                 raise RuntimeError("O holdout modificou arquivos no worktree.")
+            if saturation_threshold is not None and baseline >= saturation_threshold:
+                return EvolutionResult(False, None, 0, baseline, baseline, False, saturated=True)
             candidate_score = None
             for attempt in range(1, max_attempts + 1):
                 outcome = executor(worktree)
-                if _status(worktree) or _git(worktree, "rev-parse", "HEAD").strip() != baseline_commit:
+                if _status(worktree) or _git(worktree, "rev-parse", "HEAD").strip() != worktree_head:
                     raise RuntimeError("O executor modificou arquivos no worktree.")
                 try:
                     analysis = Analysis.model_validate(analyst(outcome))
@@ -276,9 +304,11 @@ def run_evolution(
                 if (not _only_skill_changed(worktree, relative_skill)
                     or skill.is_symlink()
                     or skill.read_text(encoding="utf-8", newline="") != updated
-                    or _git(worktree, "rev-parse", "HEAD").strip() != baseline_commit):
+                    or _git(worktree, "rev-parse", "HEAD").strip() != worktree_head):
                     raise RuntimeError("O holdout alterou arquivos fora da mudança proposta.")
                 if _passes_delta(candidate_score, baseline, min_delta):
+                    if worktree_head != baseline_commit:
+                        _git(worktree, "reset", "--soft", baseline_commit)
                     _git(worktree, "add", "--", relative_skill.as_posix())
                     if scan_text(_git(worktree, "show", f":{relative_skill.as_posix()}")):
                         raise ValueError("O conteúdo preparado para commit contém um segredo.")

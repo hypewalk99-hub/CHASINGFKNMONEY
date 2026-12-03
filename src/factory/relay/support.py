@@ -30,8 +30,9 @@ from ..estudioso import IterModelCall, SearchBackend, StudySource, TextFetcher, 
 from ..external_study import ESTUDIOSO_USER_ID
 from ..llm import FAST_MODEL
 from ..memory import SQLiteMemoryService, canonicalize_url_for_dedup
+from ..office_control import get_office_control, is_target_quarantined, normalize_target_key
 from ..secrets_scanner import mask_secrets
-from ..self_build import diagnose_office_opportunities, overlay_root
+from ..self_build import diagnose_office_opportunities, has_pending_approval_for_target, overlay_root
 from ..state_gates import StateTransitionGuard
 from ..telemetry_budget import record_agent_activity
 from ..ticket_inbox import (
@@ -334,13 +335,17 @@ def _pick_db_opportunity(db_path: Path) -> dict[str, Any] | None:
             ).fetchall()
             for row in rows:
                 opp_key = f"radar:{row['dedupe_key']}"
+                partner = str(row["target_partner"] or "coder")
+                target_k = normalize_target_key(partner) or opp_key
+                if is_target_quarantined(db_path, target_k) or has_pending_approval_for_target(db_path, target_k):
+                    continue
                 if not has_ticket_dedupe_key(db_path, opp_key):
-                    partner = str(row["target_partner"] or "coder")
                     title = str(row["concrete_change"] or row["hypothesis"])[:140]
                     return {
                         "dedupe_key": opp_key,
                         "source_kind": "radar_notes",
                         "source_id": str(row["id"]),
+                        "target_key": target_k,
                         "target_partner": partner,
                         "title": title,
                         "problem": (
@@ -359,13 +364,17 @@ def _pick_db_opportunity(db_path: Path) -> dict[str, Any] | None:
             ).fetchall()
             for row in rows:
                 opp_key = f"study:{row['dedupe_key']}"
+                topic = str(row["topic"] or "holding-coder")
+                target_k = normalize_target_key(topic) or opp_key
+                if is_target_quarantined(db_path, target_k) or has_pending_approval_for_target(db_path, target_k):
+                    continue
                 if not has_ticket_dedupe_key(db_path, opp_key):
-                    topic = str(row["topic"] or "holding-coder")
                     title = str(row["title"] or row["source_id"])[:140]
                     return {
                         "dedupe_key": opp_key,
                         "source_kind": "study_notes",
                         "source_id": str(row["id"]),
+                        "target_key": target_k,
                         "target_partner": topic,
                         "title": title,
                         "problem": f"Lição externa ({topic} — {row['title']}): {row['summary']}",
@@ -620,22 +629,58 @@ def _build_approval_payload(
     route = candidate["route"]
     if route in {"coder", "office_tool"}:
         file_list = [Path(candidate["module_file"]).name, Path(candidate["test_file"]).name]
+        raw_target = str(candidate.get("module_name") or opp.get("target_key") or title)
+        after_content = str(candidate.get("code") or "")
+        test_snippet = str(candidate.get("test_code") or "").strip()
+        if test_snippet:
+            after_content = f"{after_content.rstrip()}\n\n# --- Testes ({Path(candidate['test_file']).name}) ---\n{test_snippet}"
+        exec_summary = f"Implementação de ferramenta/código ({file_list[0]}) validada com testes automatizados."
     elif route in {"new_skill", "evolution"}:
-        file_list = [f"src/factory/skills/{candidate.get('skill_name', '')}/SKILL.md"]
+        skill_slug = str(candidate.get("skill_name") or "")
+        file_list = [f"src/factory/skills/{skill_slug}/SKILL.md"]
+        raw_target = skill_slug or str(opp.get("target_key") or title)
+        after_content = str(candidate.get("skill_content") or "")
+        exec_summary = (
+            f"Refinamento da habilidade '{skill_slug}' com ganho comprovado em avaliação cega."
+            if route == "evolution"
+            else f"Criação de nova habilidade '{skill_slug}' para o catálogo da equipe."
+        )
     else:
-        spec_name = str((candidate.get("agent_spec") or {}).get("name") or "")
+        spec = candidate.get("agent_spec") or {}
+        spec_name = str(spec.get("name") or "")
         file_list = [f"agents/{spec_name}/agent.py"]
+        raw_target = spec_name or str(opp.get("target_key") or title)
+        after_content = json.dumps(spec, ensure_ascii=False, indent=2) if spec else ""
+        exec_summary = f"Proposta de novo especialista '{spec_name}': {spec.get('description') or title}"
+
+    target_key = normalize_target_key(raw_target)
+    before_content = mask_secrets(str(candidate.get("before_content") or ""))[:8000]
+    after_content = mask_secrets(after_content)[:8000]
+    pytest_detail = str(review.get("pytest_detail") or "")
+    review_summary = str(review.get("summary") or "")
+    score_before = candidate.get("baseline")
+    score_after = candidate.get("candidate")
+    risk_level = "baixo" if route in {"evolution", "new_skill"} else "medio"
 
     approval_payload: dict[str, Any] = {
         "ticketId": ticket_id,
         "title": title,
         "route": route,
+        "targetKey": target_key,
+        "sourceTaskId": str(opp.get("source_id") or "") if opp.get("source_kind") == "manual_task" else "",
+        "riskLevel": risk_level,
+        "executiveSummary": mask_secrets(exec_summary)[:400],
+        "proofSummary": mask_secrets(f"{pytest_detail} — {review_summary}".strip(" —"))[:400],
+        "scoreBefore": float(score_before) if isinstance(score_before, (int, float)) else None,
+        "scoreAfter": float(score_after) if isinstance(score_after, (int, float)) else None,
+        "beforeContent": before_content,
+        "afterContent": after_content,
         "branch": candidate.get("branch", ""),
         "commit": commit_sha,
         "sandboxProject": candidate.get("project_dir", ""),
         "files": file_list,
-        "pytestDetail": review.get("pytest_detail", ""),
-        "reviewSummary": review.get("summary", ""),
+        "pytestDetail": pytest_detail,
+        "reviewSummary": review_summary,
         "evidenceUrl": opp.get("evidence_url", ""),
         "researchSources": research.get("sources", []),
     }
@@ -716,9 +761,12 @@ async def _record_relay_memory(db_path: Path, ticket_id: str, title: str, review
 
 
 async def _discover_opportunity(rt: RelayRuntime, manual_opp: dict[str, Any] | None) -> dict[str, Any] | None:
-    opportunity = manual_opp
-    if opportunity is None:
-        opportunity = await asyncio.to_thread(_pick_db_opportunity, rt.db)
+    if manual_opp is not None:
+        return manual_opp
+    ctrl = await asyncio.to_thread(get_office_control, rt.db, rt.repo)
+    if ctrl["focusMode"] == "manual_only":
+        return None
+    opportunity = await asyncio.to_thread(_pick_db_opportunity, rt.db)
     if opportunity is None and rt.office_priorities:
         opportunity = await asyncio.to_thread(
             diagnose_office_opportunities, rt.repo, rt.db, priorities=rt.office_priorities,

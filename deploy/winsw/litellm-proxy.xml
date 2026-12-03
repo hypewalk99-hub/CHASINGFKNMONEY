@@ -4,10 +4,9 @@
   <name>CHASINGFKNMONEY LiteLLM Proxy</name>
   <description>Gateway local LiteLLM Proxy na porta 4000 com fallback Ollama.</description>
   <workingdirectory>%BASE%\..\..</workingdirectory>
-  <executable>%BASE%\..\..\.venv\Scripts\litellm.exe</executable>
-  <arguments>--config %LITELLM_CONFIG_PATH% --host 127.0.0.1 --port 4000</arguments>
+  <executable>%BASE%\..\..\.venv\Scripts\python.exe</executable>
+  <arguments>-m factory.litellm_proxy --host 127.0.0.1 --port 4000</arguments>
   <env name="PYTHONUTF8" value="1"/>
-  <env name="LITELLM_CONFIG_PATH" value="config\litellm_combos.example.yaml"/>
   <startmode>Automatic</startmode>
   <onfailure action="restart" delay="10 sec"/>
   <log mode="roll-by-size">

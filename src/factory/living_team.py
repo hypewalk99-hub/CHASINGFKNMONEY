@@ -18,9 +18,11 @@ from filelock import FileLock, Timeout
 
 from .agent_memory import remember_fact
 from .db import SQLITE_TIMEOUT, initialize_db
+from .governance_gate import has_pending_review_work, process_pending_revisor_reviews
 from .heartbeat_schema import load_heartbeats_config
 from .jobs.holding_lab_job import SKILL_ORDER
 from .living_dispatch import (
+    AUTONOMOUS_COOLDOWN_SECONDS,
     LlmDeskExecutor,
     check_quota_admission,
     ensure_dispatch_tables,
@@ -242,14 +244,16 @@ def _mission_evolution(db_path: Path, office_root: Path, _sandbox: Path) -> dict
 
 
 def _mission_revisor(db_path: Path, office_root: Path, sandbox_root: Path) -> dict[str, Any]:
+    rev = process_pending_revisor_reviews(db_path, office_root, sandbox_root)
     candidates = list(sandbox_root.glob("**/*.py"))[:8] if sandbox_root.is_dir() else []
     if not candidates:
-        return {"status": "ok", "checkedFiles": 0, "gateStatus": "passed"}
+        return {"status": "ok", "checkedFiles": 0, "gateStatus": "passed", "reviewed": rev["processed"]}
     report = run_security_gate(candidates, target_dir=sandbox_root)
     return {
         "status": "ok",
         "checkedFiles": len(report.get("checkedFiles") or []),
         "gateStatus": report.get("status", "passed"),
+        "reviewed": rev["processed"],
     }
 
 
@@ -277,7 +281,9 @@ def _has_pending_desk_work(db_path: Path, desk_name: str) -> bool:
             "SELECT 1 FROM panel_tasks WHERE assigned_agent = ? AND status = 'todo' AND (locked_by IS NULL OR locked_by = '') LIMIT 1",
             (desk_name,),
         ).fetchone()
-        return task is not None
+        if task is not None:
+            return True
+    return desk_name == "revisor" and has_pending_review_work(db_path)
 
 
 async def run_living_team_round(
@@ -327,7 +333,12 @@ async def run_living_team_round(
         if handlers is None:
             has_work = await asyncio.to_thread(_has_pending_desk_work, db, desk_name)
             if not has_work:
-                in_cd, remaining = await asyncio.to_thread(is_in_autonomous_cooldown, db, desk_name)
+                in_cd, remaining = await asyncio.to_thread(
+                    is_in_autonomous_cooldown,
+                    db,
+                    desk_name,
+                    cooldown_seconds=AUTONOMOUS_COOLDOWN_SECONDS,
+                )
                 if in_cd:
                     return {"agent": desk_name, "status": "cooldown", "cooldownRemaining": remaining}
 

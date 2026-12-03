@@ -99,6 +99,10 @@ class OfficeCycleRequest(BaseModel):
     force: bool = True
 
 
+class HeartbeatPatch(BaseModel):
+    enabled: bool
+
+
 def _open_wal(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(db_path, timeout=SQLITE_TIMEOUT)
@@ -148,12 +152,19 @@ def _ensure_runtime_tables(db_path: Path) -> None:
                 name TEXT PRIMARY KEY,
                 triggered_at TEXT NOT NULL,
                 status TEXT NOT NULL,
-                last_status TEXT NOT NULL
+                last_status TEXT NOT NULL,
+                enabled INTEGER,
+                updated_at TEXT
             );
         """)
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(panel_tasks)").fetchall()}
         if "result_summary" not in cols:
             conn.execute("ALTER TABLE panel_tasks ADD COLUMN result_summary TEXT")
+        hb_cols = {row["name"] for row in conn.execute("PRAGMA table_info(panel_heartbeats)").fetchall()}
+        if "enabled" not in hb_cols:
+            conn.execute("ALTER TABLE panel_heartbeats ADD COLUMN enabled INTEGER")
+        if "updated_at" not in hb_cols:
+            conn.execute("ALTER TABLE panel_heartbeats ADD COLUMN updated_at TEXT")
 
 
 def _approval_id(user_id: str, session_id: str, invocation_id: str, call_id: str) -> str:

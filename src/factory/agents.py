@@ -49,9 +49,23 @@ def build_revisor_agent() -> LlmAgent:
     )
 
 
-def build_holding_squad() -> dict[str, LlmAgent]:
-    """Monta os 5 agentes principais da Holding com suas skills evoluídas via SkillToolset."""
-    return {
+def build_evolution_agent() -> LlmAgent:
+    """Agente especialista em evolução de skills e holdouts da Holding."""
+    return LlmAgent(
+        name="evolution_agent",
+        model=create_model(FAST_MODEL),
+        instruction=(
+            "Você é o especialista Evolution da Holding. Analise evoluções de skills, "
+            "resultados de holdout, regressões e ganhos reais em português objetivo, "
+            "consultando o estado do escritório e a memória apenas em modo leitura."
+        ),
+        **fresh_context_options(),
+    )
+
+
+def build_holding_squad(*, include_evolution: bool = False) -> dict[str, LlmAgent]:
+    """Monta os agentes principais da Holding com suas skills evoluídas via SkillToolset."""
+    squad: dict[str, LlmAgent] = {
         "triagem": LlmAgent(
             name="triagem_agent",
             model=create_model(TRIAGE_MODEL),
@@ -86,6 +100,9 @@ def build_holding_squad() -> dict[str, LlmAgent]:
         ),
         "revisor": build_revisor_agent(),
     }
+    if include_evolution:
+        squad["evolution"] = build_evolution_agent()
+    return squad
 
 
 def build_agents() -> tuple[LlmAgent, LlmAgent, LlmAgent]:

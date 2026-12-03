@@ -49,8 +49,9 @@ export function App() {
     <BrowserRouter>
       <Layout operatorName={operatorName}>
         <Routes>
-          <Route path="/" element={<OverviewPage />} />
+          <Route path="/" element={<OfficePage />} />
           <Route path="/office" element={<OfficePage />} />
+          <Route path="/overview" element={<OverviewPage />} />
           <Route path="/chat" element={<AgentChatPage />} />
           <Route path="/agents" element={<AgentsPage />} />
           <Route path="/tasks" element={<TasksPage />} />

@@ -114,12 +114,38 @@ export interface OfficeRelayStatus {
   updatedAt: string | null
 }
 
+export interface OfficeBottleneckStage {
+  stage: string
+  avgSeconds: number
+  samples: number
+}
+
+export interface OfficeMetrics {
+  powerStatus: 'A todo vapor' | 'Ritmo normal' | 'Devagar' | 'Quase parados' | 'Pausada' | string
+  activePercentLastHour: number
+  usefulDeliveries24h: number
+  bottleneckStage: OfficeBottleneckStage | null
+  activeAgentsToday: number
+  totalAgents: number
+  activeSkillsToday: number
+  totalSkills: number
+  litellmQuota: {
+    requestsToday: number
+    tokensToday: number
+    costUsdToday: number
+    cooldownAliases: string[]
+    totalAliases: number
+    healthyAliases: number
+  }
+}
+
 export interface ActiveAgentsResponse {
   active: ActiveAgentSession[]
   desks?: OfficeDesk[]
   handoffs?: OfficeHandoff[]
   activeTicket?: OfficeActiveTicket | null
   relay?: OfficeRelayStatus
+  metrics?: OfficeMetrics
 }
 
 export interface OfficeStreamEvent extends ActiveAgentsResponse {
@@ -284,6 +310,7 @@ export interface ApprovalDecisionResponse {
 }
 
 export type OfficeFocusMode = 'balanced' | 'evolution' | 'tools' | 'manual_only'
+export type OfficeCadenceMode = 'economico' | 'normal' | 'turbo'
 
 export interface QuarantinedTarget {
   targetKey: string
@@ -302,9 +329,40 @@ export interface OfficeControlResponse {
   paused: boolean
   pauseReason: string
   focusMode: OfficeFocusMode
+  cadenceMode?: OfficeCadenceMode
+  cadenceSeconds?: number
   effectivePriorities: string[]
   updatedAt: string | null
   quarantines: QuarantinedTarget[]
+}
+
+export interface PromotedCapability {
+  id: number
+  kind: 'skill' | 'agent' | 'tool' | 'evolution' | string
+  name: string
+  summary: string
+  overlayPath: string
+  branchName: string | null
+  prUrl: string | null
+  canRun: boolean
+  canPublishPr: boolean
+  createdAt: string
+}
+
+export interface CapabilityRunResult {
+  id: number
+  name: string
+  status: string
+  ranAt: string
+  summary: string
+  report: Record<string, unknown>
+}
+
+export interface CapabilityPublishPrResult {
+  published: boolean
+  id: number
+  branch: string
+  prUrl: string
 }
 
 export type TaskStatus = 'todo' | 'in_progress' | 'blocked' | 'done'
@@ -566,11 +624,30 @@ export const apiClient = {
     paused?: boolean
     pauseReason?: string
     focusMode?: OfficeFocusMode
+    cadenceMode?: OfficeCadenceMode
   }): Promise<OfficeControlResponse> {
     return request<OfficeControlResponse>('/api/office/control', {
       method: 'POST',
       requireToken: true,
       body: JSON.stringify(input),
+    })
+  },
+
+  getCapabilities(): Promise<{ capabilities: PromotedCapability[] }> {
+    return request<{ capabilities: PromotedCapability[] }>('/api/office/capabilities')
+  },
+
+  runCapability(capId: number): Promise<CapabilityRunResult> {
+    return request<CapabilityRunResult>(`/api/office/capabilities/${capId}/run`, {
+      method: 'POST',
+      requireToken: true,
+    })
+  },
+
+  publishCapabilityPr(capId: number): Promise<CapabilityPublishPrResult> {
+    return request<CapabilityPublishPrResult>(`/api/office/capabilities/${capId}/publish-pr`, {
+      method: 'POST',
+      requireToken: true,
     })
   },
 
@@ -632,6 +709,14 @@ export const apiClient = {
 
   getHeartbeats(): Promise<{ heartbeats: Heartbeat[] }> {
     return request<{ heartbeats: Heartbeat[] }>('/api/heartbeats')
+  },
+
+  updateHeartbeat(name: string, patch: { enabled: boolean }): Promise<Heartbeat> {
+    return request<Heartbeat>(`/api/heartbeats/${encodeURIComponent(name)}`, {
+      method: 'PATCH',
+      requireToken: true,
+      body: JSON.stringify(patch),
+    })
   },
 
   triggerHeartbeat(name: string): Promise<HeartbeatTriggerResponse> {
@@ -717,7 +802,33 @@ export async function streamChat(
     const data = line.slice(5).trim()
     if (!data) return
     try {
-      onEvent(JSON.parse(data) as ChatStreamEvent)
+      const raw = JSON.parse(data) as Record<string, unknown>
+      const kind = String(raw.type ?? '')
+      if (kind === 'message') {
+        const text = String(raw.text ?? raw.content ?? raw.delta ?? '')
+        onEvent({
+          type: 'message',
+          role: String(raw.role ?? 'model'),
+          text,
+          partial: Boolean(raw.partial),
+        })
+      } else if (kind === 'tool_call') {
+        onEvent({
+          type: 'tool_call',
+          callId: String(raw.callId ?? raw.id ?? ''),
+          toolName: String(raw.toolName ?? raw.name ?? 'tool'),
+          args: raw.args,
+        })
+      } else if (kind === 'tool_result') {
+        onEvent({
+          type: 'tool_result',
+          callId: String(raw.callId ?? raw.id ?? ''),
+          toolName: String(raw.toolName ?? raw.name ?? 'tool'),
+          result: 'result' in raw ? raw.result : raw.output,
+        })
+      } else {
+        onEvent(raw as unknown as ChatStreamEvent)
+      }
     } catch {
       // ignora frame malformado
     }

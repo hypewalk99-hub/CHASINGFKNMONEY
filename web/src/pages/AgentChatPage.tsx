@@ -22,10 +22,42 @@ type ChatItem =
 let counter = 0
 const nextId = () => `i${++counter}`
 
+const AGENT_PARAM_MAP: Record<string, string> = {
+  triagem: 'triage',
+  triage: 'triage',
+  pesquisador: 'research',
+  research: 'research',
+  revisor: 'reviewer',
+  reviewer: 'reviewer',
+  estudioso: 'estudioso',
+  coder: 'coder',
+  evolution: 'evolution',
+  'agent-factory': 'agent-factory',
+  scheduler: 'scheduler',
+}
+
+const AGENT_FRIENDLY_LABELS: Record<string, string> = {
+  estudioso: 'Estudioso',
+  triage: 'Triagem',
+  research: 'Pesquisador',
+  coder: 'Coder',
+  evolution: 'Evolution',
+  reviewer: 'Revisor',
+  'agent-factory': 'Fábrica de Agentes',
+  scheduler: 'Agendador',
+}
+
+function normalizeAgentOption(raw: string | null): string {
+  if (!raw) return ''
+  const key = raw.trim().toLowerCase()
+  return AGENT_PARAM_MAP[key] ?? raw.trim()
+}
+
 export function AgentChatPage() {
   const [params] = useSearchParams()
+  const requestedAgent = normalizeAgentOption(params.get('agent'))
   const [agents, setAgents] = useState<AgentSummary[]>([])
-  const [agentName, setAgentName] = useState('')
+  const [agentName, setAgentName] = useState(() => requestedAgent)
   const [sessionId, setSessionId] = useState<string | undefined>(undefined)
   const [items, setItems] = useState<ChatItem[]>([])
   const [input, setInput] = useState('')
@@ -48,7 +80,15 @@ export function AgentChatPage() {
       .getAgents()
       .then((res) => {
         setAgents(res.agents)
-        if (res.agents.length > 0) setAgentName((cur) => cur || res.agents[0].name)
+        if (res.agents.length > 0) {
+          setAgentName((cur) => {
+            if (requestedAgent && res.agents.some((a) => a.name === requestedAgent)) {
+              return requestedAgent
+            }
+            if (cur && res.agents.some((a) => a.name === cur)) return cur
+            return res.agents[0].name
+          })
+        }
       })
       .catch((err) =>
         setItems((prev) => [
@@ -57,7 +97,20 @@ export function AgentChatPage() {
         ]),
       )
     void loadPending()
-  }, [])
+  }, [requestedAgent])
+
+  useEffect(() => {
+    if (requestedAgent && agents.some((a) => a.name === requestedAgent)) {
+      setAgentName((cur) => {
+        if (cur !== requestedAgent) {
+          setSessionId(undefined)
+          setItems([])
+          return requestedAgent
+        }
+        return cur
+      })
+    }
+  }, [requestedAgent, agents])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -170,7 +223,7 @@ export function AgentChatPage() {
           >
             {agents.map((a) => (
               <option key={a.name} value={a.name}>
-                {a.name}
+                {AGENT_FRIENDLY_LABELS[a.name] ? `${AGENT_FRIENDLY_LABELS[a.name]} (${a.name})` : a.name}
               </option>
             ))}
           </select>

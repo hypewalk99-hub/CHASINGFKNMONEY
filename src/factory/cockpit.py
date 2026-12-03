@@ -95,7 +95,11 @@ def _winsw_errors(office_root: Path) -> dict[str, str]:
         return errors
     for err_file in sorted(logs_dir.glob("*.err.log")):
         if err_file.stat().st_size > 0:
-            lines = err_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = [
+                line
+                for line in err_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip() and not re.match(r"^\s*INFO:", line)
+            ]
             if lines:
                 errors[err_file.name] = " | ".join(lines[-3:])
     return errors

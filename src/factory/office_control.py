@@ -18,6 +18,12 @@ from .secrets_scanner import mask_secrets
 from .ticket_inbox import get_relay_control, update_relay_control
 
 FOCUS_MODES: tuple[str, ...] = ("balanced", "evolution", "tools", "manual_only")
+CADENCE_MODES: tuple[str, ...] = ("economico", "normal", "turbo")
+CADENCE_COOLDOWN_SECONDS: dict[str, float] = {
+    "economico": 60.0,
+    "normal": 30.0,
+    "turbo": 10.0,
+}
 DEFAULT_QUARANTINE_HOURS = 24.0
 DEFAULT_QUARANTINE_THRESHOLD = 3
 
@@ -27,6 +33,7 @@ CREATE TABLE IF NOT EXISTS office_runtime_control (
     dedupe_key TEXT NOT NULL UNIQUE,
     paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
     focus_mode TEXT NOT NULL DEFAULT 'balanced' CHECK (focus_mode IN ('balanced', 'evolution', 'tools', 'manual_only')),
+    cadence_mode TEXT NOT NULL DEFAULT 'normal' CHECK (cadence_mode IN ('economico', 'normal', 'turbo')),
     pause_reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
@@ -48,6 +55,12 @@ CREATE INDEX IF NOT EXISTS idx_office_quarantine_until
 """
 
 
+def cadence_cooldown_seconds(cadence_mode: str | None) -> float:
+    """Retorna a pausa entre rodadas (em segundos) para a marcha selecionada."""
+    mode = (cadence_mode or "normal").strip()
+    return CADENCE_COOLDOWN_SECONDS.get(mode, CADENCE_COOLDOWN_SECONDS["normal"])
+
+
 def _iso_from_epoch(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -61,6 +74,11 @@ def _open_wal(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(_CONTROL_SCHEMA)
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(office_runtime_control)").fetchall()}
+    if "cadence_mode" not in cols:
+        conn.execute(
+            "ALTER TABLE office_runtime_control ADD COLUMN cadence_mode TEXT NOT NULL DEFAULT 'normal'"
+        )
     return conn
 
 
@@ -207,11 +225,12 @@ def get_office_control(
     *,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Lê estado de pausa, foco e quarentenas sem criar banco se ainda não existir."""
+    """Lê estado de pausa, foco, marcha e quarentenas sem criar banco se ainda não existir."""
     soul = _load_soul_priorities(office_root)
     paused = False
     pause_reason = ""
     focus_mode = "balanced"
+    cadence_mode = "normal"
     updated_at: str | None = None
     conn = _open_ro(db_path)
     if conn is not None:
@@ -222,11 +241,16 @@ def get_office_control(
                     paused = bool(row["paused"])
                     pause_reason = mask_secrets(row["pause_reason"] or "")
                     focus_mode = row["focus_mode"] if row["focus_mode"] in FOCUS_MODES else "balanced"
+                    row_keys = set(row.keys())
+                    raw_cadence = row["cadence_mode"] if "cadence_mode" in row_keys else "normal"
+                    cadence_mode = raw_cadence if raw_cadence in CADENCE_MODES else "normal"
                     updated_at = row["updated_at"] or None
     return {
         "paused": paused,
         "pauseReason": pause_reason,
         "focusMode": focus_mode,
+        "cadenceMode": cadence_mode,
+        "cadenceSeconds": int(cadence_cooldown_seconds(cadence_mode)),
         "effectivePriorities": list(resolve_effective_priorities(soul, focus_mode)),
         "updatedAt": updated_at,
         "quarantines": list_quarantined_targets(db_path, now=now),
@@ -240,24 +264,31 @@ def set_office_control(
     paused: bool | None = None,
     pause_reason: str | None = None,
     focus_mode: str | None = None,
+    cadence_mode: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Atualiza estado persistido de pausa e foco do Escritório."""
+    """Atualiza estado persistido de pausa, foco e marcha do Escritório."""
     if focus_mode is not None and focus_mode not in FOCUS_MODES:
         raise ValueError(f"focus_mode inválido: {focus_mode!r}")
+    if cadence_mode is not None and cadence_mode not in CADENCE_MODES:
+        raise ValueError(f"cadence_mode inválido: {cadence_mode!r}")
     ts = time.time() if now is None else now
     iso = _iso_from_epoch(ts)
     with closing(_open_wal(db_path)) as conn, conn:
         conn.execute(
             """INSERT OR IGNORE INTO office_runtime_control
-               (id, dedupe_key, paused, focus_mode, pause_reason, updated_at)
-               VALUES (1, 'office_control_singleton', 0, 'balanced', '', ?)""",
+               (id, dedupe_key, paused, focus_mode, cadence_mode, pause_reason, updated_at)
+               VALUES (1, 'office_control_singleton', 0, 'balanced', 'normal', '', ?)""",
             (iso,),
         )
         row = conn.execute("SELECT * FROM office_runtime_control WHERE id = 1").fetchone()
         assert row is not None
         new_paused = int(bool(paused)) if paused is not None else int(row["paused"])
         new_focus = focus_mode if focus_mode is not None else str(row["focus_mode"])
+        raw_cur_cadence = row["cadence_mode"] if "cadence_mode" in row.keys() else "normal"
+        new_cadence = cadence_mode if cadence_mode is not None else (
+            raw_cur_cadence if raw_cur_cadence in CADENCE_MODES else "normal"
+        )
         if pause_reason is not None:
             new_reason = mask_secrets(pause_reason)[:300]
         elif paused is False:
@@ -266,9 +297,9 @@ def set_office_control(
             new_reason = str(row["pause_reason"])
         conn.execute(
             """UPDATE office_runtime_control
-               SET paused = ?, focus_mode = ?, pause_reason = ?, updated_at = ?
+               SET paused = ?, focus_mode = ?, cadence_mode = ?, pause_reason = ?, updated_at = ?
                WHERE id = 1""",
-            (new_paused, new_focus, new_reason, iso),
+            (new_paused, new_focus, new_cadence, new_reason, iso),
         )
 
     if paused is True:
@@ -281,6 +312,11 @@ def set_office_control(
             last_status="idle" if current_relay.last_status == "paused" else None,
             now=ts,
         )
+    elif cadence_mode is not None and not new_paused:
+        current_relay = get_relay_control(db_path)
+        max_next = ts + cadence_cooldown_seconds(new_cadence)
+        if current_relay.next_allowed_at > max_next:
+            update_relay_control(db_path, next_allowed_at=max_next, now=ts)
     return get_office_control(db_path, office_root=office_root, now=ts)
 
 

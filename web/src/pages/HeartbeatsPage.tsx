@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Activity, Clock, Play, RefreshCw } from 'lucide-react'
+import { Activity, Clock, Play, Power, RefreshCw } from 'lucide-react'
 import {
   ApiError,
   apiClient,
@@ -100,6 +100,22 @@ export function HeartbeatsPage() {
     try {
       const res = await apiClient.triggerHeartbeat(name)
       setMessage(`Rotina "${res.name}" disparada (${res.status}) em ${formatClock(res.triggeredAt)}.`)
+      window.setTimeout(() => void load(), 600)
+      await load()
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const toggleEnabled = async (hb: Heartbeat) => {
+    setBusy(hb.name)
+    setError(null)
+    setMessage(null)
+    try {
+      const updated = await apiClient.updateHeartbeat(hb.name, { enabled: !hb.enabled })
+      setMessage(`Rotina "${updated.name}" ${updated.enabled ? 'ligada' : 'desligada'}.`)
       await load()
     } catch (err) {
       setError(errorText(err))
@@ -124,12 +140,27 @@ export function HeartbeatsPage() {
 
   const latestHandoff = handoffs[0] ?? null
 
+  const formatRunStatus = (raw: string | null | undefined): string => {
+    switch ((raw || '').toLowerCase()) {
+      case 'completed':
+        return 'Concluída'
+      case 'queued':
+        return 'Em execução'
+      case 'failed':
+        return 'Falhou'
+      case 'paused':
+        return 'Pausada'
+      default:
+        return raw || 'Executada pelo painel'
+    }
+  }
+
   const resolveRealRun = (hb: Heartbeat): { label: string; time: string; live: boolean } => {
     if (hb.lastRunAt) {
       return {
-        label: hb.lastStatus || 'executado pelo painel',
+        label: formatRunStatus(hb.lastStatus),
         time: formatClock(hb.lastRunAt),
-        live: true,
+        live: hb.lastStatus !== 'failed',
       }
     }
     const alias = mapAgentAlias(hb.agentName)
@@ -280,13 +311,29 @@ export function HeartbeatsPage() {
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                        <button
-                          disabled={!hb.enabled || busy === hb.name}
-                          onClick={() => void trigger(hb.name)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00FFA7] text-[#0C111D] text-xs font-semibold disabled:opacity-40 cursor-pointer"
-                        >
-                          <Play className="w-3.5 h-3.5" /> Disparar agora
-                        </button>
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={busy === hb.name}
+                            onClick={() => void toggleEnabled(hb)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer disabled:opacity-40 ${
+                              hb.enabled
+                                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/20'
+                                : 'bg-[#0C111D] border-[#344054] text-[#98A2B3] hover:bg-[#1e2d3d]'
+                            }`}
+                          >
+                            <Power className="w-3.5 h-3.5" />
+                            {hb.enabled ? 'Ligada' : 'Desligada'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!hb.enabled || busy === hb.name}
+                            onClick={() => void trigger(hb.name)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00FFA7] text-[#0C111D] text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                          >
+                            <Play className="w-3.5 h-3.5" /> Disparar agora
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   )

@@ -9,6 +9,10 @@ import {
   CheckCircle2,
   Clock,
   Code2,
+  ExternalLink,
+  Flame,
+  Gauge,
+  GitPullRequest,
   List,
   Map as MapIcon,
   Pause,
@@ -23,18 +27,23 @@ import {
   Unlock,
   Volume2,
   VolumeX,
+  Wrench,
 } from 'lucide-react'
 import {
   apiClient,
   subscribeOfficeStream,
   type Approval,
+  type CapabilityRunResult,
   type OfficeActiveTicket,
+  type OfficeCadenceMode,
   type OfficeControlResponse,
   type OfficeDesk,
   type OfficeDeskStatus,
   type OfficeFocusMode,
   type OfficeHandoff,
+  type OfficeMetrics,
   type OfficeRelayStatus,
+  type PromotedCapability,
   type ServiceStatus,
   type Task,
 } from '../api/client'
@@ -108,6 +117,34 @@ const FOCUS_OPTIONS: Array<{ value: OfficeFocusMode; label: string; hint: string
   { value: 'manual_only', label: 'Só Minhas Encomendas', hint: 'Executa apenas pedidos seus' },
 ]
 
+const CADENCE_OPTIONS: Array<{ value: OfficeCadenceMode; label: string; seconds: string }> = [
+  { value: 'economico', label: 'Econômico', seconds: '60s' },
+  { value: 'normal', label: 'Normal', seconds: '30s' },
+  { value: 'turbo', label: 'Turbo', seconds: '10s' },
+]
+
+const CAPABILITY_KIND_LABEL: Record<string, string> = {
+  tool: 'Tool 0-LLM',
+  skill: 'Skill',
+  agent: 'Especialista',
+  evolution: 'Evolução',
+}
+
+function powerBadgeStyle(status: string): string {
+  switch (status) {
+    case 'A todo vapor':
+      return 'bg-[#00FFA7]/15 text-[#00FFA7] border-[#00FFA7]/50'
+    case 'Ritmo normal':
+      return 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+    case 'Devagar':
+      return 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+    case 'Pausada':
+      return 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+    default:
+      return 'bg-slate-500/15 text-slate-300 border-slate-500/40'
+  }
+}
+
 const TASK_STATUS_LABEL: Record<Task['status'], { label: string; cls: string }> = {
   todo: { label: 'Na fila', cls: 'bg-slate-500/15 text-slate-300 border-slate-500/40' },
   in_progress: { label: 'Em execução', cls: 'bg-[#00FFA7]/15 text-[#00FFA7] border-[#00FFA7]/40' },
@@ -121,9 +158,13 @@ export function OfficePage() {
   const [handoffs, setHandoffs] = useState<OfficeHandoff[]>([])
   const [activeTicket, setActiveTicket] = useState<OfficeActiveTicket | null>(null)
   const [relay, setRelay] = useState<OfficeRelayStatus | null>(null)
+  const [metrics, setMetrics] = useState<OfficeMetrics | null>(null)
   const [allApprovals, setAllApprovals] = useState<Approval[]>([])
   const [control, setControl] = useState<OfficeControlResponse | null>(null)
   const [recentTasks, setRecentTasks] = useState<Task[]>([])
+  const [capabilities, setCapabilities] = useState<PromotedCapability[]>([])
+  const [capBusyId, setCapBusyId] = useState<number | null>(null)
+  const [capReport, setCapReport] = useState<CapabilityRunResult | null>(null)
   const [orderText, setOrderText] = useState('')
   const [controlBusy, setControlBusy] = useState(false)
   const [orderBusy, setOrderBusy] = useState(false)
@@ -145,16 +186,18 @@ export function OfficePage() {
 
   const refreshApprovalsAndHealth = useCallback(async () => {
     try {
-      const [approvalsRes, overviewRes, controlRes, tasksRes] = await Promise.all([
+      const [approvalsRes, overviewRes, controlRes, tasksRes, capsRes] = await Promise.all([
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
         apiClient.getOfficeControl(),
         apiClient.getTasks(),
+        apiClient.getCapabilities(),
       ])
       setAllApprovals(approvalsRes.approvals)
       setLitellmStatus(overviewRes.services.litellm.status)
       setControl(controlRes)
       setRecentTasks(tasksRes.tasks.slice(0, 4))
+      setCapabilities(capsRes.capabilities)
     } catch {
       // mantém estado atual em falha pontual de polling
     }
@@ -164,21 +207,24 @@ export function OfficePage() {
     setLoading(true)
     setError(null)
     try {
-      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes] = await Promise.all([
+      const [activeRes, approvalsRes, overviewRes, controlRes, tasksRes, capsRes] = await Promise.all([
         apiClient.getActiveAgents(),
         apiClient.getApprovals('all'),
         apiClient.getOverview(),
         apiClient.getOfficeControl(),
         apiClient.getTasks(),
+        apiClient.getCapabilities(),
       ])
       setDesks(activeRes.desks ?? [])
       setHandoffs(activeRes.handoffs ?? [])
       setActiveTicket(activeRes.activeTicket ?? null)
       setRelay(activeRes.relay ?? null)
+      setMetrics(activeRes.metrics ?? null)
       setAllApprovals(approvalsRes.approvals)
       setLitellmStatus(overviewRes.services.litellm.status)
       setControl(controlRes)
       setRecentTasks(tasksRes.tasks.slice(0, 4))
+      setCapabilities(capsRes.capabilities)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao carregar estado do Escritório.')
     } finally {
@@ -194,6 +240,7 @@ export function OfficePage() {
         if (snapshot.handoffs) setHandoffs(snapshot.handoffs)
         if ('activeTicket' in snapshot) setActiveTicket(snapshot.activeTicket ?? null)
         if (snapshot.relay) setRelay(snapshot.relay)
+        if (snapshot.metrics) setMetrics(snapshot.metrics)
         setLoading(false)
         void refreshApprovalsAndHealth()
       },
@@ -274,6 +321,53 @@ export function OfficePage() {
       setError(err instanceof Error ? err.message : 'Falha ao atualizar foco da equipe.')
     } finally {
       setControlBusy(false)
+    }
+  }
+
+  const changeCadenceMode = async (cadenceMode: OfficeCadenceMode) => {
+    if (controlBusy) return
+    setControlBusy(true)
+    setError(null)
+    setFeedback(null)
+    try {
+      const updated = await apiClient.updateOfficeControl({ cadenceMode })
+      setControl(updated)
+      const opt = CADENCE_OPTIONS.find((o) => o.value === cadenceMode)
+      setFeedback(`Marcha ajustada para ${opt?.label ?? cadenceMode} (${opt?.seconds ?? '30s'} entre rodadas).`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao ajustar marcha da fábrica.')
+    } finally {
+      setControlBusy(false)
+    }
+  }
+
+  const runPromotedCapability = async (cap: PromotedCapability) => {
+    if (capBusyId !== null) return
+    setCapBusyId(cap.id)
+    setError(null)
+    try {
+      const result = await apiClient.runCapability(cap.id)
+      setCapReport(result)
+      setFeedback(`Ferramenta "${cap.name}" executada: ${result.summary}`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Falha ao executar "${cap.name}".`)
+    } finally {
+      setCapBusyId(null)
+    }
+  }
+
+  const publishPromotedPr = async (cap: PromotedCapability) => {
+    if (capBusyId !== null) return
+    setCapBusyId(cap.id)
+    setError(null)
+    try {
+      const res = await apiClient.publishCapabilityPr(cap.id)
+      setFeedback(`PR publicado para ${res.branch}: ${res.prUrl}`)
+      await refreshAll()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Falha ao publicar PR para "${cap.name}".`)
+    } finally {
+      setCapBusyId(null)
     }
   }
 
@@ -689,35 +783,172 @@ export function OfficePage() {
             <div className="text-lg font-bold font-mono">{scoreboard.waitingOk}</div>
           </button>
         </div>
+
+        {/* Faixa Potência da Fábrica */}
+        {metrics && (
+          <div className="pt-2.5 border-t border-[#344054]/70 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Flame className="w-4 h-4 text-[#00FFA7]" />
+                <span className="text-xs uppercase tracking-wider font-semibold text-[#D0D5DD]">
+                  Potência da Fábrica
+                </span>
+                <span
+                  className={`px-2 py-0.5 text-[11px] font-semibold rounded-full border ${powerBadgeStyle(
+                    metrics.powerStatus,
+                  )}`}
+                >
+                  {metrics.powerStatus}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-xs text-[#98A2B3]">
+                <span>
+                  Entregas úteis (24h):{' '}
+                  <strong className="font-mono text-[#F9FAFB]">{metrics.usefulDeliveries24h}</strong>
+                </span>
+                <span>
+                  Agentes hoje:{' '}
+                  <strong className="font-mono text-[#F9FAFB]">
+                    {metrics.activeAgentsToday}/{metrics.totalAgents}
+                  </strong>
+                </span>
+                <span>
+                  Skills/rotas hoje:{' '}
+                  <strong className="font-mono text-[#F9FAFB]">
+                    {metrics.activeSkillsToday}/{metrics.totalSkills || '—'}
+                  </strong>
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px]">
+              {/* Cota LiteLLM :4000 */}
+              <div className="p-2 rounded-lg bg-[#0C111D] border border-[#344054] space-y-1">
+                <div className="flex items-center justify-between text-[#D0D5DD]">
+                  <span>Cota LiteLLM :4000</span>
+                  <span className="font-mono text-[#00FFA7]">
+                    {metrics.litellmQuota.healthyAliases}/{metrics.litellmQuota.totalAliases} livres •{' '}
+                    {metrics.litellmQuota.requestsToday} req
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#182230] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      metrics.litellmQuota.cooldownAliases.length > 0 ? 'bg-amber-400' : 'bg-[#00FFA7]'
+                    }`}
+                    style={{
+                      width: `${Math.max(
+                        6,
+                        Math.round(
+                          (metrics.litellmQuota.healthyAliases /
+                            Math.max(1, metrics.litellmQuota.totalAliases)) *
+                            100,
+                        ),
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Aproveitamento da Equipe (1h) */}
+              <div className="p-2 rounded-lg bg-[#0C111D] border border-[#344054] space-y-1">
+                <div className="flex items-center justify-between text-[#D0D5DD]">
+                  <span>Ritmo da Equipe (1h)</span>
+                  <span className="font-mono text-sky-300">{metrics.activePercentLastHour}% ativo</span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#182230] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-sky-400 transition-all"
+                    style={{ width: `${Math.max(4, Math.min(100, metrics.activePercentLastHour))}%` }}
+                  />
+                </div>
+              </div>
+
+              {/* Etapa Gargalo */}
+              <div className="p-2 rounded-lg bg-[#0C111D] border border-[#344054] space-y-1">
+                <div className="flex items-center justify-between text-[#D0D5DD]">
+                  <span>Etapa Gargalo</span>
+                  <span className="font-mono text-amber-300 truncate max-w-[160px]">
+                    {metrics.bottleneckStage
+                      ? `${humanizeStage(metrics.bottleneckStage.stage)} (${metrics.bottleneckStage.avgSeconds}s)`
+                      : 'Sem gargalo medido'}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#182230] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-amber-400 transition-all"
+                    style={{
+                      width: `${
+                        metrics.bottleneckStage
+                          ? Math.min(100, Math.max(12, Math.round((metrics.bottleneckStage.avgSeconds / 120) * 100)))
+                          : 8
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
-      {/* Volante do CEO: Foco da equipe + Nova Encomenda */}
+      {/* Volante do CEO: Foco da equipe + Marcha + Nova Encomenda */}
       <section className="p-3.5 rounded-xl bg-[#182230] border border-[#344054] space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="space-y-1">
-            <div className="text-[11px] uppercase tracking-wider text-[#667085] font-semibold">
-              Foco da Equipe (Volante do CEO)
+        <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-3">
+          <div className="flex flex-wrap items-start gap-4">
+            <div className="space-y-1">
+              <div className="text-[11px] uppercase tracking-wider text-[#667085] font-semibold">
+                Foco da Equipe (Volante do CEO)
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {FOCUS_OPTIONS.map((opt) => {
+                  const active = (control?.focusMode ?? 'balanced') === opt.value
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={controlBusy}
+                      onClick={() => void changeFocusMode(opt.value)}
+                      title={opt.hint}
+                      className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? 'bg-[#1a2744] border-[#00FFA7]/60 text-[#00FFA7]'
+                          : 'bg-[#0C111D] border-[#344054] text-[#D0D5DD] hover:bg-[#1e2d3d]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  )
+                })}
+              </div>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {FOCUS_OPTIONS.map((opt) => {
-                const active = (control?.focusMode ?? 'balanced') === opt.value
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    disabled={controlBusy}
-                    onClick={() => void changeFocusMode(opt.value)}
-                    title={opt.hint}
-                    className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                      active
-                        ? 'bg-[#1a2744] border-[#00FFA7]/60 text-[#00FFA7]'
-                        : 'bg-[#0C111D] border-[#344054] text-[#D0D5DD] hover:bg-[#1e2d3d]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                )
-              })}
+
+            <div className="space-y-1">
+              <div className="text-[11px] uppercase tracking-wider text-[#667085] font-semibold inline-flex items-center gap-1">
+                <Gauge className="w-3.5 h-3.5 text-[#00FFA7]" />
+                Marcha da Fábrica
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {CADENCE_OPTIONS.map((opt) => {
+                  const active = (control?.cadenceMode ?? 'normal') === opt.value
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={controlBusy}
+                      onClick={() => void changeCadenceMode(opt.value)}
+                      title={`Intervalo de ${opt.seconds} entre rodadas automáticas`}
+                      className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? 'bg-[#1a2744] border-[#00FFA7]/60 text-[#00FFA7]'
+                          : 'bg-[#0C111D] border-[#344054] text-[#D0D5DD] hover:bg-[#1e2d3d]'
+                      }`}
+                    >
+                      {opt.label} <span className="opacity-70 font-mono text-[10px]">{opt.seconds}</span>
+                    </button>
+                  )
+                })}
+              </div>
             </div>
           </div>
 
@@ -726,7 +957,7 @@ export function OfficePage() {
               e.preventDefault()
               void submitOrder()
             }}
-            className="flex-1 lg:max-w-xl flex items-center gap-2"
+            className="flex-1 xl:max-w-md flex items-center gap-2"
           >
             <input
               type="text"
@@ -1087,6 +1318,103 @@ export function OfficePage() {
               )}
             </section>
           </div>
+
+          {/* Vitrine de Capacidades Promovidas */}
+          <section className="p-4 rounded-xl bg-[#182230] border border-[#344054] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Wrench className="w-4 h-4 text-[#00FFA7]" />
+                <h2 className="text-xs uppercase tracking-wider font-semibold text-[#D0D5DD]">
+                  Vitrine de Capacidades Promovidas ({capabilities.length})
+                </h2>
+              </div>
+              <span className="text-[11px] text-[#667085]">
+                Tools 0-LLM executáveis e branches aprovadas prontas para PR
+              </span>
+            </div>
+
+            {capabilities.length === 0 ? (
+              <div className="text-xs text-[#667085] p-3 rounded-lg bg-[#0C111D] border border-[#344054]">
+                Nenhuma capacidade promovida ainda. Assim que você aprovar uma tool, skill ou evolução, ela aparece aqui.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {capabilities.slice(0, 8).map((cap) => (
+                  <div
+                    key={cap.id}
+                    className="p-3 rounded-lg bg-[#0C111D] border border-[#344054] flex flex-col justify-between gap-2.5 text-xs"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#F9FAFB] truncate">{cap.name}</span>
+                        <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-[#1a2744] text-[#00FFA7] border border-[#00FFA7]/30 shrink-0">
+                          {CAPABILITY_KIND_LABEL[cap.kind] ?? cap.kind}
+                        </span>
+                      </div>
+                      <div className="text-[#98A2B3] line-clamp-2">{stripTechnicalIds(cap.summary)}</div>
+                      {showTechnicalDetails && cap.branchName && (
+                        <div className="font-mono text-[11px] text-[#667085] truncate">{cap.branchName}</div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {cap.canRun && (
+                        <button
+                          type="button"
+                          disabled={capBusyId === cap.id}
+                          onClick={() => void runPromotedCapability(cap)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00FFA7] text-[#0C111D] font-semibold text-[11px] hover:opacity-90 disabled:opacity-40 cursor-pointer"
+                        >
+                          <Play className="w-3 h-3" />
+                          {capBusyId === cap.id ? 'Executando...' : 'Executar agora'}
+                        </button>
+                      )}
+                      {cap.prUrl ? (
+                        <a
+                          href={cap.prUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[11px] hover:bg-emerald-500/25"
+                        >
+                          <ExternalLink className="w-3 h-3" /> PR aberto
+                        </a>
+                      ) : cap.canPublishPr ? (
+                        <button
+                          type="button"
+                          disabled={capBusyId === cap.id}
+                          onClick={() => void publishPromotedPr(cap)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#182230] border border-[#344054] text-[#D0D5DD] text-[11px] hover:bg-[#1e2d3d] disabled:opacity-40 cursor-pointer"
+                        >
+                          <GitPullRequest className="w-3 h-3 text-[#00FFA7]" />
+                          Publicar PR no GitHub
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {capReport && (
+              <div className="p-3 rounded-lg bg-[#0C111D] border border-[#00FFA7]/40 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold text-[#00FFA7]">
+                    Relatório de {capReport.name}: {capReport.summary}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCapReport(null)}
+                    className="text-[11px] text-[#98A2B3] hover:text-[#F9FAFB] cursor-pointer"
+                  >
+                    Fechar
+                  </button>
+                </div>
+                <pre className="p-2 rounded bg-[#182230] border border-[#344054] overflow-x-auto max-h-48 text-[11px] text-[#D0D5DD]">
+                  {JSON.stringify(capReport.report, null, 2)}
+                </pre>
+              </div>
+            )}
+          </section>
         </>
       ) : (
         /* Modo fallback: Lista Clássica humanizada */

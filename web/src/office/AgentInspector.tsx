@@ -1,4 +1,5 @@
-import { AlertTriangle, ArrowRight, Bot, Code2, Cpu, RotateCcw, ShieldCheck, Ticket, X } from 'lucide-react'
+import { AlertTriangle, ArrowRight, Bot, Code2, Cpu, MessagesSquare, RotateCcw, ShieldCheck, Ticket, X } from 'lucide-react'
+import { useNavigate } from 'react-router-dom'
 import type {
   Approval,
   OfficeActiveTicket,
@@ -68,6 +69,7 @@ export function AgentInspector({
   onClose,
   onDecided,
 }: AgentInspectorProps) {
+  const navigate = useNavigate()
   const preset = CHARACTER_PRESETS[agentName as PipelineDeskId]
   const displayName = preset?.name ?? friendlyAgentName(agentName)
   const role = desk?.role || preset?.role || 'Especialista da equipe'
@@ -121,6 +123,15 @@ export function AgentInspector({
 
       {/* Corpo com scroll */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        <button
+          type="button"
+          onClick={() => navigate(`/chat?agent=${encodeURIComponent(agentName)}`)}
+          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#00FFA7] text-[#0C111D] text-xs font-semibold hover:opacity-90 cursor-pointer"
+        >
+          <MessagesSquare className="w-3.5 h-3.5" />
+          Conversar com este agente
+        </button>
+
         {/* Situação atual */}
         <div className="p-2.5 rounded-lg bg-[#0C111D] border border-[#344054] flex items-center justify-between gap-2 text-xs">
           <div className="min-w-0">

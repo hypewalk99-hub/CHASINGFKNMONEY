@@ -26,12 +26,15 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import FileResponse, StreamingResponse
 
+from .backup import create_backup
+from .db import initialize_db
+from .estudioso import run_study_cycle
 from .nightly_challenger import record_durable_lesson
 from .office_control import get_office_control, quarantine_target, record_target_outcome
 from .panel.catalog import _list_skills, _memory_count, register_catalog_routes
 from .panel.common import (
     _JSON, _MUTATIONS, _PROTECTED_PATHS, ApiError, ApprovalDecision,
-    BatchRejectRequest, ChatRequest, OfficeCycleRequest, TaskCreate, TaskPatch,
+    BatchRejectRequest, ChatRequest, HeartbeatPatch, OfficeCycleRequest, TaskCreate, TaskPatch,
     _agent_name, _ensure_runtime_tables, _error, _open_wal, _public_approval,
     _read_db, _sse, _tables, _task_json,
 )
@@ -52,6 +55,7 @@ from .self_build import (
     reject_pending_approvals,
     update_manual_panel_task_state,
 )
+from .supervisor import recover_pending
 from .telemetry_budget import alias_cooldown_active, get_office_activity
 from .ticket_inbox import get_active_ticket, get_office_desks, mark_approval_resolved_in_office
 
@@ -233,7 +237,7 @@ def create_app(
     async def _active_snapshot() -> dict:
         rows, office = await asyncio.gather(
             asyncio.to_thread(_session_rows, database, active_only=True),
-            asyncio.to_thread(_office_snapshot, database),
+            asyncio.to_thread(_office_snapshot, database, root=root),
         )
         pending = await _pending_sessions(database, rows)
         active = await asyncio.to_thread(_active_runs, database, rows, pending)
@@ -604,6 +608,24 @@ def create_app(
     def heartbeats():
         return {"heartbeats": _read_heartbeats(root, database)}
 
+    @app.patch("/api/heartbeats/{name}")
+    def update_heartbeat(name: str, body: HeartbeatPatch):
+        configured = {item["name"]: item for item in _read_heartbeats(root, database)}.get(name)
+        if configured is None:
+            raise ApiError(404, "HEARTBEAT_NOT_FOUND", "Heartbeat not found")
+        _ensure_runtime_tables(database)
+        updated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        with closing(_open_wal(database)) as conn, conn:
+            conn.execute(
+                """INSERT INTO panel_heartbeats(name,triggered_at,status,last_status,enabled,updated_at)
+                   VALUES (?,'','','',?,?)
+                   ON CONFLICT(name) DO UPDATE SET
+                   enabled=excluded.enabled,updated_at=excluded.updated_at""",
+                (name, int(bool(body.enabled)), updated_at),
+            )
+        updated = next(item for item in _read_heartbeats(root, database) if item["name"] == name)
+        return updated
+
     @app.post("/api/heartbeats/{name}/trigger")
     async def trigger_heartbeat(name: str):
         configured = {item["name"]: item for item in _read_heartbeats(root, database)}.get(name)
@@ -615,24 +637,64 @@ def create_app(
         triggered = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         with closing(_open_wal(database)) as conn, conn:
             conn.execute(
-                """INSERT INTO panel_heartbeats(name,triggered_at,status,last_status)
-                VALUES (?,?,'queued','queued') ON CONFLICT(name) DO UPDATE SET
-                triggered_at=excluded.triggered_at,status='queued',last_status='queued'""",
-                (name, triggered),
+                """INSERT INTO panel_heartbeats(name,triggered_at,status,last_status,updated_at)
+                VALUES (?,?,'queued','queued',?) ON CONFLICT(name) DO UPDATE SET
+                triggered_at=excluded.triggered_at,status='queued',last_status='queued',updated_at=excluded.updated_at""",
+                (name, triggered, triggered),
             )
 
         async def execute() -> None:
-            from .scheduler import run_cycle
+            from . import scheduler
 
             status = "completed"
+            agent_alias = str(configured.get("agentName") or "").casefold()
+            trigger_kind = str(configured.get("trigger") or "").casefold()
             try:
-                await run_cycle(database, office_root=root)
-            except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
+                if name == "backup-diario":
+                    await initialize_db(database)
+                    backup_dir = database.parent / ".factory-locks" / "backups"
+                    await asyncio.to_thread(
+                        create_backup,
+                        root,
+                        backup_dir,
+                        db_path=database,
+                        keep_last=7,
+                        include_env=False,
+                    )
+                elif name == "estudioso-radar" or agent_alias == "estudioso":
+                    radar_res = await run_study_cycle(database, root / "sandbox", interval_seconds=0)
+                    if getattr(radar_res, "circuit_open", False):
+                        status = "failed"
+                elif name == "approval-resume" or trigger_kind == "approval_decision":
+                    rec = await recover_pending(database)
+                    if rec.get("failed", 0) > 0:
+                        status = "failed"
+                elif name in {"pesquisa-manual", "triage-inbox", "mention-reviewer"} or agent_alias in {
+                    "research", "pesquisador", "triage", "triagem", "reviewer", "revisor",
+                }:
+                    outcome = await run_relay_once(
+                        database,
+                        office_root=root,
+                        sandbox_root=root / "sandbox",
+                        force=True,
+                        allow_live_study=not (running_under_pytest or allow_test_host),
+                    )
+                    if outcome.get("status") == "error":
+                        status = "failed"
+                    elif outcome.get("status") == "paused":
+                        status = "paused"
+                else:
+                    await scheduler.run_cycle(database, office_root=root)
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, TimeoutError) as error:
                 status = "failed"
                 logger.warning("Heartbeat falhou (%s).", mask_secrets(type(error).__name__))
             finally:
+                finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                 with closing(_open_wal(database)) as conn, conn:
-                    conn.execute("UPDATE panel_heartbeats SET status=?,last_status=? WHERE name=?", (status, status, name))
+                    conn.execute(
+                        "UPDATE panel_heartbeats SET status=?,last_status=?,updated_at=? WHERE name=?",
+                        (status, status, finished_at, name),
+                    )
 
         asyncio.create_task(execute(), name=f"heartbeat:{name}")
         return {"name": mask_secrets(name), "triggered": True, "status": "queued", "triggeredAt": triggered}
